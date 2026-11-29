@@ -6,6 +6,6 @@ edition = "2024"
 default-run = "wasm_multi_process_example"
 
 [dependencies]
-anyhow = "1.0.104"
-wasmtime = { version = "50.0.1", features = ["component-model"] }
-wasmtime-wasi = "50.0.1"
+anyhow = "1.0.105"
+wasmtime = { version = "51.0.0", features = ["component-model"] }
+wasmtime-wasi = "51.0.0"
