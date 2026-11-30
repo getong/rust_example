@@ -1,0 +1,9 @@
+[package]
+name = "aws_lc_rs_blake2s_256_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aws-lc-rs = "1.19.0"
+blake2 = "0.11.0"
+zeroize = "1.9.2"

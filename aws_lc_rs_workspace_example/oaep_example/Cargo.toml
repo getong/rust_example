@@ -5,4 +5,4 @@ edition = "2024"
 
 [dependencies]
 aws-lc-rs = "1.19.0"
-sha2 = "0.11.1"
+sha2 = "0.11.2"

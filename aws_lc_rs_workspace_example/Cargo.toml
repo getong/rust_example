@@ -8,4 +8,5 @@ members = [
   "oaep_example",
   "serve_pem",
   "encrypt_file",
+  "aws_lc_rs_blake2s_256_example",
 ]
