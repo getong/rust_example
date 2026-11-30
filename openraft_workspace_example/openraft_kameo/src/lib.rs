@@ -20,14 +20,15 @@ use kameo::{
   error::Infallible,
   message::{Context, Message},
 };
+use network_v2_http::AppendReply;
 use openraft::{
   Config, EntryPayload, NodeInfo, OptionalSend, RaftSnapshotBuilder, ReadPolicy, Snapshot,
   alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf},
   async_runtime::WatchReceiver,
   errors::{ClientWriteError, ForwardToLeader, RaftError},
   raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
-    TransferLeaderResponse, VoteRequest,
+    AppendEntriesRequest, SnapshotResponse, TransferLeaderRequest, TransferLeaderResponse,
+    VoteRequest,
   },
   storage::{EntryResponder, RaftStateMachine},
 };
@@ -506,7 +507,7 @@ async fn append(
   req: Json<AppendEntriesRequest<TypeConfig>>,
 ) -> impl IntoResponse {
   let res = app.raft.append_entries(req.0).await;
-  Json(res.map(AppendEntriesResponse::from))
+  Json(res.map(AppendReply::from))
 }
 
 async fn snapshot_rpc(

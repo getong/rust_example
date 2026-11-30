@@ -10,9 +10,10 @@ use openraft::{
   },
   type_config::alias::{SnapshotOf, VoteOf},
 };
-use openraft_legacy::network_v1::AppendEntriesResponse;
 use reqwest::Client as HttpClient;
 use serde::{Serialize, de::DeserializeOwned};
+
+use crate::AppendReply;
 
 pub struct NetworkFactory {
   client: HttpClient,
@@ -103,10 +104,8 @@ where
     req: AppendEntriesRequest<C>,
     option: RPCOption,
   ) -> Result<AppendResult<C>, RPCError<C>> {
-    let last_log_id = req.last_log_id();
-    let prev_log_id = req.prev_log_id.clone();
-    let response: AppendEntriesResponse<C> = self.request("append", req, &option).await?;
-    Ok(response.into_append_result(prev_log_id, last_log_id))
+    let response: AppendReply<C> = self.request("append", req, &option).await?;
+    Ok(response.into())
   }
 
   async fn full_snapshot(

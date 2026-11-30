@@ -30,7 +30,7 @@ use crate::{
   },
   signal::ShutdownRx,
   store::{KvData, ensure_linearizable_read},
-  typ::{AppendEntriesResponse, Raft, Snapshot},
+  typ::{AppendReply, Raft, Snapshot},
 };
 
 pub const GOSSIP_TOPIC: &str = "openraft/cluster/1";
@@ -1036,7 +1036,7 @@ async fn handle_inbound_rpc(raft: Raft, request: RaftRpcRequest) -> RaftRpcRespo
   match request {
     RaftRpcRequest::AppendEntries(req) => {
       let res = raft.append_entries(req).await;
-      RaftRpcResponse::AppendEntries(res.map(AppendEntriesResponse::from))
+      RaftRpcResponse::AppendEntries(res.map(AppendReply::from))
     }
     RaftRpcRequest::Vote(req) => {
       let res = raft.vote(req).await;

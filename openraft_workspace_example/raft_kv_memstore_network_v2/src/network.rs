@@ -33,10 +33,8 @@ impl RaftNetworkV2<TypeConfig> for Connection {
     req: AppendEntriesRequest,
     _option: RPCOption,
   ) -> Result<AppendResult<TypeConfig>, RPCError> {
-    let last_log_id = req.last_log_id();
-    let prev_log_id = req.prev_log_id;
-    let resp: AppendEntriesResponse = self.router.send(self.target, "/raft/append", req).await?;
-    Ok(resp.into_append_result(prev_log_id, last_log_id))
+    let resp: AppendReply = self.router.send(self.target, "/raft/append", req).await?;
+    Ok(resp.into())
   }
 
   /// A real application should replace this method with customized implementation.

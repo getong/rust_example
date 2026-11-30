@@ -130,7 +130,8 @@ pub async fn follower_read(State(app): State<Arc<App>>, req: Json<String>) -> im
   // Reconstruct linearizer from the data
   let linearizer = Linearizer::new(
     linearizer_data.node_id,
-    linearizer_data.read_log_id,
+    linearizer_data.noop_log_id,
+    linearizer_data.committed,
     linearizer_data.applied,
   );
 

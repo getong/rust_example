@@ -94,15 +94,13 @@ impl RaftNetworkV2<TypeConfig> for P2PRaftNetworkWrapper {
     req: AppendEntriesRequest,
     _option: RPCOption,
   ) -> Result<AppendResult<TypeConfig>, RPCError> {
-    let last_log_id = req.last_log_id();
-    let prev_log_id = req.prev_log_id.clone();
     let response = self
       .send_op(RaftRpcOp::AppendEntries(req))
       .await
       .map_err(RPCError::Unreachable)?;
     match response {
       RaftRpcResponse::AppendEntries(result) => result
-        .map(|response| response.into_append_result(prev_log_id, last_log_id))
+        .map(Into::into)
         .map_err(|err| RPCError::Unreachable(Unreachable::new(&err))),
       other => Err(RPCError::Unreachable(Unreachable::new(&BridgeErr::new(
         format!("unexpected response: {other:?}"),

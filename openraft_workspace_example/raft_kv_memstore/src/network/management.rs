@@ -9,7 +9,6 @@ use openraft::{
   alias::LogIdOf,
   async_runtime::WatchReceiver,
   error::{Infallible, decompose::DecomposeResult},
-  raft::linearizable_read::ReadLogId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +18,8 @@ use crate::{NodeId, TypeConfig, app::App};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinearizerData {
   pub node_id: NodeId,
-  pub read_log_id: ReadLogId<TypeConfig>,
+  pub noop_log_id: LogIdOf<TypeConfig>,
+  pub committed: Option<LogIdOf<TypeConfig>>,
   pub applied: Option<LogIdOf<TypeConfig>>,
 }
 
@@ -102,7 +102,8 @@ pub async fn get_linearizer(State(app): State<Arc<App>>) -> impl IntoResponse {
     Ok(lin) => {
       let data = LinearizerData {
         node_id: *lin.node_id(),
-        read_log_id: *lin.read_log_id(),
+        noop_log_id: *lin.noop_log_id(),
+        committed: lin.committed().cloned(),
         applied: lin.applied().cloned(),
       };
       Ok(data)

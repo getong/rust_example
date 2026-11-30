@@ -138,8 +138,6 @@ impl RaftNetworkV2<openraft_rocksstore_crud::TypeConfig> for Libp2pConnection {
     req: AppendEntriesRequest,
     _option: RPCOption,
   ) -> Result<AppendResult<TypeConfig>, RPCError> {
-    let last_log_id = req.last_log_id();
-    let prev_log_id = req.prev_log_id.clone();
     let peer = self.factory.peer_for(self.target.clone()).await?;
     let resp = self
       .factory
@@ -149,7 +147,7 @@ impl RaftNetworkV2<openraft_rocksstore_crud::TypeConfig> for Libp2pConnection {
 
     match resp {
       RaftRpcResponse::AppendEntries(r) => r
-        .map(|response| response.into_append_result(prev_log_id, last_log_id))
+        .map(Into::into)
         .map_err(|e| RPCError::Unreachable(Unreachable::new(&e))),
       other => Err(RPCError::Unreachable(Unreachable::new(&NetErr(format!(
         "unexpected response: {other:?}"

@@ -19,7 +19,7 @@ use crate::{
   },
   rocksstore_crud::{RocksRequest, TypeConfig},
   store::{KvData, ensure_linearizable_read},
-  typ::{AppendEntriesResponse, Raft, Snapshot},
+  typ::{AppendReply, Raft, Snapshot},
   types_kv::Request as KvWriteRequest,
 };
 
@@ -286,7 +286,7 @@ async fn handle_inbound_rpc(group: crate::GroupHandle, request: RaftRpcOp) -> Ra
   match request {
     RaftRpcOp::AppendEntries(req) => {
       let res = raft.append_entries(req).await;
-      RaftRpcResponse::AppendEntries(res.map(AppendEntriesResponse::from))
+      RaftRpcResponse::AppendEntries(res.map(AppendReply::from))
     }
     RaftRpcOp::Vote(req) => {
       let res = raft.vote(req).await;

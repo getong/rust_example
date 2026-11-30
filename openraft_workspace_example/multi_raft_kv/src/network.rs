@@ -10,7 +10,6 @@ use openraft::{
     TransferLeaderResponse, VoteRequest, VoteResponse,
   },
 };
-use openraft_legacy::network_v1::AppendEntriesResponse;
 use openraft_multi::{GroupNetworkAdapter, GroupNetworkFactory, GroupRouter};
 
 use crate::{GroupId, NodeId, TypeConfig, router::Router, typ};
@@ -25,13 +24,11 @@ impl GroupRouter<TypeConfig, GroupId> for Router {
     rpc: AppendEntriesRequest<TypeConfig>,
     _option: RPCOption,
   ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-    let last_log_id = rpc.last_log_id();
-    let prev_log_id = rpc.prev_log_id;
-    let response: AppendEntriesResponse<TypeConfig> = self
+    let response: typ::AppendReply = self
       .send(target, &group_id, "/raft/append", rpc)
       .await
       .map_err(RPCError::Unreachable)?;
-    Ok(response.into_append_result(prev_log_id, last_log_id))
+    Ok(response.into())
   }
 
   async fn vote(

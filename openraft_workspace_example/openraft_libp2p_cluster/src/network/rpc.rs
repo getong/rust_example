@@ -7,7 +7,7 @@ use crate::{
   sqlite_sync_rpc::{SqliteSyncRpcRequestMessage, SqliteSyncRpcResponseMessage},
   tasks::rpc::{TaskRpcRequestMessage, TaskRpcResponseMessage},
   typ::{
-    AppendEntriesRequest, AppendEntriesResponse, ClientWriteError, ClientWriteResponse, RaftError,
+    AppendEntriesRequest, AppendReply, ClientWriteError, ClientWriteResponse, RaftError,
     RaftMetrics, SnapshotMeta, SnapshotResponse, Vote, VoteRequest, VoteResponse,
   },
   wasm_sync::{WasmSyncRequest, WasmSyncResponse},
@@ -58,7 +58,7 @@ pub enum RaftRpcOp {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RaftRpcResponse {
-  AppendEntries(Result<AppendEntriesResponse, RaftError>),
+  AppendEntries(Result<AppendReply, RaftError>),
   Vote(Result<VoteResponse, RaftError>),
   ClientWrite(Result<ClientWriteResponse, RaftError<ClientWriteError>>),
   GetMetrics(RaftMetrics),

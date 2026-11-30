@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use axum::{Json, extract::State, response::IntoResponse};
+use network_v2_http::AppendReply;
 use openraft::{
   Snapshot,
   errors::RaftError,
@@ -21,7 +22,7 @@ pub async fn append(
   req: Json<AppendEntriesRequest>,
 ) -> impl IntoResponse {
   let res = app.raft.append_entries(req.0).await;
-  Json(res.map(AppendEntriesResponse::from))
+  Json(res.map(AppendReply::from))
 }
 
 pub async fn snapshot(

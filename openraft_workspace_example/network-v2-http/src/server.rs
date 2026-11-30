@@ -16,9 +16,10 @@ use openraft::{
   raft::{SnapshotResponse, TransferLeaderResponse},
   storage::RaftStateMachine,
 };
-use openraft_legacy::network_v1::AppendEntriesResponse;
 use serde::Serialize;
 use tokio::net::TcpListener;
+
+use crate::AppendReply;
 
 pub struct Server<C, SM>
 where
@@ -98,12 +99,7 @@ where
     "/append" => {
       let req = serde_json::from_slice(&body).map_err(bad_request)?;
 
-      json_response(
-        &raft
-          .append_entries(req)
-          .await
-          .map(AppendEntriesResponse::from),
-      )
+      json_response(&raft.append_entries(req).await.map(AppendReply::from))
     }
     "/snapshot" => {
       let (vote, meta, data) = serde_json::from_slice(&body).map_err(bad_request)?;

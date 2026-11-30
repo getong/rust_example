@@ -86,8 +86,6 @@ where
     req: AppendEntriesRequest,
     _option: RPCOption,
   ) -> Result<AppendResult<TypeConfig>, RPCError> {
-    let last_log_id = req.last_log_id();
-    let prev_log_id = req.prev_log_id.clone();
     // Leader-side replication latency: full RPC round-trip to one follower.
     let started = std::time::Instant::now();
     let result = self.send_op(RaftRpcOp::AppendEntries(req)).await;
@@ -99,7 +97,7 @@ where
     let response = result.map_err(RPCError::Unreachable)?;
     match response {
       RaftRpcResponse::AppendEntries(result) => result
-        .map(|response| response.into_append_result(prev_log_id, last_log_id))
+        .map(Into::into)
         .map_err(|err| RPCError::Unreachable(Unreachable::new(&err))),
       other => Err(RPCError::Unreachable(Unreachable::new(
         &ClusterError::bridge(format!("unexpected response: {other:?}")),
