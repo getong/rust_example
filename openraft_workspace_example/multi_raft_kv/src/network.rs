@@ -6,10 +6,11 @@ use openraft::{
   error::{RPCError, ReplicationClosed, StreamingError},
   network::{Backoff, RPCOption, RaftNetworkFactory},
   raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse,
-    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
   },
 };
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use openraft_multi::{GroupNetworkAdapter, GroupNetworkFactory, GroupRouter};
 
 use crate::{GroupId, NodeId, TypeConfig, router::Router, typ};

@@ -5,11 +5,12 @@ use openraft::{
   errors::{NetworkError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable},
   network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2},
   raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse,
-    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
   },
   type_config::alias::{SnapshotOf, VoteOf},
 };
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use reqwest::Client as HttpClient;
 use serde::{Serialize, de::DeserializeOwned};
 

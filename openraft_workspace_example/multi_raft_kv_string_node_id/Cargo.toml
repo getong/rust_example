@@ -10,6 +10,7 @@ openraft = { version = "0.10.2", default-features = false, features = [
   "tokio-rt",
   "type-alias",
 ] }
+openraft-legacy = { version = "0.10.2", features = ["serde"] }
 openraft-multi = { version = "0.10.2" }
 rand = "0.10.4"
 serde = { version = "1.0.229", features = ["derive"] }

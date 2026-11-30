@@ -13,9 +13,10 @@ use hyper_util::rt::TokioIo;
 use openraft::{
   NodeInfo, RaftTypeConfig, Snapshot,
   errors::RaftError,
-  raft::{AppendEntriesResponse, SnapshotResponse, TransferLeaderResponse},
+  raft::{SnapshotResponse, TransferLeaderResponse},
   storage::RaftStateMachine,
 };
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use serde::Serialize;
 use tokio::net::TcpListener;
 
