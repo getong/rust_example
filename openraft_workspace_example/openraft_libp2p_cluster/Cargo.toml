@@ -32,7 +32,7 @@ p1-compat = [
 ]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arc-swap = "1"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = [
@@ -42,7 +42,7 @@ axum = { version = "0.8.9", default-features = false, features = [
 ] }
 base64 = "0.23"
 bytes = "1"
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 console-subscriber = "0.5.0"
 dotenvy = "0.15.7"
 futures = "0.3.34"
@@ -71,7 +71,7 @@ libp2p = { version = "0.57.1", features = [
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 once_cell = "1.21.4"
-openraft = { version = "0.10.1", features = [
+openraft = { version = "0.10.2", features = [
   "serde",
   "type-alias",
   "tokio-rt",
@@ -79,7 +79,7 @@ openraft = { version = "0.10.1", features = [
 petgraph = "0.8.3"
 prost = "0.14.6"
 rayon = "1.12.0"
-redis = { version = "1.8.2", features = [
+redis = { version = "1.8.3", features = [
   "aio",
   "tokio-comp",
   "connection-manager",

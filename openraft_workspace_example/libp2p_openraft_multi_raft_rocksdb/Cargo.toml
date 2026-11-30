@@ -16,7 +16,7 @@ name = "lpmr-status"
 path = "src/bin/status.rs"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 # rc.10 requires futures-timer 3.0.4, incompatible with libp2p-swarm 0.48.
 apalis = { version = "=1.0.0-rc.9", features = ["retry"] }
 apalis-core = "=1.0.0-rc.9"
@@ -27,7 +27,7 @@ axum = { version = "0.8.9", default-features = false, features = [
   "tokio",
 ] }
 byteorder = "1.5.0"
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 console-subscriber = "0.5.0"
 futures = "0.3.34"
 graphviz-rust = "0.9.10"
@@ -50,14 +50,14 @@ libp2p = { version = "0.57.1", features = [
   "yamux",
 ] }
 once_cell = "1.21.4"
-openraft = { version = "0.10.1", features = [
+openraft = { version = "0.10.2", features = [
   "serde",
   "type-alias",
 ] }
 petgraph = "0.8.3"
 prost = "0.14.6"
 rand = "0.10"
-redis = { version = "1.8.2", features = ["aio", "tokio-comp", "connection-manager"] }
+redis = { version = "1.8.3", features = ["aio", "tokio-comp", "connection-manager"] }
 rocksdb = "0.25.0"
 serde = { version = "1.0.229", features = ["derive"] }
 sonic-rs = "0.5.12"

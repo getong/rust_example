@@ -7,14 +7,14 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8"
-clap = { version = "4.6.9", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 client-http = { path = "../client-http" }
 env_logger = "0.11.12"
 futures = "0.3.34"
 log-mem = { path = "../log-mem" }
 mem-log = { path = "../mem-log" }
 network-v2-http = { path = "../network-v2-http" }
-openraft = { version = "0.10.1", features = [
+openraft = { version = "0.10.2", features = [
   "serde",
   "type-alias",
 ] }
