@@ -6,7 +6,7 @@ description = "Modular gpui-kit chart demos: Line / Bar / Area / Pie / Radar / C
 license = "MIT"
 
 [dependencies]
-gpui-kit = "0.11.0"
+gpui-kit = "0.12.0"
 
 # 分功能（feature）开关：每种图表一个 feature，可单独编译某一类演示。
 # Per-chart Cargo features; build with `--no-default-features --features line` etc.
@@ -22,7 +22,7 @@ sankey = []
 
 # 无头 UI 测试 / headless rendering tests
 [dev-dependencies]
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
+gpui-kit = { version = "0.12.0", features = ["test-support"] }
 image = "0.25"
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
