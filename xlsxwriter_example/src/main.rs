@@ -1,20 +1,23 @@
-use xlsxwriter::*;
+use xlsxwriter::prelude::{
+  Format, FormatAlignment, FormatColor, FormatUnderline, FormatVerticalAlignment, Workbook,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // println!("Hello, world!");
   let workbook = Workbook::new("target/simple1.xlsx")?;
-  let format1 = workbook.add_format().set_font_color(FormatColor::Red);
+  let mut format1 = Format::new();
+  format1.set_font_color(FormatColor::Red);
 
-  let format2 = workbook
-    .add_format()
+  let mut format2 = Format::new();
+  format2
     .set_font_color(FormatColor::Blue)
     .set_underline(FormatUnderline::Single);
 
-  let format3 = workbook
-    .add_format()
+  let mut format3 = Format::new();
+  format3
     .set_font_color(FormatColor::Green)
     .set_align(FormatAlignment::CenterAcross)
-    .set_align(FormatAlignment::VerticalCenter);
+    .set_vertical_align(FormatVerticalAlignment::VerticalCenter);
 
   let mut sheet1 = workbook.add_worksheet(None)?;
   sheet1.write_string(0, 0, "Red text", Some(&format1))?;
