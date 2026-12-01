@@ -9,7 +9,7 @@ fn main() {
   let tokens: Vec<_> = (0 .. 12_000)
     .map(|i| AddedToken::from(format!("[SPECIAL_{}]", i), i % 2 == 0))
     .collect();
-  tokenizer.add_tokens(&tokens);
+  tokenizer.add_tokens(tokens).unwrap();
   tokenizer.save("_tok.json", true).unwrap();
   println!("Save took {:?}", start.elapsed());
   let start = std::time::Instant::now();
