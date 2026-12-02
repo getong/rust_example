@@ -1,19 +1,15 @@
 //! 用 axum 实现的最小服务端渲染页面。
 //!
 //! 运行: cargo run -p axum_vs_topcoat_example --bin axum_app
-//! 然后访问 http://127.0.0.1:3000
+//! 然后使用 pq_client 访问 https://localhost:3000。
 
 use axum::{Router, response::Html, routing::get};
+use axum_vs_topcoat_example::tls;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
   let app = Router::new().route("/", get(home));
-
-  let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
-    .await
-    .unwrap();
-  println!("axum app listening on http://127.0.0.1:3000");
-  axum::serve(listener, app).await.unwrap();
+  tls::serve("axum_app", app).await
 }
 
 async fn home() -> Html<&'static str> {

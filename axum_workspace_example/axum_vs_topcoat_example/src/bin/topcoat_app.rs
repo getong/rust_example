@@ -1,21 +1,22 @@
 //! 用 topcoat 实现的最小服务端渲染页面。
 //!
 //! 运行: cargo run -p axum_vs_topcoat_example --bin topcoat_app
-//! 然后访问 http://127.0.0.1:3000
+//! 然后使用 pq_client 访问 https://localhost:3000。
 //! 监听地址可用 HOST / PORT 环境变量覆盖（默认 127.0.0.1:3000）。
 
+use axum_vs_topcoat_example::tls;
 use topcoat::{
   Result,
   context::Cx,
-  router::{Router, RouterBuilderDiscoverExt, page},
+  router::{Router, RouterBuilderDiscoverExt, page, tower::TowerService},
   view::{View, component, view},
 };
 
 #[tokio::main]
-async fn main() {
-  topcoat::start(Router::builder().discover().build())
-    .await
-    .unwrap();
+async fn main() -> anyhow::Result<()> {
+  let topcoat = TowerService::new(Router::builder().discover().build());
+  let app = axum::Router::new().fallback_service(topcoat);
+  tls::serve("topcoat_app", app).await
 }
 
 #[page("/")]
