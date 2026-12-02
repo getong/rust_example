@@ -6,7 +6,7 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
-axum-streams = { version = "0.30.0", features = ["protobuf"] }
+axum-streams = { version = "0.31.0", features = ["protobuf"] }
 prost = "0.14.6"
 prost-types = "0.14.6"
 tokio = { version = "1.54.1", features = ["full"] }
