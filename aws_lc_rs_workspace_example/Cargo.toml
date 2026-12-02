@@ -9,4 +9,5 @@ members = [
   "serve_pem",
   "encrypt_file",
   "aws_lc_rs_blake2s_256_example",
+  "rustls_example",
 ]
