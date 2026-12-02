@@ -29,7 +29,7 @@ cargo run -p rustls_example -- tls mlkem1024 ml-dsa-87
 cargo run -p rustls_example -- tls x25519mlkem768 ecdsa
 ```
 
-依赖固定为 rustls **0.23.46**、aws-lc-rs **1.19.0**、rcgen **0.14.10**；SHAKE 使用 RustCrypto `sha3` 0.10 系列。rcgen 的最低 Rust 版本为 1.88，本包使用 Rust 2024 edition。首次构建 AWS-LC 需要本机 C/C++ 编译工具链及 CMake；macOS 可使用 Xcode Command Line Tools 和 CMake。
+依赖版本要求为 rustls **0.23.46**、aws-lc-rs **1.19.0**、rcgen **0.14.10**；SHAKE 使用 RustCrypto `shake` 0.1 系列。rcgen 的最低 Rust 版本为 1.88，本包使用 Rust 2024 edition。首次构建 AWS-LC 需要本机 C/C++ 编译工具链及 CMake；macOS 可使用 Xcode Command Line Tools 和 CMake。
 
 rustls、rcgen 都关闭默认 feature，显式启用 AWS-LC；rustls 只启用 TLS 1.3 需要的功能。每个连接通过 `builder_with_provider` 指定 provider，无须安装进程全局默认 provider，也不会因同一 workspace 中其他包启用 ring 而选错 provider。Cargo 的 feature 合并可能仍让构建产物包含其他后端，示例连接使用的后端由代码显式确定。
 
@@ -107,5 +107,5 @@ cargo run -p rustls_example -- all
 - [aws-lc-rs 1.19.0 KEM](https://docs.rs/aws-lc-rs/1.19.0/aws_lc_rs/kem/index.html)
 - [aws-lc-rs 1.19.0 signature](https://docs.rs/aws-lc-rs/1.19.0/aws_lc_rs/signature/index.html)
 - [rcgen 0.14.10](https://docs.rs/rcgen/0.14.10/rcgen/)
-- [RustCrypto SHA-3 / SHAKE](https://docs.rs/sha3/0.10.9/sha3/)
+- [RustCrypto SHAKE](https://docs.rs/shake/0.1.0/shake/)
 - [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)、[FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)、[FIPS 202](https://csrc.nist.gov/pubs/fips/202/final)

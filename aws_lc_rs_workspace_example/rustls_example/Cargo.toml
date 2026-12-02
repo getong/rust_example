@@ -5,7 +5,13 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
-aws-lc-rs = "=1.19.0"
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
-sha3 = "0.10.9"
+aws-lc-rs = "1.19.0"
+rcgen = { version = "0.14.10", default-features = false, features = [
+  "aws_lc_rs",
+] }
+rustls = { version = "0.23.46", default-features = false, features = [
+  "aws_lc_rs",
+  "std",
+  "prefer-post-quantum",
+] }
+shake = "0.1.0"

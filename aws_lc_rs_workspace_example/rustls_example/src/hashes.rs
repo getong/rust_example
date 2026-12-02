@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use anyhow::{Result, ensure};
 use aws_lc_rs::digest;
-use sha3::{
+use shake::{
   Shake128, Shake256,
   digest::{ExtendableOutput, Update, XofReader},
 };
@@ -60,8 +60,8 @@ pub fn run() -> Result<()> {
   shake256.update(b"bc");
   let mut output256 = [0; 64];
   let mut reader = shake256.finalize_xof();
-  reader.read(&mut output256[.. 32]);
-  reader.read(&mut output256[32 ..]);
+  reader.read(&mut output256[..32]);
+  reader.read(&mut output256[32..]);
   let encoded256 = hex(&output256)?;
   ensure!(
     encoded256
