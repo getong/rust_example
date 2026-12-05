@@ -1,0 +1,8 @@
+[package]
+name = "influxdb3_rust_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+influxdb3-client = "0.3.0"
+tokio = { version = "1.54.1", features = ["full"] }
