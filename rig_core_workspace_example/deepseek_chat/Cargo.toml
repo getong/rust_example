@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 dotenvy = "0.15.7"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
-rig-core = "0.46.0"
-rig-reqwest = "0.46.0"
+rig-core = "0.47.2"
+rig-reqwest = "0.47.2"
 tokio = { version = "1.54.1", features = ["full"] }
