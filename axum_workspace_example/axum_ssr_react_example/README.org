@@ -165,7 +165,7 @@ client/
 #+begin_src toml
 [dependencies]
 axum = "0.8.4"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = "1.1.0"
 dotenvy = "0.15"
 once_cell = "1.20.2"
 serde = { version = "1.0", features = ["derive"] }

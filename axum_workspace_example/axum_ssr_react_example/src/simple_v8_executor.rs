@@ -1,3 +1,5 @@
+use jiff::{SignedDuration, Timestamp};
+
 use crate::config::STREAM_CONFIG;
 
 // Simple V8 executor that directly runs JavaScript without SSR
@@ -19,8 +21,8 @@ impl SimpleV8Executor {
                         "role": if user_id == "john" { "admin" } else { "user" }
                     },
                     "api_key": &STREAM_CONFIG.api_key,
-                    "expires_at": chrono::Utc::now().checked_add_signed(chrono::Duration::days(1)).unwrap().to_rfc3339(),
-                    "issued_at": chrono::Utc::now().to_rfc3339(),
+                    "expires_at": Timestamp::now().checked_add(SignedDuration::from_hours(24)).expect("token expiration is within timestamp range").to_string(),
+                    "issued_at": Timestamp::now().to_string(),
                     "processing_time_ms": 10
                 }).to_string()
             }
@@ -79,7 +81,7 @@ impl SimpleV8Executor {
                         }
                     },
                     "metadata": {
-                        "generated_at": chrono::Utc::now().to_rfc3339(),
+                        "generated_at": Timestamp::now().to_string(),
                         "api_key": STREAM_CONFIG.api_key.chars().take(8).collect::<String>() + "..."
                     },
                     "processing_time_ms": 12
@@ -107,7 +109,7 @@ impl SimpleV8Executor {
                         "sdk_version": "9.14.0",
                         "implementation": "Rust V8 Integration"
                     },
-                    "timestamp": chrono::Utc::now().to_rfc3339()
+                    "timestamp": Timestamp::now().to_string()
                 }).to_string()
             }
 
@@ -123,7 +125,7 @@ impl SimpleV8Executor {
   fn generate_token(user_id: &str) -> String {
     // Simple token generation using Stream Chat pattern
     let header = base64::encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-    let now = chrono::Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let exp = now + 86400; // 24 hours
 
     let payload = serde_json::json!({

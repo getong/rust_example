@@ -1,10 +1,5 @@
-use userp::{
-  prelude::*,
-  reexports::{
-    chrono::{DateTime, Utc},
-    uuid::Uuid,
-  },
-};
+use jiff::Timestamp;
+use userp::{prelude::*, reexports::uuid::Uuid};
 
 #[derive(Debug, Clone)]
 pub struct MyUser {
@@ -47,7 +42,7 @@ pub struct MyOAuthToken {
   pub provider_user_id: String,
   pub access_token: String,
   pub refresh_token: Option<String>,
-  pub expires: Option<DateTime<Utc>>,
+  pub expires: Option<Timestamp>,
   pub scopes: Vec<String>,
 }
 

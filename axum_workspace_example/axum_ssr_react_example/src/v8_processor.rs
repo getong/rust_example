@@ -1,5 +1,6 @@
 use std::{fs, sync::Mutex};
 
+use jiff::Timestamp;
 use once_cell::sync::Lazy;
 
 // use ssr_rs::v8;
@@ -207,7 +208,7 @@ impl V8TypeScriptProcessor {
     // Create JSON response matching TypeScript interface
     let result = serde_json::json!({
       "status": status,
-      "timestamp": chrono::Utc::now().to_rfc3339(),
+      "timestamp": Timestamp::now().to_string(),
       "request": {
         "path": path,
         "referrer": request.referrer(),
@@ -270,7 +271,7 @@ impl V8TypeScriptProcessor {
             "id": user_id,
             "username": username,
             "email": format!("{}@example.com", username),
-            "created_at": chrono::Utc::now().to_rfc3339(),
+            "created_at": Timestamp::now().to_string(),
             "profile": {
               "first_name": first_name,
               "last_name": last_name,
@@ -288,7 +289,7 @@ impl V8TypeScriptProcessor {
               "following_count": (user_id * 13) % 500
             }
           },
-          "timestamp": chrono::Utc::now().to_rfc3339(),
+          "timestamp": Timestamp::now().to_string(),
           "processing_time_ms": 45
         })
       }
@@ -328,7 +329,7 @@ impl V8TypeScriptProcessor {
         serde_json::json!({
           "success": true,
           "data": users,
-          "timestamp": chrono::Utc::now().to_rfc3339(),
+          "timestamp": Timestamp::now().to_string(),
           "processing_time_ms": 23
         })
       }
@@ -357,7 +358,7 @@ impl V8TypeScriptProcessor {
               })
             }).collect::<Vec<_>>()
           },
-          "timestamp": chrono::Utc::now().to_rfc3339(),
+          "timestamp": Timestamp::now().to_string(),
           "processing_time_ms": 12
         })
       }
@@ -366,7 +367,7 @@ impl V8TypeScriptProcessor {
         serde_json::json!({
           "success": false,
           "error": format!("Unknown request type: {}", request_type),
-          "timestamp": chrono::Utc::now().to_rfc3339(),
+          "timestamp": Timestamp::now().to_string(),
           "processing_time_ms": 0
         })
       }
@@ -401,7 +402,7 @@ impl V8TypeScriptProcessor {
                 "api_source": "jsonplaceholder.typicode.com (simulated)",
                 "cached": false
               },
-              "timestamp": chrono::Utc::now().to_rfc3339(),
+              "timestamp": Timestamp::now().to_string(),
               "processing_time_ms": 12
             }),
             2 => serde_json::json!({
@@ -419,14 +420,14 @@ impl V8TypeScriptProcessor {
                 "api_source": "jsonplaceholder.typicode.com (simulated)",
                 "cached": true
               },
-              "timestamp": chrono::Utc::now().to_rfc3339(),
+              "timestamp": Timestamp::now().to_string(),
               "processing_time_ms": 8
             }),
             _ => serde_json::json!({
               "success": false,
               "error": format!("Post with id {} not found", post_id),
               "endpoint": format!("posts/{}", post_id),
-              "timestamp": chrono::Utc::now().to_rfc3339(),
+              "timestamp": Timestamp::now().to_string(),
               "processing_time_ms": 5
             }),
           }
@@ -461,7 +462,7 @@ impl V8TypeScriptProcessor {
               "api_source": "jsonplaceholder.typicode.com (simulated)",
               "cached": false
             },
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "processing_time_ms": 23
           })
         }
@@ -503,7 +504,7 @@ impl V8TypeScriptProcessor {
                 "api_source": "jsonplaceholder.typicode.com (simulated)",
                 "cached": false
               },
-              "timestamp": chrono::Utc::now().to_rfc3339(),
+              "timestamp": Timestamp::now().to_string(),
               "processing_time_ms": 15
             }),
             2 => serde_json::json!({
@@ -538,14 +539,14 @@ impl V8TypeScriptProcessor {
                 "api_source": "jsonplaceholder.typicode.com (simulated)",
                 "cached": true
               },
-              "timestamp": chrono::Utc::now().to_rfc3339(),
+              "timestamp": Timestamp::now().to_string(),
               "processing_time_ms": 9
             }),
             _ => serde_json::json!({
               "success": false,
               "error": format!("User with id {} not found", user_id),
               "endpoint": format!("users/{}", user_id),
-              "timestamp": chrono::Utc::now().to_rfc3339(),
+              "timestamp": Timestamp::now().to_string(),
               "processing_time_ms": 3
             }),
           }
@@ -574,7 +575,7 @@ impl V8TypeScriptProcessor {
               "api_source": "jsonplaceholder.typicode.com (simulated)",
               "cached": false
             },
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "processing_time_ms": 18
           })
         }
@@ -596,7 +597,7 @@ impl V8TypeScriptProcessor {
             "api_source": "jsonplaceholder.typicode.com (simulated)",
             "cached": false
           },
-          "timestamp": chrono::Utc::now().to_rfc3339(),
+          "timestamp": Timestamp::now().to_string(),
           "processing_time_ms": 14
         })
       }
@@ -605,7 +606,7 @@ impl V8TypeScriptProcessor {
         "success": false,
         "error": format!("Unknown endpoint: {}", endpoint),
         "available_endpoints": ["posts", "users", "comments", "albums", "photos", "todos"],
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": Timestamp::now().to_string(),
         "processing_time_ms": 2
       }),
     };
@@ -651,7 +652,7 @@ impl V8TypeScriptProcessor {
           "processing_type": "aggregated_data",
           "api_source": "jsonplaceholder.typicode.com (simulated)"
         },
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": Timestamp::now().to_string(),
         "processing_time_ms": 28
       }),
       2 => serde_json::json!({
@@ -681,13 +682,13 @@ impl V8TypeScriptProcessor {
           "processing_type": "aggregated_data",
           "api_source": "jsonplaceholder.typicode.com (simulated)"
         },
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": Timestamp::now().to_string(),
         "processing_time_ms": 22
       }),
       _ => serde_json::json!({
         "success": false,
         "error": format!("User with id {} not found", user_id),
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": Timestamp::now().to_string(),
         "processing_time_ms": 5
       }),
     };
@@ -739,7 +740,7 @@ impl V8TypeScriptProcessor {
           "todos": 4
         }
       },
-      "timestamp": chrono::Utc::now().to_rfc3339(),
+      "timestamp": Timestamp::now().to_string(),
       "processing_time_ms": 35
     });
 
@@ -824,15 +825,15 @@ impl V8TypeScriptProcessor {
                   "id": "msg1",
                   "text": "Welcome to the team chat! 🎉",
                   "user": { "id": "john", "name": "John Doe" },
-                  "created_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 2 * 60 * 60, 0)
-                    .unwrap_or_else(|| chrono::Utc::now())
-                    .to_rfc3339()
+                  "created_at": Timestamp::from_second(Timestamp::now().as_second() - 2 * 60 * 60)
+                    .unwrap_or_else(|_| Timestamp::now())
+                    .to_string()
                 }
               ],
               "unread_count": 2,
-              "last_message_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 30 * 60, 0)
-                .unwrap_or_else(|| chrono::Utc::now())
-                .to_rfc3339()
+              "last_message_at": Timestamp::from_second(Timestamp::now().as_second() - 30 * 60)
+                .unwrap_or_else(|_| Timestamp::now())
+                .to_string()
             },
             {
               "id": "engineering",
@@ -845,15 +846,15 @@ impl V8TypeScriptProcessor {
                   "id": "msg2",
                   "text": "Let's review the new API design",
                   "user": { "id": "jane", "name": "Jane Smith" },
-                  "created_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 60 * 60, 0)
-                    .unwrap_or_else(|| chrono::Utc::now())
-                    .to_rfc3339()
+                  "created_at": Timestamp::from_second(Timestamp::now().as_second() - 60 * 60)
+                    .unwrap_or_else(|_| Timestamp::now())
+                    .to_string()
                 }
               ],
               "unread_count": 0,
-              "last_message_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 60 * 60, 0)
-                .unwrap_or_else(|| chrono::Utc::now())
-                .to_rfc3339()
+              "last_message_at": Timestamp::from_second(Timestamp::now().as_second() - 60 * 60)
+                .unwrap_or_else(|_| Timestamp::now())
+                .to_string()
             }
           ],
           "stats": {
@@ -865,12 +866,12 @@ impl V8TypeScriptProcessor {
         },
         "metadata": {
           "api_version": "v1.0",
-          "server_time": chrono::Utc::now().to_rfc3339(),
+          "server_time": Timestamp::now().to_string(),
           "rate_limit": {
             "remaining": 998,
-            "reset_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + 60 * 60, 0)
-              .unwrap_or_else(|| chrono::Utc::now())
-              .to_rfc3339()
+            "reset_at": Timestamp::from_second(Timestamp::now().as_second() + 60 * 60)
+              .unwrap_or_else(|_| Timestamp::now())
+              .to_string()
           }
         },
         "processing_time_ms": 28
@@ -891,9 +892,9 @@ impl V8TypeScriptProcessor {
               "name": "General Discussion",
               "members": ["john", "jane", "bob", "alice"],
               "unread_count": 1,
-              "last_message_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 15 * 60, 0)
-                .unwrap_or_else(|| chrono::Utc::now())
-                .to_rfc3339()
+              "last_message_at": Timestamp::from_second(Timestamp::now().as_second() - 15 * 60)
+                .unwrap_or_else(|_| Timestamp::now())
+                .to_string()
             },
             {
               "id": "engineering",
@@ -901,9 +902,9 @@ impl V8TypeScriptProcessor {
               "name": "Engineering Team",
               "members": ["john", "jane"],
               "unread_count": 0,
-              "last_message_at": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 60 * 60, 0)
-                .unwrap_or_else(|| chrono::Utc::now())
-                .to_rfc3339()
+              "last_message_at": Timestamp::from_second(Timestamp::now().as_second() - 60 * 60)
+                .unwrap_or_else(|_| Timestamp::now())
+                .to_string()
             }
           ],
           "stats": {
@@ -961,9 +962,9 @@ impl V8TypeScriptProcessor {
         "messages": {
           "total": 3,
           "avg_length": 28,
-          "recent_activity": chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - 60 * 60, 0)
-            .unwrap_or_else(|| chrono::Utc::now())
-            .to_rfc3339()
+          "recent_activity": Timestamp::from_second(Timestamp::now().as_second() - 60 * 60)
+            .unwrap_or_else(|_| Timestamp::now())
+            .to_string()
         },
         "engagement": {
           "active_users_today": 3,
@@ -972,7 +973,7 @@ impl V8TypeScriptProcessor {
         }
       },
       "metadata": {
-        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "generated_at": Timestamp::now().to_string(),
         "config": {
           "api_key": "demo_api_...",
           "base_url": "https://chat.stream-io-api.com"
@@ -1098,7 +1099,7 @@ impl V8TypeScriptProcessor {
           }
         }
       },
-      "timestamp": chrono::Utc::now().to_rfc3339(),
+      "timestamp": Timestamp::now().to_string(),
       "processing_time_ms": 8
     });
 

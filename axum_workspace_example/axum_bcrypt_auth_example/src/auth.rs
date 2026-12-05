@@ -7,7 +7,7 @@ use axum::{
   response::IntoResponse,
 };
 use bcrypt::verify;
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, TokenData, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -46,10 +46,12 @@ impl IntoResponse for AuthError {
 pub fn encode_jwt(email: String) -> Result<String, StatusCode> {
   let jwt_token: String = "randomstring".to_string();
 
-  let now = Utc::now();
-  let expire: chrono::TimeDelta = Duration::hours(24);
-  let exp: usize = (now + expire).timestamp() as usize;
-  let iat: usize = now.timestamp() as usize;
+  let now = Timestamp::now();
+  let exp = now
+    .checked_add(SignedDuration::from_hours(24))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .as_second() as usize;
+  let iat = now.as_second() as usize;
 
   let claim = Cliams { iat, exp, email };
   let secret = jwt_token.clone();

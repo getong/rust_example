@@ -1,7 +1,7 @@
 use std::{cell::RefCell, fs::read_to_string, time::Instant};
 
 use axum::{Router, extract::Query, response::Html, routing::get};
-use chrono::Datelike;
+use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ssr_rs::Ssr;
@@ -271,7 +271,7 @@ async fn calc_demo(Query(_params): Query<QueryParams>) -> Html<String> {
         b,
         result,
         start.elapsed(),
-        chrono::Utc::now().to_rfc3339(),
+        Timestamp::now().to_string(),
         a,
         b,
         a + b,
@@ -419,7 +419,7 @@ async fn fetch_demo(Query(params): Query<QueryParams>) -> Html<String> {
           serde_json::json!({
             "url": "TypeScript: getWeatherData()",
             "method": "SSR Function Call",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "message": "Data from TypeScript getWeatherData function",
             "ts_function": ts_function,
             "ts_result": json,
@@ -449,7 +449,7 @@ async fn fetch_demo(Query(params): Query<QueryParams>) -> Html<String> {
           serde_json::json!({
             "url": "TypeScript: processBusinessLogic()",
             "method": "SSR Function Call",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "message": "Business data from TypeScript transformed to products format",
             "ts_function": ts_function,
             "ts_result": json,
@@ -483,7 +483,7 @@ async fn fetch_demo(Query(params): Query<QueryParams>) -> Html<String> {
           serde_json::json!({
             "url": "TypeScript: getSystemInfo()",
             "method": "SSR Function Call",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "message": "System info from TypeScript function",
             "ts_function": ts_function,
             "ts_result": json,
@@ -504,7 +504,7 @@ async fn fetch_demo(Query(params): Query<QueryParams>) -> Html<String> {
           serde_json::json!({
             "url": "TypeScript: getUserProfile()",
             "method": "SSR Function Call",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "message": "User profile from TypeScript function",
             "ts_function": ts_function,
             "ts_result": json,
@@ -529,7 +529,7 @@ async fn fetch_demo(Query(params): Query<QueryParams>) -> Html<String> {
           serde_json::json!({
             "url": format!("TypeScript: {}()", ts_function),
             "method": "SSR Function Call (Fallback)",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": Timestamp::now().to_string(),
             "message": "Could not decode JSON from TypeScript function",
             "ts_function": ts_function,
             "raw_result": fetch_result,
@@ -934,7 +934,7 @@ async fn data_demo(Query(_params): Query<QueryParams>) -> Html<String> {
       ))
       .collect::<Vec<_>>()
       .join(""),
-    chrono::Utc::now().to_rfc3339()
+    Timestamp::now().to_string()
   );
 
   render_custom_html(&data_html, "Data Processing Demo")
@@ -943,8 +943,9 @@ async fn data_demo(Query(_params): Query<QueryParams>) -> Html<String> {
 // Demonstrate calling TypeScript utility function
 async fn time_demo() -> Html<String> {
   let _start = Instant::now();
-  let rust_utc = chrono::Utc::now();
-  let rust_local = chrono::Local::now();
+  let now = Timestamp::now();
+  let rust_utc = now.to_zoned_datetime(TimeZone::UTC);
+  let rust_local = now.to_zoned_datetime(TimeZone::system());
 
   let time_html = format!(
     r#"
@@ -972,7 +973,7 @@ async fn time_demo() -> Html<String> {
           <tr><td>RFC 3339 Format:</td><td>{}</td></tr>
           <tr><td>Day of Year:</td><td>{}</td></tr>
           <tr><td>Week of Year:</td><td>{}</td></tr>
-          <tr><td>Processing Engine:</td><td>Rust chrono library</td></tr>
+          <tr><td>Processing Engine:</td><td>Rust jiff library</td></tr>
         </table>
       </div>
     </div>
@@ -990,16 +991,16 @@ async fn time_demo() -> Html<String> {
       .time-details td:first-child {{ font-weight: bold; width: 40%; }}
     </style>
     "#,
-    rust_utc.format("%H:%M:%S"),
-    rust_utc.format("%Y-%m-%d"),
-    rust_local.format("%H:%M:%S"),
-    rust_local.format("%Y-%m-%d"),
-    rust_local.format("%Z"),
-    rust_utc.timestamp(),
-    rust_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    rust_utc.to_rfc3339(),
-    rust_utc.ordinal(),
-    rust_utc.iso_week().week()
+    rust_utc.strftime("%H:%M:%S"),
+    rust_utc.strftime("%Y-%m-%d"),
+    rust_local.strftime("%H:%M:%S"),
+    rust_local.strftime("%Y-%m-%d"),
+    rust_local.strftime("%Z"),
+    now.as_second(),
+    format!("{now:.0}"),
+    now,
+    rust_utc.day_of_year(),
+    rust_utc.iso_week_date().week()
   );
 
   render_custom_html(&time_html, "Time Synchronization Demo")
@@ -1115,7 +1116,7 @@ async fn weather_demo() -> Html<String> {
         condition: "Rain".to_string(),
       },
     ],
-    timestamp: chrono::Utc::now().to_rfc3339(),
+    timestamp: Timestamp::now().to_string(),
   };
 
   println!("Generated weather data: {:?}", weather);
@@ -1222,7 +1223,7 @@ async fn business_demo() -> Html<String> {
           "averageMonthlyRevenue": total_revenue / 4,
           "growthRate": "18.5%"
       },
-      "calculatedAt": chrono::Utc::now().to_rfc3339()
+      "calculatedAt": Timestamp::now().to_string()
   });
 
   println!("Generated business data: {:?}", business_data);
@@ -1264,7 +1265,7 @@ async fn dashboard_demo() -> Html<String> {
         condition: "Rain".to_string(),
       },
     ],
-    timestamp: chrono::Utc::now().to_rfc3339(),
+    timestamp: Timestamp::now().to_string(),
   };
 
   let profile = UserProfile {
@@ -1413,9 +1414,10 @@ fn generate_weather_html(weather: &WeatherData) -> String {
       ))
       .collect::<Vec<_>>()
       .join(""),
-    timestamp = chrono::DateTime::parse_from_rfc3339(&weather.timestamp)
-      .unwrap_or_else(|_| chrono::Utc::now().into())
-      .format("%Y-%m-%d %H:%M:%S")
+    timestamp = jiff::fmt::temporal::Pieces::parse(&weather.timestamp)
+      .map(|pieces| pieces.date().to_datetime(pieces.time().unwrap_or_default()))
+      .unwrap_or_else(|_| Timestamp::now().to_zoned_datetime(TimeZone::UTC).datetime())
+      .strftime("%Y-%m-%d %H:%M:%S")
   )
 }
 
