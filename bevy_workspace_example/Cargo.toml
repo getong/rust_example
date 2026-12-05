@@ -27,7 +27,7 @@ bevy = { version = "0.20.1", default-features = false }
 bevy_animation_graph = "0.11"
 bevy_ecs = "0.20.1"
 bevy_hanabi = { version = "0.20", default-features = false, features = ["3d"] }
-bevy_replicon = { version = "0.45.8", default-features = false }
+bevy_replicon = { version = "0.45.9", default-features = false }
 kameo = { version = "0.22.2", features = ["remote"] }
 lightyear = { version = "0.31.0", default-features = false }
 prost = "0.14.6"
