@@ -52,7 +52,7 @@ impl Renderer {
       .formats
       .iter()
       .copied()
-      .find(wgpu::TextureFormat::is_srgb)
+      .find(wgpu::TextureFormat::has_srgb_suffix)
       .or_else(|| capabilities.formats.first().copied())
       .ok_or("window surface has no supported texture formats")?;
 
@@ -61,6 +61,7 @@ impl Renderer {
         label: Some("shared-device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
+        default_queue: wgpu::QueueDescriptor::default(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
@@ -162,7 +163,7 @@ impl Renderer {
       .formats
       .iter()
       .copied()
-      .find(wgpu::TextureFormat::is_srgb)
+      .find(wgpu::TextureFormat::has_srgb_suffix)
       .or_else(|| capabilities.formats.first().copied())
       .ok_or("window surface has no supported texture formats")?;
     let present_mode = capabilities
@@ -212,6 +213,7 @@ impl Renderer {
       format: wgpu::TextureFormat::Depth24Plus,
       usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
       view_formats: &[],
+      texture_binding_view_dimension: None,
     });
     depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
   }

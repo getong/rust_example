@@ -197,7 +197,7 @@ fn egui_mesh_to_triangles(
     .into_iter()
     .filter_map(|primitive| match primitive.primitive {
       egui::epaint::Primitive::Mesh(mesh) => Some(mesh),
-      egui::epaint::Primitive::Callback(_) => None,
+      egui::epaint::Primitive::Callback(_) | egui::epaint::Primitive::Clear(_) => None,
     })
     .flat_map(|mesh| {
       mesh.indices.into_iter().map(move |index| {
