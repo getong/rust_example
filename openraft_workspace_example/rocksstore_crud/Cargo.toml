@@ -18,7 +18,7 @@ bt = ["openraft/bt"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-byteorder = "1.5.0"
+byteorder = "1.5.1"
 futures = "0.3.34"
 openraft = { version = "0.10.2", features = ["serde", "type-alias"] }
 rocksdb = "0.25.0"
