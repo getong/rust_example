@@ -79,7 +79,7 @@ openraft = { version = "0.10.2", features = [
 petgraph = "0.8.3"
 prost = "0.14.6"
 rayon = "1.12.0"
-redis = { version = "1.8.3", features = [
+redis = { version = "1.8.4", features = [
   "aio",
   "tokio-comp",
   "connection-manager",
