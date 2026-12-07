@@ -74,6 +74,7 @@ members = [
   "topcoat_example",
   "topcoat_gpui_example",
   "unreal_session_demo",
+  "topcoat_use_axum",
 ]
 
 exclude = [
