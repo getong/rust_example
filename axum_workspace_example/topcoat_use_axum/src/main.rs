@@ -150,6 +150,7 @@ fn app_router(assets: AssetBundle) -> Router {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+  println!("listen to http://127.0.0.1:3000");
   let assets = tokio::task::spawn_blocking(frontend::load_assets)
     .await
     .map_err(std::io::Error::other)??;

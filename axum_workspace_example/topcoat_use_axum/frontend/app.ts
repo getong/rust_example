@@ -1,6 +1,7 @@
 import { createUser, deleteUser, listUsers, updateUser } from "./api";
 import type { User, UserInput } from "./api";
 import { mountDirectories } from "./directory";
+import { mountEffects } from "./effects";
 import { errorMessage } from "./editor";
 
 type NoticeKind = "success" | "error";
@@ -228,6 +229,7 @@ function enhanceControls(root: ParentNode): void {
 }
 
 enhanceControls(document);
+mountEffects(document);
 const directoryFeedback = { notify, invalidate: invalidatePages, exportUsers };
 mountDirectories(directoryFeedback);
 new MutationObserver(records => {
@@ -237,7 +239,10 @@ new MutationObserver(records => {
       continue;
     }
     for (const node of record.addedNodes) {
-      if (node instanceof HTMLElement) enhanceControls(node);
+      if (node instanceof HTMLElement) {
+        enhanceControls(node);
+        mountEffects(node);
+      }
     }
   }
   mountDirectories(directoryFeedback);

@@ -149,7 +149,7 @@ async fn document(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
           </div>
         </aside>
         <div class="app-shell">
-          <header class="topbar"><span>"工作空间 / 用户中心"</span><span class="workspace-badge">"DEMO"</span></header>
+          <header class="topbar"><span>"工作空间 / 用户中心"</span><div class="topbar-right"><span class="live-clock" data-live-clock="">"--:--:--"</span><span class="workspace-badge">"DEMO"</span></div></header>
           <main id="main" tabindex="-1">(slot)</main>
           <footer>"Rendered with Topcoat" <span>"·"</span> "Powered by Axum"</footer>
         </div>
@@ -181,7 +181,7 @@ async fn page_heading(cx: &Cx, eyebrow: &str, title: &str, description: &str) ->
 #[component]
 async fn metric(cx: &Cx, label: &str, value: usize, description: &str) -> Result<impl View> {
   Ok(view! {
-    <article class="metric"><p>(label)</p><strong>(value)</strong><span>(description)</span></article>
+    <article class="metric"><p>(label)</p><strong data-countup=(value.to_string())>(value)</strong><span>(description)</span></article>
   })
 }
 

@@ -144,6 +144,31 @@ class Directory {
     this.statusError = error;
   }
 
+  private setMetric(selector: string, value: number): void {
+    const node = this.find<HTMLElement>(selector);
+    const current = Number(node.textContent?.trim() ?? "0");
+    if (node.dataset.rendered !== "true") {
+      node.textContent = "0";
+      node.dataset.rendered = "true";
+      this.animateMetric(node, value);
+      return;
+    }
+    if (current !== value) this.animateMetric(node, value);
+  }
+
+  private animateMetric(node: HTMLElement, target: number): void {
+    const from = Number(node.textContent?.trim() ?? "0");
+    const start = performance.now();
+    const duration = 520;
+    const step = (now: number) => {
+      const progress = Math.min((now - start) / duration, 1);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      node.textContent = String(Math.round(from + (target - from) * eased));
+      if (progress < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
   private render(): void {
     if (!this.root.isConnected) return;
     const focused = document.activeElement instanceof HTMLElement && this.root.contains(document.activeElement)
@@ -152,9 +177,9 @@ class Directory {
     const pages = Math.max(1, Math.ceil(matches.length / this.pageSize));
     this.page = Math.min(this.page, pages);
     const visible = matches.slice((this.page - 1) * this.pageSize, this.page * this.pageSize);
-    this.find("[data-total]").textContent = String(this.users.length);
-    this.find("[data-matched]").textContent = String(matches.length);
-    this.find("[data-selected-count]").textContent = String(this.selected.size);
+    this.setMetric("[data-total]", this.users.length);
+    this.setMetric("[data-matched]", matches.length);
+    this.setMetric("[data-selected-count]", this.selected.size);
     this.find("[data-selection-label]").textContent = this.selected.size ? `已选择 ${this.selected.size} 位（跨页保留）` : "尚未选择用户";
     this.find("[data-page-label]").textContent = `${matches.length} 位用户 · 第 ${this.page} / ${pages} 页`;
     const status = this.find("[data-status]");
