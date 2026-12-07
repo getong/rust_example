@@ -1,0 +1,12 @@
+{
+  "name": "topcoat-axum-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bun run typecheck && bun build frontend/app.ts --target=browser --format=esm --outfile=dist/app.js --sourcemap=inline"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

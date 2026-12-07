@@ -27,6 +27,7 @@ use tower::ServiceExt;
 use crate::{User, UserInput};
 
 const STYLES: Asset = asset!("./styles.css");
+const APP_SCRIPT: Asset = asset!("{out_dir}/app.js", rename: "atelier");
 
 pub struct ApiClient(pub AxumRouter);
 
@@ -124,6 +125,7 @@ async fn document(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
         <title>(title) " · Atelier"</title>
         <link rel="stylesheet" href=(STYLES)>
         topcoat::runtime::script()
+        <script type="module" src=(APP_SCRIPT)></script>
       </head>
       <body>
         <a class="skip-link" href="#main">"跳转到内容"</a>
@@ -151,6 +153,7 @@ async fn document(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
           <main id="main" tabindex="-1">(slot)</main>
           <footer>"Rendered with Topcoat" <span>"·"</span> "Powered by Axum"</footer>
         </div>
+        <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
       </body>
     </html>
   })
@@ -224,7 +227,10 @@ async fn directory(cx: &Cx) -> Result<impl View> {
       <a class="button primary" href="/users/new" data-topcoat-link="intent">"＋ 新建用户"</a>
     </div>
     if let Some(message) = notice { <div class="notice success" role="status">(message)</div> }
-    user_directory(initial_query: initial_query)
+    <div data-directory-workspace="" data-initial-query=(initial_query.clone())>
+      <section class="panel interactive-directory" data-directory-app="" hidden=(true)></section>
+      <div data-directory-fallback="">user_directory(initial_query: initial_query)</div>
+    </div>
   })
 }
 
@@ -253,7 +259,7 @@ async fn user_directory(cx: &Cx, initial_query: String) -> Result<impl View> {
           <input id="search" name="q" type="search" placeholder="搜索姓名或邮箱…" maxlength="120" :value=$(query.get()) @input=$(|event: Event| query.set(event.target.value))>
           <button class="button secondary" type="submit">"搜索"</button>
         </form>
-        <p class="muted" aria-live="polite">"显示 " <strong>(count)</strong> " / " (total) " 位用户"</p>
+        <div class="directory-tools"><p class="muted" aria-live="polite">"显示 " <strong>(count)</strong> " / " (total) " 位用户"</p><button class="button secondary" type="button" data-export-users="" data-typescript-control="" hidden=(true)>"导出 CSV"</button></div>
       </div>
       if count == 0 && total > 0 {
         <div class="empty-state"><span class="empty-icon">"⌕"</span><h3>"没有找到匹配的用户"</h3><p>"换一个姓名或邮箱试试。"</p><a href="/users" data-topcoat-link="never">"清除搜索"</a></div>
@@ -325,7 +331,8 @@ async fn user_editor(
       <section class="panel editor-panel">
         <h2>"基本资料"</h2><p class="muted">"姓名和邮箱均为必填项。"</p>
         if let Some(message) = error { <div class="notice error" role="alert">(message)</div> }
-        <form method="post" action=(action) class="editor-form">
+        <form method="post" action=(action) class="editor-form" data-user-form="" data-user-id=(id.map(|id| id.to_string()))>
+          <div class="form-feedback" data-form-feedback="" hidden=(true) tabindex="-1"></div>
           <label for="name">"姓名" <span>"*"</span></label>
           <input id="name" name="name" autocomplete="name" required=(true) placeholder="例如：林小满" :value=$(name.get()) @input=$(|event: Event| name.set(event.target.value))>
           <label for="email">"邮箱" <span>"*"</span></label>
@@ -367,9 +374,11 @@ async fn user_detail(cx: &Cx) -> Result<impl View> {
   let id = *user_id(cx)?;
   let user: User = read_api(cx, &format!("/users/{id}")).await?;
   Ok(view! {
+    <div data-user-profile=(id)>
     <div class="heading-row">page_heading(eyebrow: "PERSONAL PROFILE", title: "用户详情", description: "一份资料，记录一次连接。")<a class="button primary" href=(format!("/users/{id}/edit")) data-topcoat-link="intent">"编辑资料"</a></div>
-    <section class="panel detail-panel"><div class="person"><span class="avatar large">(user.name.chars().next().unwrap_or('?'))</span><div><h2>(&user.name)</h2><p class="muted">"用户 #" (id)</p></div></div><dl><div><dt>"姓名"</dt><dd>(&user.name)</dd></div><div><dt>"邮箱"</dt><dd>(&user.email)</dd></div><div><dt>"用户编号"</dt><dd>(id)</dd></div></dl><a href=(format!("/api/users/{id}")) target="_blank" rel="noopener">"查看 JSON 数据 ↗"</a></section>
+    <section class="panel detail-panel"><div class="person"><span class="avatar large">(user.name.chars().next().unwrap_or('?'))</span><div><h2>(&user.name)</h2><p class="muted">"用户 #" (id)</p></div></div><dl><div><dt>"姓名"</dt><dd>(&user.name)</dd></div><div><dt>"邮箱"</dt><dd>(&user.email) <button class="button secondary copy-button" type="button" data-copy-email=(&user.email) data-typescript-control="" hidden=(true)>"复制邮箱"</button></dd></div><div><dt>"用户编号"</dt><dd>(id)</dd></div></dl><a href=(format!("/api/users/{id}")) target="_blank" rel="noopener">"查看 JSON 数据 ↗"</a></section>
     <section class="danger-zone"><div><h2>"删除用户"</h2><p>"删除后，这份用户资料将从当前工作区移除。"</p></div>delete_control(id: id)</section>
+    </div>
   })
 }
 
@@ -377,7 +386,8 @@ async fn user_detail(cx: &Cx) -> Result<impl View> {
 async fn delete_control(cx: &Cx, id: u64) -> Result<impl View> {
   let armed = signal(cx, || false);
   Ok(view! {
-    <form method="post" action=(format!("/users/{id}/delete"))>
+    <form method="post" action=(format!("/users/{id}/delete")) data-delete-user=(id)>
+      <div class="form-feedback" data-form-feedback="" hidden=(true) tabindex="-1"></div>
       <button class="button danger" type="button" :hidden=$(armed.get()) @click=$(|_event| armed.set(true))>"删除用户"</button>
       <div class="delete-confirm" :hidden=$(!armed.get())><span>"确定删除这位用户？"</span><button class="button danger" type="submit">"确认删除"</button><button class="button secondary" type="button" @click=$(|_event| armed.set(false))>"取消删除"</button></div>
       <noscript><button class="button danger" type="submit">"确认删除用户"</button></noscript>
@@ -400,10 +410,11 @@ async fn submit_delete(cx: &Cx) -> Result<impl View> {
 #[page("/guide", with(PageTitle("功能与接口")))]
 async fn guide(cx: &Cx) -> Result<impl View> {
   Ok(view! {
-    page_heading(eyebrow: "BUILT TOGETHER", title: "Topcoat × Axum", description: "前端体验与后端接口，各司其职，共同完成一次用户操作。")
+    page_heading(eyebrow: "BUILT TOGETHER", title: "Topcoat × Axum × TypeScript", description: "服务端页面、浏览器交互与后端接口，共同完成一次用户操作。")
     <div class="feature-grid">
       <article class="panel feature-card"><span class="eyebrow">"TOPCOAT / FRONTEND"</span><h2>"从 Rust 到浏览器"</h2><ul><li>"page 与 layout：服务端页面、嵌套布局"</li><li>"view! 与 component：复用表格、表单和名片"</li><li>"signal：实时预览、删除确认"</li><li>"shard：搜索结果局部更新"</li><li>"link：导航与页面预取"</li><li>"asset!：本地样式和浏览器运行时打包"</li></ul></article>
-      <article class="panel feature-card"><span class="eyebrow">"AXUM / BACKEND"</span><h2>"同一套 CRUD"</h2><p>"页面的读取与表单提交，通过进程内 Tower 调用现有 Axum Router，复用 JSON API 的校验、状态码和存储。"</p><p>"也可以直接使用 /api/users 接口，修改后刷新页面即可看到相同数据。"</p><a href="/api/users" target="_blank" rel="noopener">"打开用户 API ↗"</a></article>
+      <article class="panel feature-card"><span class="eyebrow">"TYPESCRIPT / INTERACTION"</span><h2>"看得见的交互工作台"</h2><ul><li>"卡片与列表切换，彩色头像和选中高亮"</li><li>"即时搜索、邮箱分类、排序与分页"</li><li>"快速编辑弹窗：实时校验、预览和完整度"</li><li>"跨页选择、批量删除、失败项保留重试"</li><li>"导出筛选结果、一键复制邮箱、搜索快捷键"</li><li>"异步 CRUD、加载骨架和状态提示"</li></ul><a href="/users" data-topcoat-link="intent">"打开交互工作台 →"</a></article>
+      <article class="panel feature-card"><span class="eyebrow">"AXUM / BACKEND"</span><h2>"同一套 CRUD"</h2><p>"页面读取通过进程内 Tower 调用 Axum；TypeScript 通过 JSON API 异步保存与删除。普通表单也能调用相同的后端逻辑。"</p><p>"所有入口复用输入校验、状态码和共享存储。"</p><a href="/api/users" target="_blank" rel="noopener">"打开用户 API ↗"</a></article>
     </div>
     <section class="panel"><div class="section-heading"><div><p class="eyebrow">"ENDPOINT MAP"</p><h2>"页面操作与接口对应"</h2></div></div><div class="table-scroll"><table><thead><tr><th>"操作"</th><th>"Topcoat 页面 / 表单"</th><th>"Axum API"</th></tr></thead><tbody><tr><td>"新建"</td><td>"GET /users/new · POST /users/create"</td><td><code>"POST /api/users"</code></td></tr><tr><td>"列表 / 搜索"</td><td>"GET /users?q=… · shard 局部渲染"</td><td><code>"GET /api/users"</code></td></tr><tr><td>"详情"</td><td>"GET /users/{id}"</td><td><code>"GET /api/users/{id}"</code></td></tr><tr><td>"编辑"</td><td>"GET /users/{id}/edit · POST 同路径"</td><td><code>"PUT /api/users/{id}"</code></td></tr><tr><td>"删除"</td><td>"POST /users/{id}/delete"</td><td><code>"DELETE /api/users/{id}"</code></td></tr></tbody></table></div></section>
   })
