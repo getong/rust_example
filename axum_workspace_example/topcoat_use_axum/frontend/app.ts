@@ -3,6 +3,8 @@ import type { User, UserInput } from "./api";
 import { mountDirectories } from "./directory";
 import { mountEffects } from "./effects";
 import { errorMessage } from "./editor";
+import { mountReactDemos } from "./react-demo";
+import { mountReactWorkspaces } from "./react-router";
 
 type NoticeKind = "success" | "error";
 
@@ -232,6 +234,8 @@ enhanceControls(document);
 mountEffects(document);
 const directoryFeedback = { notify, invalidate: invalidatePages, exportUsers };
 mountDirectories(directoryFeedback);
+mountReactDemos();
+mountReactWorkspaces();
 new MutationObserver(records => {
   for (const record of records) {
     if (record.type === "attributes" && record.target instanceof HTMLElement) {
@@ -246,4 +250,6 @@ new MutationObserver(records => {
     }
   }
   mountDirectories(directoryFeedback);
+  mountReactDemos();
+  mountReactWorkspaces();
 }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });

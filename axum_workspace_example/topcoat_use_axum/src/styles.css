@@ -241,6 +241,37 @@ code { font-size: 11px; background: #f4f6ef; padding: 4px 6px; border-radius: 4p
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .skip-link { position: fixed; top: -100px; left: 260px; padding: 12px; background: white; z-index: 10; }
 .skip-link:focus { top: 10px; }
+.react-demo { padding: 28px; }
+[data-react-demo] { margin-bottom: 26px; }
+.react-demo .section-heading { padding: 0; flex-wrap: wrap; gap: 16px; }
+.react-demo-grid { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 32px; margin-top: 26px; }
+.react-demo-controls { display: grid; gap: 12px; align-content: start; }
+.react-demo-controls .react-colorful { width: 100%; height: 200px; }
+.react-demo-controls label { color: var(--muted); font-size: 12px; }
+.react-demo-controls input { width: 100%; min-width: 0; padding: 11px 12px; border: 1px solid var(--line); border-radius: 7px; background: white; color: inherit; }
+.react-demo-presets { display: flex; gap: 12px; padding: 4px; }
+.react-demo-presets button { width: 30px; height: 30px; border: 2px solid white; border-radius: 50%; }
+.react-demo-presets button[aria-pressed="true"] { outline: 2px solid var(--green); outline-offset: 2px; }
+.react-demo-preview { min-width: 0; border: 2px solid; border-radius: 10px; padding: 24px; align-self: start; overflow-wrap: anywhere; }
+.react-demo-swatch { height: 90px; border-radius: 7px; margin-bottom: 24px; }
+.react-demo-preview h3 { font-size: 23px; margin: 8px 0 16px; }
+.react-demo-preview p { font-size: 13px; line-height: 1.8; }
+.react-demo-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
+.react-route-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 26px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.react-route-tabs a { padding: 11px 16px; }
+.react-route-tabs a[aria-current="page"] { background: #edf3e9; color: var(--green); }
+.react-route-panel { padding: 28px; }
+.react-route-panel .section-heading { padding: 0; margin-block: 18px; flex-wrap: wrap; gap: 14px; }
+.react-search-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+.react-search-input { width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 7px; color: inherit; background: white; }
+.react-user-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 18px; margin-top: 24px; }
+.react-user-card { padding: 22px; border: 1px solid var(--line); border-radius: 9px; overflow-wrap: anywhere; }
+.react-user-card h3 { margin-bottom: 10px; }
+.react-user-card p { font-size: 12px; }
+.react-user-card .button { margin-top: 14px; }
+.react-user-profile { padding-top: 18px; overflow-wrap: anywhere; }
+.react-empty { padding: 26px 0; }
+[data-react-page]:focus { outline: none; }
 @media (max-width: 1050px) {
   .sidebar { width: 195px; padding-inline: 18px; }
   .app-shell { margin-left: 195px; }
@@ -259,6 +290,7 @@ code { font-size: 11px; background: #f4f6ef; padding: 4px 6px; border-radius: 4p
   .brand { font-size: 22px; }
   .brand-mark { height: 34px; width: 34px; font-size: 28px; }
   nav { display: flex; gap: 6px; }
+  .sidebar nav { flex-wrap: wrap; }
   nav a { padding: 10px 12px; font-size: 12px; }
   nav a span, .sidebar-label, .sidebar-note, .topbar { display: none; }
   .app-shell { margin-left: 0; }
@@ -272,7 +304,9 @@ code { font-size: 11px; background: #f4f6ef; padding: 4px 6px; border-radius: 4p
   .welcome-card { padding: 27px 23px; }
   .welcome-card h2 { font-size: 22px; }
   .welcome-art { display: none; }
-  .editor-grid, .feature-grid { grid-template-columns: 1fr; }
+  .editor-grid, .feature-grid, .react-demo-grid { grid-template-columns: 1fr; }
+  .react-demo { padding: 22px 20px; }
+  .react-route-panel { padding: 22px 20px; }
   .directory-toolbar { align-items: stretch; flex-direction: column; gap: 10px; padding: 20px; }
   .directory-toolbar p { margin: 0; }
   .search-form { max-width: none; }

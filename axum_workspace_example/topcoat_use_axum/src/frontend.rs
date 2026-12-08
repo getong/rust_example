@@ -124,7 +124,7 @@ async fn document(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
         <meta name="color-scheme" content="light">
         <title>(title) " · Atelier"</title>
         <link rel="stylesheet" href=(STYLES)>
-        topcoat::runtime::script()
+        if path != "/react" && !path.starts_with("/react/") { topcoat::runtime::script() }
         <script type="module" src=(APP_SCRIPT)></script>
       </head>
       <body>
@@ -141,6 +141,9 @@ async fn document(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
             </a>
             <a href="/guide" data-topcoat-link="intent" aria-current=(if path == "/guide" { Some("page") } else { None })>
               <span>"03"</span> "功能与接口"
+            </a>
+            <a href="/react" data-topcoat-link="never" aria-current=(if path == "/react" || path.starts_with("/react/") { Some("page") } else { None })>
+              <span>"04"</span> "React 工作区"
             </a>
           </nav>
           <div class="sidebar-note">
@@ -410,7 +413,10 @@ async fn submit_delete(cx: &Cx) -> Result<impl View> {
 #[page("/guide", with(PageTitle("功能与接口")))]
 async fn guide(cx: &Cx) -> Result<impl View> {
   Ok(view! {
-    page_heading(eyebrow: "BUILT TOGETHER", title: "Topcoat × Axum × TypeScript", description: "服务端页面、浏览器交互与后端接口，共同完成一次用户操作。")
+    page_heading(eyebrow: "BUILT TOGETHER", title: "Topcoat × Axum × TypeScript × React", description: "服务端页面、浏览器交互与后端接口，共同完成一次用户操作。")
+    <section class="panel" data-react-demo="" aria-label="React 第三方组件演示">
+      <div class="react-demo"><h2>"React 第三方组件演示"</h2><p>"正在加载 React 与 react-colorful 颜色选择器…"</p><noscript><p>"请启用 JavaScript 体验 React 颜色选择与实时预览。"</p></noscript></div>
+    </section>
     <div class="feature-grid">
       <article class="panel feature-card"><span class="eyebrow">"TOPCOAT / FRONTEND"</span><h2>"从 Rust 到浏览器"</h2><ul><li>"page 与 layout：服务端页面、嵌套布局"</li><li>"view! 与 component：复用表格、表单和名片"</li><li>"signal：实时预览、删除确认"</li><li>"shard：搜索结果局部更新"</li><li>"link：导航与页面预取"</li><li>"asset!：本地样式和浏览器运行时打包"</li></ul></article>
       <article class="panel feature-card"><span class="eyebrow">"TYPESCRIPT / INTERACTION"</span><h2>"看得见的交互工作台"</h2><ul><li>"卡片与列表切换，彩色头像和选中高亮"</li><li>"即时搜索、邮箱分类、排序与分页"</li><li>"快速编辑弹窗：实时校验、预览和完整度"</li><li>"跨页选择、批量删除、失败项保留重试"</li><li>"导出筛选结果、一键复制邮箱、搜索快捷键"</li><li>"异步 CRUD、加载骨架和状态提示"</li></ul><a href="/users" data-topcoat-link="intent">"打开交互工作台 →"</a></article>
@@ -418,4 +424,23 @@ async fn guide(cx: &Cx) -> Result<impl View> {
     </div>
     <section class="panel"><div class="section-heading"><div><p class="eyebrow">"ENDPOINT MAP"</p><h2>"页面操作与接口对应"</h2></div></div><div class="table-scroll"><table><thead><tr><th>"操作"</th><th>"Topcoat 页面 / 表单"</th><th>"Axum API"</th></tr></thead><tbody><tr><td>"新建"</td><td>"GET /users/new · POST /users/create"</td><td><code>"POST /api/users"</code></td></tr><tr><td>"列表 / 搜索"</td><td>"GET /users?q=… · shard 局部渲染"</td><td><code>"GET /api/users"</code></td></tr><tr><td>"详情"</td><td>"GET /users/{id}"</td><td><code>"GET /api/users/{id}"</code></td></tr><tr><td>"编辑"</td><td>"GET /users/{id}/edit · POST 同路径"</td><td><code>"PUT /api/users/{id}"</code></td></tr><tr><td>"删除"</td><td>"POST /users/{id}/delete"</td><td><code>"DELETE /api/users/{id}"</code></td></tr></tbody></table></div></section>
   })
+}
+
+#[component]
+async fn react_workspace(cx: &Cx) -> Result<impl View> {
+  Ok(view! {
+    <div data-react-workspace="">
+      <section class="panel react-route-panel"><h1>"React 多页面工作区"</h1><p>"正在加载 React Router…"</p><noscript><p>"请启用 JavaScript 浏览 React 页面。"</p><a href="/users">"打开服务端用户管理"</a></noscript></section>
+    </div>
+  })
+}
+
+#[page("/react", with(PageTitle("React 多页面")))]
+async fn react_index(cx: &Cx) -> Result<impl View> {
+  Ok(view! { react_workspace() })
+}
+
+#[page("/react/{*react_path}", with(PageTitle("React 多页面")))]
+async fn react_routes(cx: &Cx) -> Result<impl View> {
+  Ok(view! { react_workspace() })
 }

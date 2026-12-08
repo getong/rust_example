@@ -8,7 +8,7 @@ TypeScript 编译成浏览器可执行的 JavaScript，再通过 Topcoat 的资�
 ## 启动
 
 先安装 Rust 和 Bun，确保 `cargo`、`bun` 在 PATH 中。`cargo build` 的构建脚本会自动
-按 `bun.lock` 安装 TypeScript、执行严格类型检查并打包前端入口。
+按 `bun.lock` 安装 TypeScript、React 和前端依赖、执行严格类型检查并打包前端入口。
 首次安装前端依赖需要访问包仓库，依赖缓存就绪后可以离线构建。
 
 ```sh
@@ -29,6 +29,44 @@ bun run build
 
 `bun run build` 输出到 `dist/app.js`；Cargo 构建输出到自己的 `OUT_DIR/app.js`。
 修改 `frontend/` 后重新执行 `cargo run`，会自动重新检查并构建前端。
+
+## React Router 多页面工作区
+
+打开 <http://127.0.0.1:3000/react>，或点击侧栏“React 工作区”。使用 `react-router` 的
+`BrowserRouter`、嵌套路由、`Outlet`、`NavLink`、动态参数和 URL 搜索参数：
+
+| 页面 | 地址 | 功能 |
+| --- | --- | --- |
+| 工作区概览 | `/react` | 从 Axum API 读取用户总数与邮箱域名统计 |
+| 用户列表 | `/react/users?q=关键词` | 真实用户、刷新、搜索；查询条件保存在 URL 中 |
+| 用户详情 | `/react/users/1` | 根据动态参数读取单个用户，包含加载、错误与重试状态 |
+| 交互调色板 | `/react/palette` | react-colorful 颜色选择、名称预览、计数与重置 |
+| 未知路径 | `/react/任意未知路径` | React 404 页面与返回入口 |
+
+Rust 为 `/react` 和 `/react/{*react_path}` 提供同一页面入口，因此深层链接可以直接打开、刷新。
+React 工作区内部由 React Router 管理历史记录；进入和离开工作区使用完整页面导航。
+此入口不加载 Topcoat 浏览器运行时，避免两个路由系统同时处理浏览器前进、后退。
+其他 Topcoat 页面继续使用原来的运行时与导航。
+
+验证时先在 `/users` 创建用户或载入示例数据，再到 React 列表搜索、打开详情；检查返回列表后
+查询条件保留、前进后退正常，并直接刷新 `/react/users/1` 和 `/react/palette`。
+用户数据仍保存在 Rust 进程内存中，重启后清空。
+
+## React 与第三方组件验证
+
+打开 <http://127.0.0.1:3000/guide>，页面顶部包含 React 实时预览实验台：
+
+- React 与 React DOM：使用 TSX、`createRoot` 和 `useState` 渲染独立交互区域。
+- `react-colorful`：实际导入 `HexColorPicker` 和 `HexColorInput`，支持拖动选色与十六进制输入。
+- 拖动颜色面板、输入 `#5365c9` 或点击预设颜色，检查色块、边框和色值同步变化。
+- 修改预览名称、点击“点击体验 React +1”，检查名称和计数立即更新；“重置演示”恢复初始状态。
+- 在“用户管理”和“功能与接口”之间导航，以及使用浏览器前进/后退，检查 React 区域能重新挂载，计数一次点击只增加 1。
+
+`frontend/react-demo.tsx` 负责 React 组件和挂载清理。TypeScript 通过第三方库自带类型与
+`@types/react`、`@types/react-dom` 检查 TSX。Bun 将 React、React DOM、`react-colorful`
+及业务代码一起打入 `app.js`，由现有 Rust/Topcoat 资源管线提供，浏览器不需要访问 npm 或 CDN。
+Topcoat 导航会更新文档头部；示例会在 React 重新挂载时恢复颜色选择器注入的样式，避免返回页面后面板失去样式。
+部署方式仍是复制 Rust 二进制和配套资源目录，运行时不需要 Node.js 或 Bun。
 
 ## TypeScript 的交互职责
 
@@ -150,6 +188,9 @@ curl -i http://127.0.0.1:3000/api/users/1
 - `frontend/app.ts`：异步表单、删除反馈、提示、复制、CSV 导出与快捷键。
 - `frontend/directory.ts`：交互目录状态、卡片与表格、搜索分类、排序分页、批量操作及 Topcoat 导航后的挂载清理。
 - `frontend/editor.ts`：快速编辑弹窗、实时校验与预览、异步保存及批量删除确认。
+- `frontend/react-demo.tsx`：React 与 react-colorful 颜色选择器、实时预览及导航后的挂载清理。
+- `frontend/react-router.tsx`：BrowserRouter、嵌套路由、React 工作区挂载与清理。
+- `frontend/react-pages.tsx`：共享布局、概览、用户列表、动态详情与 React 404 页面。
 - `build.rs`：自动安装锁定的前端依赖、执行类型检查并构建浏览器模块。
 - `package.json`、`bun.lock`、`tsconfig.json`：前端依赖与严格类型检查配置。
 

@@ -79,6 +79,10 @@ export async function createUser(input: UserInput): Promise<User> {
   return parseUser(await request("/api/users", "POST", input));
 }
 
+export async function getUser(id: number): Promise<User> {
+  return parseUser(await request(userPath(id), "GET"));
+}
+
 export async function updateUser(id: number, input: UserInput): Promise<User> {
   return parseUser(await request(userPath(id), "PUT", input));
 }
