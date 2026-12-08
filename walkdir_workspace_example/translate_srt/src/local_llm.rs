@@ -7,7 +7,7 @@ use llama_cpp_2::{
   context::{LlamaContext, params::LlamaContextParams},
   llama_backend::LlamaBackend,
   llama_batch::LlamaBatch,
-  model::{AddBos, LlamaChatMessage, LlamaModel, params::LlamaModelParams},
+  model::{LlamaChatMessage, LlamaModel, params::LlamaModelParams},
   send_logs_to_tracing,
   token::LlamaToken,
 };
@@ -470,8 +470,6 @@ struct Slot {
   reply: oneshot::Sender<Result<String>>,
   /// Token sampled last step, waiting to be fed back in. `None` while the prompt is prefilling.
   next_token: Option<LlamaToken>,
-  /// Set when generation aborted mid-stream; reported instead of the partial output.
-  failure: Option<anyhow::Error>,
 }
 
 fn run_engine(
@@ -480,6 +478,7 @@ fn run_engine(
   slots: usize,
   mut jobs: mpsc::UnboundedReceiver<Job>,
 ) {
+  let vocab = model.vocab();
   let slot_context = SLOT_CONTEXT_TOKENS as usize;
   let batch_capacity = slot_context + slots;
   let mut batch = LlamaBatch::new(batch_capacity, 1);
@@ -648,7 +647,6 @@ fn run_engine(
         decoder: UTF_8.new_decoder(),
         reply: job.reply,
         next_token: None,
-        failure: None,
       });
     }
 
@@ -686,19 +684,21 @@ fn run_engine(
       };
       slot.decoded_tokens += 1;
 
-      if model.is_eog_token(token) {
+      if vocab.is_eog(token) {
         finished.push(index);
         continue;
       }
 
-      match model.token_to_piece(token, &mut slot.decoder, true, None) {
-        Ok(piece) => slot.output.push_str(&piece),
-        Err(error) => {
-          finished.push(index);
-          slot.failure = Some(anyhow!("无法解码模型输出: {error}"));
-          continue;
-        }
-      }
+      let piece = vocab.token_to_piece(token, true, None);
+      let capacity = slot
+        .decoder
+        .max_utf8_buffer_length(piece.len())
+        .expect("token text fits into a UTF-8 buffer");
+      slot.output.reserve(capacity);
+      let (_, consumed, _) = slot
+        .decoder
+        .decode_to_string(&piece, &mut slot.output, false);
+      debug_assert_eq!(consumed, piece.len());
 
       if slot.decoded_tokens >= slot.max_new_tokens {
         finished.push(index);
@@ -721,12 +721,9 @@ fn run_engine(
     }
 
     for &index in &finished {
-      let outcome = match active[index].as_mut().and_then(|slot| slot.failure.take()) {
-        Some(error) => Err(error),
-        None => match active[index].as_ref() {
-          Some(slot) => finish_output(&slot.output),
-          None => continue,
-        },
+      let outcome = match active[index].as_ref() {
+        Some(slot) => finish_output(&slot.output),
+        None => continue,
       };
       release_slot(&mut context, &mut active, &mut pool_free, index, outcome);
     }
@@ -869,9 +866,7 @@ fn tokenize_prompt(model: &LlamaModel, system: &str, user: &str) -> Result<Vec<L
     }
   };
 
-  model
-    .str_to_token(&llm_input, AddBos::Always)
-    .with_context(|| "无法对提示词分词")
+  Ok(model.vocab().tokenize(llm_input.as_bytes(), true, true))
 }
 
 fn finish_output(output: &str) -> Result<String> {
