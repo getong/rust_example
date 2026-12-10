@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
-rust-rocksdb = { version = "0.52.0", default-features = false, features = [
+rust-rocksdb = { version = "0.55.0", default-features = false, features = [
   "bindgen-runtime",
   "multi-threaded-cf",
   "snappy",
