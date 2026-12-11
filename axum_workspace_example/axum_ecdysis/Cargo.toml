@@ -11,14 +11,14 @@ systemd_sockets = ["ecdysis/systemd_sockets"]
 [dependencies]
 axum = "0.8.9"
 ecdysis = "1.1.1"
-env_logger = "0.11.12"
+env_logger = "0.11.13"
 futures = "0.3.34"
 http = "1.6.0"
 hyper = { version = "1.13.1", features = ["full"] }
-hyper-util = { version = "0.1.21", features = ["server", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["server", "http1", "http2", "tokio"] }
 log = "0.4.35"
 nix = { version = "0.32.0", features = ["process"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
 waitgroup = "0.1.2"

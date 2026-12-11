@@ -6,6 +6,6 @@ edition = "2024"
 [dependencies]
 axum = "0.8.9"
 hyper = { version = "1.13.1", features = ["full"] }
-hyper-util = { version = "0.1.21", features = ["full"] }
+hyper-util = { version = "0.1.22", features = ["full"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tower = { version = "0.5.3", features = ["full"] }

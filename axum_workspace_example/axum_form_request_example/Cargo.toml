@@ -5,6 +5,6 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_urlencoded = "0.7.1"
 tokio = { version = "1.54.1", features = ["full"] }

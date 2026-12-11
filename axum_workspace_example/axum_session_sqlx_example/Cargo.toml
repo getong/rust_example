@@ -10,7 +10,7 @@ axum = { version = "0.8.9" }
 axum_session = "0.23.1"
 axum_session_auth = "0.23.0"
 axum_session_sqlx = { version = "0.13.0", features = ["sqlite"] }
-serde = "1.0.229"
+serde = "1.0.230"
 sqlx = { version = "0.9.1", features = [
     "macros",
     "migrate",

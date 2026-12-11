@@ -9,7 +9,7 @@ burn-store = { version = "0.23.0-pre.3", default-features = false, features = ["
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-ureq = "3.5"
+ureq = "3.6"
 url = "2"
 
 [dev-dependencies]
