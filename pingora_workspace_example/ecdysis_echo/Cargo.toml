@@ -10,9 +10,9 @@ systemd_sockets = ["ecdysis/systemd_sockets"]
 
 [dependencies]
 ecdysis = "1.1.1"
-env_logger = "0.11.11"
+env_logger = "0.11.13"
 futures = "0.3.34"
 log = "0.4.35"
 nix = { version = "0.32.0", features = ["process"] }
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 waitgroup = "0.1.2"

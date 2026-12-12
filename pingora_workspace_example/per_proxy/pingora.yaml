@@ -1,0 +1,8 @@
+version: 1
+threads: 2
+listener_tasks_per_fd: 2
+work_stealing: true
+upstream_keepalive_pool_size: 128
+max_retries: 1
+grace_period_seconds: 5
+graceful_shutdown_timeout_seconds: 10

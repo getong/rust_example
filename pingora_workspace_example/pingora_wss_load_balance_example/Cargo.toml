@@ -6,11 +6,11 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1.92"
 clap = { version = "4", features = ["derive"] }
-env_logger = "0.11.11"
+env_logger = "0.11.13"
 futures-util = "0.3.34"
 log = "0.4.35"
 pingora-core = { version = "0.9.1", default-features = false, features = ["openssl"] }
 pingora-load-balancing = { version = "0.9.1", default-features = false, features = ["openssl"] }
 pingora-proxy = { version = "0.9.1", default-features = false, features = ["openssl"] }
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tokio-tungstenite = "0.30.0"

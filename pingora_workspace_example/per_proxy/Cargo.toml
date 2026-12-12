@@ -1,0 +1,16 @@
+[package]
+name = "per_proxy"
+version = "0.1.0"
+edition = "2024"
+default-run = "per_proxy"
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+pingora-core = { version = "0.9.1", default-features = false, features = ["rustls"] }
+pingora-http = "0.9.1"
+pingora-proxy = { version = "0.9.1", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1"
+tokio = { version = "1.54.2", features = ["full"] }

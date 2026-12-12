@@ -7,4 +7,5 @@ members = [
   "pingora_ws_load_balance_example",
   "pingora_wss_load_balance_example",
   "ecdysis_echo",
+  "per_proxy",
 ]
