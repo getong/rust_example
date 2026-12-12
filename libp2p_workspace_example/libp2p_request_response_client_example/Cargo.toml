@@ -9,5 +9,5 @@ hex = "0.4.3"
 libp2p = { version = "0.57.1", features = [
   "full",
 ] }
-serde = { version = "1.0.229", features = ["derive"] }
-tokio = { version = "1.54.1", features = ["full"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }

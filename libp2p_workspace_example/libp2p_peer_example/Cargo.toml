@@ -5,7 +5,7 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 bytes = "1.12.2"
 futures = "0.3.34"
 libp2p = { version = "0.57.1", features = [
@@ -14,7 +14,7 @@ libp2p = { version = "0.57.1", features = [
 # libp2p-mplex = "0.40.0"
 log = "0.4.35"
 once_cell = "1.21.4"
-pretty_env_logger = "0.5.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["full"] }
+pretty_env_logger = "0.6.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full"] }

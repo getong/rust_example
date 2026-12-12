@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 futures = "0.3.34"
 libp2p = { version = "0.57.1", features = [
   "ed25519",
@@ -14,8 +14,8 @@ libp2p = { version = "0.57.1", features = [
 ] }
 libp2p-request-response = { version = "0.30.0", features = ["cbor"] }
 libp2p-webrtc = { version = "0.10.0-alpha", features = ["tokio"] }
-rand = "0.10.4"
+rand = "0.10.5"
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1.54.1", features = ["macros", "rt", "signal"] }
+tokio = { version = "1.54.2", features = ["macros", "rt", "signal"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
