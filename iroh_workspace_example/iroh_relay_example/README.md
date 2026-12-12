@@ -1,6 +1,9 @@
 # iroh-relay + QUIC 分模块 Demo
 
-参考 `/Users/gerald/test/rust/iroh` 的 **1.3.0** 源码，依赖固定为 crates.io 的 `iroh = 1.3.0` 和 `iroh-relay = 1.3.0`，无需引用该绝对路径。Rust 要求 1.91+。
+使用 crates.io 的 `iroh = 1.7.0` 和 `iroh-relay = 1.7.0`，Rust 要求 1.91+。
+客户端和应用服务端统一通过 `iroh-pq` 强制使用 `X25519MLKEM768` 混合后量子密钥交换，
+拒绝只支持传统组的对端。本地 HTTP relay 继续转发端到端加密的 QUIC 数据。
+EndpointId 的 Ed25519 认证仍有协议限制，详见[工作区安全说明](../SECURITY.md)。
 
 ## 先运行
 

@@ -4,6 +4,11 @@ This example combines [`iroh`](https://crates.io/crates/iroh) with
 [`mainline`](https://crates.io/crates/mainline) to build a small Kademlia-style discovery layer for
 iroh endpoints.
 
+All request, gossip and blob endpoints now require the hybrid post-quantum group
+`X25519MLKEM768` through the shared `iroh-pq` policy. Classical-only peers and HTTPS services
+are rejected. Endpoint and BEP44 authentication still use Ed25519, and DHT metadata is public.
+See [the workspace security policy](../SECURITY.md) for deployment requirements and limitations.
+
 It is meant to feel similar to a libp2p Kademlia server/client flow:
 
 - servers join the DHT and publish their dialable iroh endpoint address
@@ -433,8 +438,10 @@ Blob get options:
 
 ## Notes
 
-The default cluster secret is fixed for easy local demos. Use `--cluster-secret` for real runs so
-unrelated processes do not publish into the same record.
+All commands that read or publish a cluster record require `--cluster-secret`. Generate a random
+32-byte seed with `openssl rand -hex 32` and share it with the intended cluster participants.
+The fixed values in command examples are for local demonstrations only. `local-demo` generates
+a new random cluster identity on each run; `ClusterIdentity::default()` also generates a new identity.
 
 By default iroh endpoints use an ephemeral identity. Long-running servers, gossip peers, and blob
 seeds should pass `--iroh-secret-path`; the file is read on restart or created with a new 32-byte

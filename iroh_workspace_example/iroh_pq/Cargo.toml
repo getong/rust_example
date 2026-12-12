@@ -1,0 +1,14 @@
+[package]
+name = "iroh-pq"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+iroh.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+anyhow = "1"
+noq-proto = { version = "1.7.0", default-features = false, features = ["rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

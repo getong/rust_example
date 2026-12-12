@@ -1,10 +1,8 @@
 use mainline::{Id, MutableItem, SigningKey};
 use n0_error::Result;
-use tracing::warn;
 
 use crate::parsing::parse_secret_key;
 
-const DEFAULT_CLUSTER_KEY_BYTES: [u8; 32] = [42; 32];
 const DEFAULT_CLUSTER_SALT: &[u8] = b"iroh-mainline-kad/v0";
 
 #[derive(Debug, Clone)]
@@ -15,13 +13,12 @@ pub struct ClusterIdentity {
 
 impl ClusterIdentity {
   pub fn from_secret_hex(secret_hex: Option<&str>, salt: impl Into<Vec<u8>>) -> Result<Self> {
-    let bytes = match secret_hex {
-      Some(value) => parse_secret_key(value)?,
-      None => {
-        warn!("using default cluster secret; set --cluster-secret for production use");
-        DEFAULT_CLUSTER_KEY_BYTES
-      }
-    };
+    let secret_hex = secret_hex.ok_or_else(|| {
+      n0_error::anyerr!(
+        "--cluster-secret is required; supply a random 32-byte seed as 64 hex characters"
+      )
+    })?;
+    let bytes = parse_secret_key(secret_hex)?;
 
     Ok(Self {
       signer: SigningKey::from_bytes(&bytes),
@@ -49,7 +46,7 @@ impl ClusterIdentity {
 impl Default for ClusterIdentity {
   fn default() -> Self {
     Self {
-      signer: SigningKey::from_bytes(&DEFAULT_CLUSTER_KEY_BYTES),
+      signer: SigningKey::from_bytes(&iroh::SecretKey::generate().to_bytes()),
       salt: DEFAULT_CLUSTER_SALT.to_vec(),
     }
   }
@@ -57,4 +54,23 @@ impl Default for ClusterIdentity {
 
 pub fn default_cluster_salt() -> Vec<u8> {
   DEFAULT_CLUSTER_SALT.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn missing_cluster_secret_is_rejected() {
+    assert!(ClusterIdentity::from_secret_hex(None, default_cluster_salt()).is_err());
+  }
+
+  #[test]
+  fn local_demo_identities_are_independent() {
+    let first = ClusterIdentity::default();
+    let second = ClusterIdentity::default();
+    assert_ne!(first.public_key(), second.public_key());
+    assert_ne!(first.target(), second.target());
+    assert_eq!(first.target(), first.clone().target());
+  }
 }

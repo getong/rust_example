@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use iroh::{
-  Endpoint, RelayMode, SecretKey,
+  RelayMode, SecretKey,
   endpoint::{ConnectionError, presets},
 };
 use n0_error::{Result, StdResultExt};
@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
   // connecting to other endpoints, and uses the relay protocol and relay servers to holepunch
   // direct connections between endpoints when there are NATs or firewalls preventing direct
   // connections. If no direct connection can be made, packets are relayed over the relay servers.
-  let endpoint = Endpoint::builder(presets::N0)
+  let endpoint = iroh_pq::endpoint_builder(presets::N0)
     // The secret key is used to authenticate with other endpoints. The PublicKey portion of this
     // secret key is how we identify endpoints, often referred to as the `endpoint_id` in our
     // codebase.
@@ -50,7 +50,15 @@ async fn main() -> Result<()> {
   println!("endpoint listening addresses:");
 
   // wait for the endpoint to be online
-  endpoint.online().await;
+  if tokio::time::timeout(Duration::from_secs(30), endpoint.online())
+    .await
+    .is_err()
+  {
+    endpoint.close().await;
+    return Err(n0_error::anyerr!(
+      "relay connection timed out; verify network access and X25519MLKEM768 support"
+    ));
+  }
   let endpoint_addr = endpoint.addr();
 
   let local_addrs = endpoint_addr

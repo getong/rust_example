@@ -3,8 +3,19 @@
 resolver = "3"
 
 members = [
+  "iroh_pq",
   "iroh_local_swarm_discovery_example",
   "listen",
   "iroh_mainline_kad",
   "iroh_relay_example",
 ]
+
+[workspace.dependencies]
+iroh = { version = "1.7.0", default-features = false, features = [
+  "metrics",
+  "fast-apple-datapath",
+  "portmapper",
+  "tls-aws-lc-rs",
+] }
+iroh-pq = { path = "iroh_pq" }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }

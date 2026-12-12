@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use futures_lite::StreamExt;
-use iroh::{endpoint::presets, protocol::Router, Endpoint, RelayMode, SecretKey};
+use iroh::{RelayMode, SecretKey, endpoint::presets, protocol::Router};
 use iroh_blobs::{
+  ALPN, BlobFormat, BlobsProtocol,
   api::{blobs::AddPathOptions, proto::ImportMode, remote::GetProgressItem},
   store::mem::MemStore,
   ticket::BlobTicket,
-  BlobFormat, BlobsProtocol, ALPN,
 };
-use tracing_subscriber::{prelude::*, EnvFilter};
+use tracing_subscriber::{EnvFilter, prelude::*};
 
 pub fn setup_logging() {
   tracing_subscriber::registry()
@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
   setup_logging();
   let cli = Cli::parse();
 
-  let ep = Endpoint::builder(presets::Minimal)
+  let ep = iroh_pq::endpoint_builder(presets::Minimal)
     .secret_key(SecretKey::generate())
     .relay_mode(RelayMode::Disabled)
     .bind()

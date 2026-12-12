@@ -25,7 +25,7 @@ pub(crate) async fn build_endpoint_with_address_lookup(
     None => SecretKey::generate(),
   };
 
-  let mut builder = Endpoint::builder(presets::N0)
+  let mut builder = iroh_pq::endpoint_builder(presets::N0)
     .secret_key(secret_key)
     .relay_mode(if options.relay {
       RelayMode::Default

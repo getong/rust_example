@@ -12,7 +12,7 @@ pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 pub async fn bind(network: &Network) -> Result<Endpoint> {
   // 显式禁用 relay 的 QAD 探测，与本地 HTTP relay 配置保持一致。
   let relays = RelayMap::from(RelayConfig::new(network.relay_url.clone(), None));
-  let mut builder = Endpoint::builder(presets::Minimal)
+  let mut builder = iroh_pq::endpoint_builder(presets::Minimal)
     .alpns(vec![ALPN.to_vec()])
     .relay_mode(RelayMode::Custom(relays));
   if !network.allow_direct {
@@ -24,7 +24,7 @@ pub async fn bind(network: &Network) -> Result<Endpoint> {
     .is_err()
   {
     endpoint.close().await;
-    anyhow::bail!("连接 relay 超时，请先启动 relay 并检查 --relay-url");
+    anyhow::bail!("连接 relay 超时，请检查 --relay-url；HTTPS relay 必须支持 X25519MLKEM768");
   }
   Ok(endpoint)
 }
