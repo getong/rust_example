@@ -6,10 +6,10 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-console = "0.16.6"
-futures-lite = "2.6.1"
-iroh = "1.5.0"
+console = "0.16.8"
+futures-lite = "2.7.0"
+iroh = "1.7.0"
 iroh-blobs = "0.105.0"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
