@@ -18,4 +18,4 @@ many_cpus = "2.4.34"
 scraper = "0.29"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
-walkdir = "3.0"
+walkdir = "3.1"
