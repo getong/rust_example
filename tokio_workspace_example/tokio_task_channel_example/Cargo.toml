@@ -6,5 +6,5 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-anyhow = "1.0.104"
-tokio = { version = "1.53.1", features = ["full"] }
+anyhow = "1.0.105"
+tokio = { version = "1.54.2", features = ["full"] }

@@ -6,6 +6,6 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-pin-utils = "0.1.0"
-tokio = { version = "1.53.1", features = ["full"] }
+pin-utils = "0.1.1"
+tokio = { version = "1.54.2", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["full"] }

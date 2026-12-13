@@ -4,6 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-parking_lot = "0.12.5"
-rand = "0.10.3"
-tokio = { version = "1.53.1", features = ["full"] }
+parking_lot = "0.13.0"
+rand = "0.10.5"
+tokio = { version = "1.54.2", features = ["full"] }
