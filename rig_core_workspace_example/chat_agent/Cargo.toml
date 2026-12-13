@@ -1,0 +1,15 @@
+[package]
+name = "chat_agent"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+qdrant-client = "1.20.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rig-core = "0.47.2"
+rig-reqwest = "0.47.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

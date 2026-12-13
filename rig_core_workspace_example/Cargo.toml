@@ -2,6 +2,8 @@
 
 resolver = "2"
 
-members = ["deepseek_chat",
+members = [
+  "deepseek_chat",
   "rig_core_basic_example",
+  "chat_agent",
 ]
