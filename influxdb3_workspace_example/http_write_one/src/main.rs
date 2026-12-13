@@ -1,5 +1,5 @@
-use chrono::NaiveDateTime;
 use influxdb3::{DataPointBuilder, FieldDataType, InfluxDbClientBuilder};
+use jiff::Timestamp;
 
 #[tokio::main]
 async fn main() {
@@ -17,10 +17,13 @@ async fn main() {
     .tag("sensor_id", "XKCD722")
     .field("temperature", FieldDataType::Float(19.78))
     .field("hygrometry", FieldDataType::Float(51.0))
-    .datetime(
-      NaiveDateTime::parse_from_str("2025-12-29T21:10:59.126", "%Y-%m-%dT%H:%M:%S%.3f")
+    .timestamp_nanos(
+      "2025-12-29T21:10:59.126Z"
+        .parse::<Timestamp>()
         .unwrap()
-        .and_utc(),
+        .as_nanosecond()
+        .try_into()
+        .unwrap(),
     )
     .build()
     .unwrap();

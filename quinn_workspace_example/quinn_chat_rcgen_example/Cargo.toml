@@ -4,5 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rcgen = "0.14.8"
-tokio = { version = "1.52.3", features = ["full"] }
+rcgen = "0.14.12"
+tokio = { version = "1.54.2", features = ["full"] }

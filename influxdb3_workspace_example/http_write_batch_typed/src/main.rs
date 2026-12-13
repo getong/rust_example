@@ -1,6 +1,6 @@
-use chrono::Utc;
 use influx3_lp::Influx3Lp;
 use influxdb3::InfluxDbClientBuilder;
+use jiff::Timestamp;
 use tokio::time::{Duration, sleep};
 
 #[tokio::main]
@@ -13,7 +13,7 @@ async fn main() {
     .unwrap();
 
   let weather_data_point_1 = WeatherDataPoint {
-    timestamp: Utc::now().timestamp_nanos_opt().unwrap(),
+    timestamp: Timestamp::now().as_nanosecond().try_into().unwrap(),
     city: "Paris".to_string(),
     district: "second".to_string(),
     sensor_id: "XKCD722".to_string(),
@@ -24,7 +24,7 @@ async fn main() {
   sleep(Duration::from_millis(200)).await;
 
   let weather_data_point_2 = WeatherDataPoint {
-    timestamp: Utc::now().timestamp_nanos_opt().unwrap(),
+    timestamp: Timestamp::now().as_nanosecond().try_into().unwrap(),
     city: "Paris".to_string(),
     district: "second".to_string(),
     sensor_id: "XKCD722".to_string(),
