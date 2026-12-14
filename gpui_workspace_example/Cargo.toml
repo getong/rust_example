@@ -9,7 +9,7 @@ members = [
   "gpui_router_example",
   "gpui_topcoat_example/protocol",
   # Legacy gpui-pre applications, disabled until migrated to gpui 0.3.
-  # "gpui-kit-example",
+  "gpui-kit-example",
   # "gpui_kit_agent",
   # "entity_view_example",
   # "gpui_kit_design_pattern",
