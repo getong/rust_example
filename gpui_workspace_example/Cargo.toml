@@ -10,15 +10,15 @@ members = [
   "gpui_topcoat_example/protocol",
   # Legacy gpui-pre applications, disabled until migrated to gpui 0.3.
   "gpui-kit-example",
-  # "gpui_kit_agent",
+  "gpui_kit_agent",
   # "entity_view_example",
-  # "gpui_kit_design_pattern",
-  # "mai_ui_demo",
+  "gpui_kit_design_pattern",
+  "mai_ui_demo",
   # "gpui_topcoat_example",
   # "gpui_video_player_example",
   # "gpui_video_example",
-  # "gpui_mai_ui_client",
-  # "gpui-kit-chart-demo",
+  "gpui_mai_ui_client",
+  "gpui-kit-chart-demo",
 ]
 
 [patch.crates-io]
