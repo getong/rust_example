@@ -1276,13 +1276,18 @@ async fn run() -> Result<()> {
         window_min_size: Some(size(px(760.0), px(560.0))),
         ..Default::default()
       };
-      if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+      let window = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| VideoPlayer::new(gpu, paths, window, cx))
-      }) {
-        eprintln!("Could not open player: {error:#}");
-        cx.quit();
-      }
-      cx.activate(true);
+      });
+      cx.spawn(async move |cx| {
+        if let Err(error) = window.await {
+          eprintln!("Could not open player: {error:#}");
+          cx.update(|cx| cx.quit());
+          return;
+        }
+        cx.update(|cx| cx.activate(true));
+      })
+      .detach();
     });
   Ok(())
 }

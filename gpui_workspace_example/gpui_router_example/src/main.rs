@@ -78,10 +78,13 @@ fn main() {
     })
     .detach();
 
-    cx.activate(true);
-    cx.open_window(WindowOptions::default(), |_, cx| {
+    let window = cx.open_window(WindowOptions::default(), |_, cx| {
       cx.new(|_cx| HelloWorld {})
+    });
+    cx.spawn(async move |cx| {
+      window.await.expect("Failed to open router example window");
+      cx.update(|cx| cx.activate(true));
     })
-    .unwrap();
+    .detach();
   });
 }

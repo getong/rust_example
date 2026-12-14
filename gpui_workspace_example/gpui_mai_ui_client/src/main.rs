@@ -42,13 +42,18 @@ fn main() -> Result<()> {
         window_min_size: Some(size(px(1080.), px(720.))),
         ..Default::default()
       };
-      if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+      let window = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| workspace_ui::Workspace::new(projects, project, window, cx))
-      }) {
-        eprintln!("创建窗口失败: {error:#}");
-        cx.quit();
-      }
-      cx.activate(true);
+      });
+      cx.spawn(async move |cx| {
+        if let Err(error) = window.await {
+          eprintln!("创建窗口失败: {error:#}");
+          cx.update(|cx| cx.quit());
+          return;
+        }
+        cx.update(|cx| cx.activate(true));
+      })
+      .detach();
     });
   Ok(())
 }

@@ -2,24 +2,24 @@
 
 resolver = "3"
 
-# Keep gpui-fast feature unification out of the gpui-pre applications.
+# Keep independent GPUI backends outside this workspace.
 exclude = ["entity_view_fast_example", "embed_gpui", "gpui_fast_example"]
 
 members = [
-  "gpui-kit-example",
-  "gpui_kit_agent",
-  # "entity_view_example",
-  "gpui_kit_design_pattern",
-  "mai_ui_demo",
-  "gpui_topcoat_example",
+  "gpui_router_example",
   "gpui_topcoat_example/protocol",
-  # "gpui_router_example",
+  # Legacy gpui-pre applications, disabled until migrated to gpui 0.3.
+  # "gpui-kit-example",
+  # "gpui_kit_agent",
+  # "entity_view_example",
+  # "gpui_kit_design_pattern",
+  # "mai_ui_demo",
+  # "gpui_topcoat_example",
   # "gpui_video_player_example",
-  "gpui_video_example",
-  "gpui_mai_ui_client",
-  "gpui-kit-chart-demo",
+  # "gpui_video_example",
+  # "gpui_mai_ui_client",
+  # "gpui-kit-chart-demo",
 ]
 
-# Reduce debug unwind-table size while retaining symbols and panic unwinding.
-[profile.dev.package.entity_view_example]
-opt-level = 1
+[patch.crates-io]
+gpui-router = { path = "/Users/gerald/test/rust/gpui-router/crates/router" }

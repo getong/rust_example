@@ -61,6 +61,7 @@ fn main() {
         // This first level on the window, should be a Root.
         cx.new(|cx| Root::new(view, window, cx))
       })
+      .await
       .expect("Failed to open window");
     })
     .detach();

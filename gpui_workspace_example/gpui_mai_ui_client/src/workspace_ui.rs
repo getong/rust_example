@@ -15,6 +15,7 @@ pub struct Workspace {
   projects: ProjectStore,
   studio: Entity<Studio>,
   new_project_window: Option<AnyWindowHandle>,
+  opening_new_project: bool,
   prompts: Entity<TextareaState>,
   show_projects: bool,
   show_prompts: bool,
@@ -77,6 +78,7 @@ impl Workspace {
       projects,
       studio,
       new_project_window: None,
+      opening_new_project: false,
       prompts,
       show_projects: true,
       show_prompts: false,
@@ -125,7 +127,7 @@ impl Workspace {
   }
 
   fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    if self.studio.read(cx).is_busy(cx) {
+    if self.opening_new_project || self.studio.read(cx).is_busy(cx) {
       return;
     }
     if let Some(handle) = self.new_project_window
@@ -152,15 +154,24 @@ impl Workspace {
       is_minimizable: false,
       ..Default::default()
     };
-    match gpui_kit::open_window(options, cx, move |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
       cx.new(|cx| NewProject::new(workspace, parent, window, cx))
-    }) {
-      Ok((handle, _)) => self.new_project_window = Some(handle),
-      Err(error) => {
-        self.error = Some(format!("打开工程命名窗口失败: {error:#}"));
-        cx.notify();
-      }
-    }
+    });
+    self.opening_new_project = true;
+    cx.spawn(async move |workspace, cx| {
+      let result = opening.await;
+      let _ = workspace.update(cx, |workspace, cx| {
+        workspace.opening_new_project = false;
+        match result {
+          Ok((handle, _)) => workspace.new_project_window = Some(handle),
+          Err(error) => {
+            workspace.error = Some(format!("打开工程命名窗口失败: {error:#}"));
+            cx.notify();
+          }
+        }
+      });
+    })
+    .detach();
   }
 
   pub(crate) fn create_named(

@@ -20,6 +20,7 @@ fn main() {
         let view = cx.new(|cx| AppView::new(model, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
       })
+      .await
       .expect("failed to open window");
     })
     .detach();

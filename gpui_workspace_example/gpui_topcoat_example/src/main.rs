@@ -19,11 +19,14 @@ fn main() {
       }
     })
     .detach();
-    cx.open_window(WindowOptions::default(), |window, cx| {
+    let window = cx.open_window(WindowOptions::default(), |window, cx| {
       let view = cx.new(|cx| tabs::Workspace::new(server, window, cx));
       cx.new(|cx| Root::new(view, window, cx))
+    });
+    cx.spawn(async move |cx| {
+      window.await.expect("Failed to open desktop window");
+      cx.update(|cx| cx.activate(true));
     })
-    .expect("Failed to open desktop window");
-    cx.activate(true);
+    .detach();
   });
 }

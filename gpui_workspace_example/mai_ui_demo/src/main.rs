@@ -16,13 +16,18 @@ fn main() {
       }),
       ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, |window, cx| {
+    let window = cx.open_window(options, |window, cx| {
       let view = cx.new(|_| travel::TravelApp::default());
       cx.new(|cx| Root::new(view, window, cx))
-    }) {
-      eprintln!("failed to open window: {error}");
-      cx.quit();
-    }
-    cx.activate(true);
+    });
+    cx.spawn(async move |cx| {
+      if let Err(error) = window.await {
+        eprintln!("failed to open window: {error}");
+        cx.update(|cx| cx.quit());
+        return;
+      }
+      cx.update(|cx| cx.activate(true));
+    })
+    .detach();
   });
 }

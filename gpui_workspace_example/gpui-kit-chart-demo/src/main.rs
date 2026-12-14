@@ -33,6 +33,7 @@ fn main() {
           cx.new(|cx| Root::new(view, window, cx))
         },
       )
+      .await
       .expect("Failed to open window");
     })
     .detach();

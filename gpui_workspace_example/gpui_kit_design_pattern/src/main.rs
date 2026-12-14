@@ -14,10 +14,13 @@ fn main() {
     gpui_kit::init(cx);
     global_state::init(cx);
     cx.spawn(async move |cx| {
-      if let Err(error) = cx.open_window(WindowOptions::default(), |window, cx| {
-        let view = cx.new(app::PatternGallery::new);
-        cx.new(|cx| Root::new(view, window, cx))
-      }) {
+      if let Err(error) = cx
+        .open_window(WindowOptions::default(), |window, cx| {
+          let view = cx.new(app::PatternGallery::new);
+          cx.new(|cx| Root::new(view, window, cx))
+        })
+        .await
+      {
         eprintln!("Failed to open window: {error}");
       }
     })
