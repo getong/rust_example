@@ -3,14 +3,16 @@
 resolver = "3"
 
 # Keep independent GPUI backends outside this workspace.
-exclude = ["entity_view_fast_example", "embed_gpui", "gpui_fast_example"]
+exclude = ["entity_view_example",
+           "entity_view_fast_example",
+           "embed_gpui",
+           "gpui_fast_example"]
 
 members = [
   "gpui_router_example",
   "gpui_topcoat_example/protocol",
   "gpui-kit-example",
   "gpui_kit_agent",
-  "entity_view_example",
   "gpui_kit_design_pattern",
   "mai_ui_demo",
   "gpui_topcoat_example",
@@ -19,6 +21,3 @@ members = [
   "gpui_mai_ui_client",
   "gpui-kit-chart-demo",
 ]
-
-[patch.crates-io]
-gpui-router = { path = "/Users/gerald/test/rust/gpui-router/crates/router" }

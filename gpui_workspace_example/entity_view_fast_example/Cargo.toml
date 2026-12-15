@@ -20,9 +20,7 @@ futures = "0.3"
 gpui = { package = "gpui-pre", version = "0.3.9" }
 gpui-form = "0.8.1"
 gpui-kit = "0.8.0"
-gpui-router = { version = "0.7.0", default-features = false, features = [
-  "gpui-pre",
-] }
+gpui-router = { version = "0.8", default-features = false }
 gpui-toolkit-gpui-util = "0.1.0"
 gpui_platform = { package = "gpui-pre-platform", version = "0.3.9", features = [
   "font-kit",
