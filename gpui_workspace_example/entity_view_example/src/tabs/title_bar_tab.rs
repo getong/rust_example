@@ -24,13 +24,12 @@ impl Render for TitleBarTab {
         Button::new("titlebar-window")
           .label("Open native title-bar window")
           .on_click(|_, _, cx| {
-            if let Err(error) = cx.open_window(TitleBar::window_options(), |window, cx| {
+            cx.open_window(TitleBar::window_options(), |window, cx| {
               let view = cx.new(|_| TitleBarWindow);
               window.activate_window();
               cx.new(|cx| Root::new(view, window, cx))
-            }) {
-              eprintln!("Unable to open title-bar preview: {error}");
-            }
+            })
+            .detach_and_log_err(cx);
           }),
       )
   }

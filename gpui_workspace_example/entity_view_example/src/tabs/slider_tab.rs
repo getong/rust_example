@@ -4,7 +4,7 @@ use gpui_kit::{
     button::Button,
     clipboard::Clipboard,
     h_flex,
-    slider::{Slider, SliderEvent, SliderScale, SliderState, SliderValue},
+    slider::{Slider, SliderEvent, SliderState, SliderValue, ValueMapping},
     v_flex,
   },
   *,
@@ -105,7 +105,7 @@ impl SliderTab {
         .max(4.0)
         .default_value(1.0)
         .step(0.05)
-        .scale(SliderScale::Logarithmic)
+        .mapping(ValueMapping::Logarithmic)
     });
 
     let slider_reverse = cx.new(|_| {

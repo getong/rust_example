@@ -243,7 +243,7 @@ fn with_entries(command: Command, entries: impl IntoIterator<Item = CommandEntry
     })
 }
 
-fn key_hint(keys: &[&str], label: &'static str) -> AnyElement {
+fn key_hint(keys: &[&'static str], label: &'static str) -> AnyElement {
   h_flex()
     .gap_1()
     .items_center()
@@ -276,25 +276,25 @@ const STOCKS: [Stock; 10] = [
 
 impl CommandTab {
   pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-    let primary = if cfg!(target_os = "macos") {
-      "cmd"
+    let shortcuts = if cfg!(target_os = "macos") {
+      [
+        "cmd-p", "cmd-b", "cmd-s", "cmd-h", "cmd-i", "cmd-d", "cmd-f", "cmd-n", "cmd-c",
+      ]
     } else {
-      "ctrl"
+      [
+        "ctrl-p", "ctrl-b", "ctrl-s", "ctrl-h", "ctrl-i", "ctrl-d", "ctrl-f", "ctrl-n", "ctrl-c",
+      ]
     };
     cx.bind_keys([
-      KeyBinding::new(&format!("{primary}-p"), OpenProfile, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(&format!("{primary}-b"), OpenBilling, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(&format!("{primary}-s"), OpenSettings, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(&format!("{primary}-h"), GoHome, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(&format!("{primary}-i"), OpenInbox, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(
-        &format!("{primary}-d"),
-        OpenDocuments,
-        Some(COMMAND_CONTEXT),
-      ),
-      KeyBinding::new(&format!("{primary}-f"), OpenFolders, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(&format!("{primary}-n"), NewFile, Some(COMMAND_CONTEXT)),
-      KeyBinding::new(&format!("{primary}-c"), CopyItem, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[0], OpenProfile, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[1], OpenBilling, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[2], OpenSettings, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[3], GoHome, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[4], OpenInbox, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[5], OpenDocuments, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[6], OpenFolders, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[7], NewFile, Some(COMMAND_CONTEXT)),
+      KeyBinding::new(shortcuts[8], CopyItem, Some(COMMAND_CONTEXT)),
       KeyBinding::new("backspace", DeleteItem, Some(COMMAND_CONTEXT)),
     ]);
 

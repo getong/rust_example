@@ -4,6 +4,7 @@
 mod baidu_cache;
 mod baidu_tab;
 mod component_tab;
+mod http_client;
 mod tabs;
 rust_i18n::i18n!("locales/component_gallery", fallback = "en");
 mod palette;
@@ -246,17 +247,20 @@ fn main() {
           window_min_size: Some(size(px(640.), px(640.))),
           ..Default::default()
         };
-        if let Err(error) = cx.open_window(options, |window, cx| {
-          window.activate_window();
-          window.set_window_title("Shared counters - Tab panel");
-          let model = cx.global::<AppServices>().counters.clone();
-          let panel = cx.new(|cx| TabbedPanel::new(model, cx));
-          panel.update(cx, |panel, cx| {
-            panel.add_component_gallery(cx);
-            panel.open_baidu(cx);
-          });
-          cx.new(|cx| Root::new(panel, window, cx))
-        }) {
+        if let Err(error) = cx
+          .open_window(options, |window, cx| {
+            window.activate_window();
+            window.set_window_title("Shared counters - Tab panel");
+            let model = cx.global::<AppServices>().counters.clone();
+            let panel = cx.new(|cx| TabbedPanel::new(model, cx));
+            panel.update(cx, |panel, cx| {
+              panel.add_component_gallery(cx);
+              panel.open_baidu(cx);
+            });
+            cx.new(|cx| Root::new(panel, window, cx))
+          })
+          .await
+        {
           eprintln!("Failed to open tab demo: {error}");
           cx.update(|cx| cx.quit());
         }

@@ -312,7 +312,7 @@ impl Render for GpuiElementsTab {
           .w_full()
           .h(px(240.))
           .flex_shrink_0()
-          .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+          .on_scroll(|_, _, cx| cx.stop_propagation())
           .child(
             crate::scroll_panel::ScrollPanel::new("gpui-element-code", &self.code_scroll).child(
               div()
@@ -435,6 +435,7 @@ mod tests {
       window.click("element-open-window", cx);
     })
     .unwrap();
+    cx.run_until_parked();
     let windows = cx.windows();
     assert_eq!(windows.len(), 2);
     let first = *windows
@@ -454,6 +455,7 @@ mod tests {
       window.click("element-open-window", cx)
     })
     .unwrap();
+    cx.run_until_parked();
     let windows = cx.windows();
     assert_eq!(windows.len(), 3);
     let second = *windows

@@ -7,7 +7,7 @@
     .h(px(120.))
     .w_full()
     .overflow_y_scroll()
-    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+    .on_scroll(|_, _, cx| cx.stop_propagation())
     .rounded_lg()
     .border_1()
     .border_color(border)

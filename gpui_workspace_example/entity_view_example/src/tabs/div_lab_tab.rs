@@ -89,7 +89,7 @@ fn demo_lesson(
         .id((gpui_kit::ElementId::from(id), "viewport"))
         // The inner native scroll handler runs first during bubbling. Stop here
         // so the same wheel gesture cannot also scroll the enclosing tab.
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .test_support()
         .flex()
         .h(px(160.))

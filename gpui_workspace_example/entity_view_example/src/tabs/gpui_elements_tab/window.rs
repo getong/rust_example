@@ -36,7 +36,7 @@ impl Render for ExampleWindow {
   }
 }
 
-fn open_example_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
+fn open_example_window(cx: &mut App) -> Task<anyhow::Result<WindowHandle<Root>>> {
   let bounds = Bounds::centered(None, size(px(520.), px(320.)), cx);
   cx.open_window(
     WindowOptions {
@@ -72,14 +72,19 @@ pub(super) fn render(window: &mut Window, cx: &mut App) -> AnyElement {
       Button::new("element-open-window")
         .label("新建 Window")
         .on_click(move |_, _, cx| {
-          let message = match open_example_window(cx) {
-            Ok(_) => "已创建独立窗口，可拖动、缩放、计数或关闭。".to_owned(),
-            Err(error) => format!("创建窗口失败：{error}"),
-          };
-          status.update(cx, |status, cx| {
-            *status = message;
-            cx.notify();
-          });
+          let task = open_example_window(cx);
+          let status = status.clone();
+          cx.spawn(async move |cx| {
+            let message = match task.await {
+              Ok(_) => "已创建独立窗口，可拖动、缩放、计数或关闭。".to_owned(),
+              Err(error) => format!("创建窗口失败：{error}"),
+            };
+            status.update(cx, |status, cx| {
+              *status = message;
+              cx.notify();
+            });
+          })
+          .detach();
         }),
     )
     .child(message)

@@ -24,7 +24,9 @@ actions!(component_tabs, [TestAction]);
 /// Enable remote image examples for the real application; tests retain their fake HTTP client.
 pub fn init_http(cx: &mut App) {
   if let Ok(client) = reqwest_client::ReqwestClient::user_agent("component-gallery") {
-    cx.set_http_client(std::sync::Arc::new(client));
+    cx.set_http_client(std::sync::Arc::new(crate::http_client::HttpClientAdapter(
+      client,
+    )));
   }
 }
 #[derive(IntoElement)]

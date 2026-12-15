@@ -569,6 +569,7 @@ mod tests {
   #[ignore = "Live network verification; run explicitly"]
   fn live_baidu_response_decodes() {
     let client = reqwest_client::ReqwestClient::user_agent("component-gallery").unwrap();
+    let client = crate::http_client::HttpClientAdapter(client);
     let boards = futures::executor::block_on(super::fetch_board(Arc::new(client))).unwrap();
     assert!(boards.iter().any(|board| board.text.contains("热搜")));
     assert!(boards.iter().all(|board| !board.content.is_empty()));

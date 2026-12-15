@@ -10,7 +10,7 @@ members = [
   "gpui_topcoat_example/protocol",
   "gpui-kit-example",
   "gpui_kit_agent",
-  # "entity_view_example",
+  "entity_view_example",
   "gpui_kit_design_pattern",
   "mai_ui_demo",
   "gpui_topcoat_example",

@@ -11,7 +11,7 @@ pub(super) fn render(window: &mut Window, cx: &mut App) -> AnyElement {
       .test_support()
       .h(px(160.))
       .w_full()
-      .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+      .on_scroll(|_, _, cx| cx.stop_propagation())
       .child(
         list(state.read(cx).clone(), |index, _, _| {
           div()

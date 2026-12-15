@@ -21,7 +21,7 @@ impl Render for RootDemoTab {
                   dialog
                     .title("Root dialog layer")
                     .child("The dialog belongs to this window.")
-                })
+                });
               }),
           )
           .child(
