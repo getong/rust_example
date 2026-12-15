@@ -8,15 +8,14 @@ exclude = ["entity_view_fast_example", "embed_gpui", "gpui_fast_example"]
 members = [
   "gpui_router_example",
   "gpui_topcoat_example/protocol",
-  # Legacy gpui-pre applications, disabled until migrated to gpui 0.3.
   "gpui-kit-example",
   "gpui_kit_agent",
   # "entity_view_example",
   "gpui_kit_design_pattern",
   "mai_ui_demo",
-  # "gpui_topcoat_example",
+  "gpui_topcoat_example",
   # "gpui_video_player_example",
-  # "gpui_video_example",
+  "gpui_video_example",
   "gpui_mai_ui_client",
   "gpui-kit-chart-demo",
 ]
