@@ -1,6 +1,6 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use avian3d::prelude::{Gravity, PhysicsPlugins};
 use bevior_tree::prelude::{BehaviorTreePlugin, BehaviorTreeSystemSet};
 use bevy::{
@@ -57,9 +57,9 @@ struct ServerClientState {
 }
 
 pub(crate) fn run_server(bind_addr: &str) -> Result<()> {
-  let bind_addr = bind_addr
-    .parse::<SocketAddr>()
-    .with_context(|| format!("invalid game server bind address {bind_addr}"))?;
+  let bind_addr = anyhow::Context::with_context(bind_addr.parse::<SocketAddr>(), || {
+    format!("invalid game server bind address {bind_addr}")
+  })?;
 
   println!("game_server lightyear ecs server listening on {bind_addr}, replication=bevy_replicon");
 
@@ -177,11 +177,11 @@ fn start_replication_peers(mut commands: Commands) {
   }
 }
 
-fn enable_replication_for_client(trigger: On<Add, LinkOf>, mut commands: Commands) {
+fn enable_replication_for_client(trigger: On<Add<LinkOf>>, mut commands: Commands) {
   commands.entity(trigger.entity).insert(ReplicationSender);
 }
 
-fn connect_client(trigger: On<Add, Connected>, clients: Query<&RemoteId, With<ClientOf>>) {
+fn connect_client(trigger: On<Add<Connected>>, clients: Query<&RemoteId, With<ClientOf>>) {
   let Ok(remote_id) = clients.get(trigger.entity) else {
     return;
   };
@@ -256,7 +256,7 @@ fn drain_client_messages(
 }
 
 fn disconnect_client(
-  trigger: On<Add, Disconnected>,
+  trigger: On<Add<Disconnected>>,
   mut commands: Commands,
   mut clients: ResMut<ServerClients>,
   mut actor_mapping: ResMut<ActorMapping>,
