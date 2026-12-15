@@ -1,0 +1,26 @@
+[package]
+name = "bevy_agones_cluster"
+version = "0.1.0"
+edition = "2024"
+default-run = "cluster-server"
+
+[features]
+default = ["k8s"]
+k8s = ["dep:agones"]
+
+[dependencies]
+agones = { workspace = true, optional = true }
+anyhow.workspace = true
+bevy = { workspace = true, features = ["std", "bevy_log", "multi_threaded"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+uuid = { version = "1", features = ["v4"] }
+
+[[bin]]
+name = "cluster-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "clusterctl"
+path = "src/bin/clusterctl.rs"

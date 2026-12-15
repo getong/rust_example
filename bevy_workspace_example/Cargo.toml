@@ -16,6 +16,7 @@ members = [
   "game_shared",
   "game_server",
   "game_client",
+  "bevy_agones_cluster",
 ]
 
 [workspace.dependencies]

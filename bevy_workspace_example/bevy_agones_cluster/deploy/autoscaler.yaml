@@ -1,0 +1,13 @@
+apiVersion: autoscaling.agones.dev/v1
+kind: FleetAutoscaler
+metadata:
+  name: bevy-arena-buffer
+  namespace: bevy-games
+spec:
+  fleetName: bevy-arena
+  policy:
+    type: Buffer
+    buffer:
+      bufferSize: 2
+      minReplicas: 2
+      maxReplicas: 10

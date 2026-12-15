@@ -1,0 +1,62 @@
+apiVersion: agones.dev/v1
+kind: Fleet
+metadata:
+  name: bevy-arena
+  namespace: bevy-games
+spec:
+  replicas: 2
+  scheduling: Packed
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bevy-agones-cluster
+    spec:
+      container: game
+      ports:
+        - name: game
+          portPolicy: Dynamic
+          containerPort: 7777
+          protocol: UDP
+      health:
+        disabled: false
+        initialDelaySeconds: 15
+        periodSeconds: 5
+        failureThreshold: 3
+      sdkServer:
+        logLevel: Info
+      template:
+        spec:
+          terminationGracePeriodSeconds: 30
+          containers:
+            - name: game
+              image: bevy-agones-cluster:dev
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: GAME_BIND
+                  value: "0.0.0.0:7777"
+                - name: MAX_PLAYERS
+                  value: "8"
+                - name: SESSION_MAX_SECONDS
+                  value: "300"
+                - name: SESSION_JOIN_SECONDS
+                  value: "60"
+                - name: SESSION_EMPTY_SECONDS
+                  value: "15"
+                - name: PLAYER_TIMEOUT_SECONDS
+                  value: "10"
+                - name: RUST_LOG
+                  value: "info"
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                runAsUser: 10001
+                capabilities:
+                  drop: ["ALL"]
