@@ -56,7 +56,7 @@ impl QwenImageEncoder3DConfig {
       .init(device);
 
     let mut down_blocks = vec![];
-    for i in 0..self.dim_mult.len() {
+    for i in 0 .. self.dim_mult.len() {
       let in_dim = dims[i];
       let out_dim = dims[i + 1];
       let down_flag = i != self.dim_mult.len() - 1;
@@ -139,7 +139,7 @@ impl QwenImageDecoder3DConfig {
       .with_num_layers(1)
       .init(device);
     let mut up_blocks = vec![];
-    for i in 0..self.dim_mult.len() {
+    for i in 0 .. self.dim_mult.len() {
       let in_dim = dims[i];
       let out_dim = dims[i + 1];
       let up_flag = i != self.dim_mult.len() - 1;

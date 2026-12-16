@@ -8,7 +8,7 @@ use burn::{
   store::{ModuleSnapshot, SafetensorsStore},
   tensor::{Device, Int, Tensor},
 };
-use tokenizers::Tokenizer;
+use tokenizers::EncodeOptions;
 
 // 1. 定义一个简单的模型结构（此处以大模型的最核心投影层为例）
 // 实际运行 MAI-UI-8B 的完整架构时，你需要在这里还原整个 Transformer 层的定义
@@ -42,7 +42,7 @@ fn main() -> Result<()> {
   let weights_path = model_dir.join("model-00002-of-00004.safetensors");
 
   // 5. 加载分词器和配置文件
-  let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
+  let tokenizer = tokenizers::from_file(&tokenizer_path).map_err(anyhow::Error::msg)?;
   let config_file = File::open(&config_path)?;
   let model_config: ModelConfig = serde_json::from_reader(config_file)?;
 
@@ -72,8 +72,11 @@ fn main() -> Result<()> {
 
   // 8. 构造输入并执行一次前向传播（Inference）
   let prompt = "你好，请问你能帮我做什么？";
-  let encoding = tokenizer.encode(prompt, true).map_err(anyhow::Error::msg)?;
-  let token_ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+  let encodings = tokenizer
+    .encode(prompt, &EncodeOptions::default())
+    .wait()
+    .map_err(anyhow::Error::msg)?;
+  let token_ids: Vec<i64> = encodings[0].ids().iter().map(|&id| i64::from(id)).collect();
 
   // 转换成 Burn 的有秩张量（此处构造一个 1D Tensor 代表输入序列，并扩展为 2D 批次输入）
   let input_tensor = Tensor::<1, Int>::from_ints(token_ids.as_slice(), &device);

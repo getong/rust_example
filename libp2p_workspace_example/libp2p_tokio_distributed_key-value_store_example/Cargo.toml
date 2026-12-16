@@ -13,5 +13,5 @@ libp2p = { version = "0.57.1", features = [
 ] }
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["full"] }
-tracing = "0.1.44"
+tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

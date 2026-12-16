@@ -116,8 +116,8 @@ tokio = { version = "1.54", default-features = false, features = [
   "time",
   "tracing",
 ] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 wasi-preview1-component-adapter-provider = { version = "51.0.1", optional = true }
 # Pre-validation of component binaries before compilation (the validator

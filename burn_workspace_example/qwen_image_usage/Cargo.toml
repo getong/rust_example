@@ -8,7 +8,7 @@ burn = { version = "0.23.0-pre.3", default-features = false, features = ["std", 
 burn-store = { version = "0.23.0-pre.3", default-features = false, features = ["std", "safetensors"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokenizers = { version = "1.0", default-features = false, features = ["bpe", "convert", "normalizers"] }
 ureq = "3.6"
 url = "2"
 

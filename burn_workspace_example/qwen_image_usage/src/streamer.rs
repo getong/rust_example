@@ -35,7 +35,7 @@ impl QwenImageBlockStreamerWeb {
       shards,
       device: device.clone(),
       block_config,
-      blocks: (0..config.num_layers).map(|_| None).collect(),
+      blocks: (0 .. config.num_layers).map(|_| None).collect(),
     }
   }
 
@@ -73,7 +73,7 @@ impl QwenImageTextEncoderStreamerWeb {
       shards,
       device: device.clone(),
       block_config,
-      blocks: (0..36).map(|_| None).collect(),
+      blocks: (0 .. 36).map(|_| None).collect(),
     }
   }
 

@@ -218,7 +218,7 @@ mod tests {
       Path::new(".model-cache/qwen-image-2.1"),
     )
     .unwrap();
-    let tokenizer = tokenizers::Tokenizer::from_file(&path).unwrap();
+    let tokenizer = tokenizers::from_file(&path).unwrap();
     assert!(tokenizer.get_vocab_size(false) > 100_000);
   }
 }

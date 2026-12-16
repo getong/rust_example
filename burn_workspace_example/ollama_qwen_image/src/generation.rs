@@ -44,8 +44,8 @@ pub fn preflight(args: &Args, artifacts: &Path) -> Result<()> {
     ["--width", "--height", "--steps", "--seed"]
       .iter()
       .all(|flag| help.contains(flag)),
-    "当前 Ollama CLI 不支持图像生成；请执行 ./download.sh 准备兼容运行时，\
-     或用 --ollama 指定支持图像生成的实验版本；不会退回 Python"
+    "当前 Ollama CLI 不支持图像生成；请执行 ./download.sh 准备兼容运行时，或用 --ollama \
+     指定支持图像生成的实验版本；不会退回 Python"
   );
   let mut show = ollama::command(args);
   show.args(["show", "--", &args.image_model]);

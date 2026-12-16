@@ -17,5 +17,5 @@ libp2p-webrtc = { version = "0.10.0-alpha", features = ["tokio"] }
 rand = "0.10.5"
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["macros", "rt", "signal"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

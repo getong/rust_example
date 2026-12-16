@@ -74,7 +74,7 @@ impl QwenImageTemporalTimestepsConfig {
   fn init(&self, device: &Device) -> QwenImageTemporalTimesteps {
     let half = (self.timestep_dim / 2) as f64;
     let freqs = -(self.max_period as f64).ln()
-      * Tensor::arange(0..half as i64, device).cast(FloatDType::F32)
+      * Tensor::arange(0 .. half as i64, device).cast(FloatDType::F32)
       / half;
     let freqs = freqs.exp();
     QwenImageTemporalTimesteps {
@@ -336,8 +336,11 @@ fn select_modulation_rows(
   // target_token_mask: (seq_len,)
   if let Some(target_token_mask) = target_token_mask {
     let [b, _d] = params.dims();
-    let real = params.clone().slice(s![0..b - 1, ..]).unsqueeze_dim::<3>(1); // (B, 1, D)
-    let zero = params.slice(s![b - 1.., ..]).unsqueeze_dim::<3>(0); // (1, 1, D)
+    let real = params
+      .clone()
+      .slice(s![0 .. b - 1, ..])
+      .unsqueeze_dim::<3>(1); // (B, 1, D)
+    let zero = params.slice(s![b - 1 .., ..]).unsqueeze_dim::<3>(0); // (1, 1, D)
     let target_token_mask = target_token_mask.unsqueeze_dims::<3>(&[0, 2]); // (1. seq_len, 1)
     zero.mask_where(target_token_mask, real)
   } else {
@@ -369,11 +372,11 @@ pub fn qwenimage_prefix_segments(
   prefix_len: usize,
 ) -> Vec<(usize, usize, bool)> {
   // image_ids: (seq_len,)
-  let prefix_ids = &image_ids[0..prefix_len];
+  let prefix_ids = &image_ids[0 .. prefix_len];
 
   let mut segments = vec![];
   let mut start = 0;
-  for index in 1..=prefix_len {
+  for index in 1 ..= prefix_len {
     if index == prefix_len || prefix_ids[index] != prefix_ids[start] {
       segments.push((start, index, prefix_ids[start] < 0));
       start = index;
@@ -407,7 +410,7 @@ pub struct QwenImageKVCache {
 
 impl QwenImageKVCache {
   pub fn new(num_layers: usize, batch_size: usize, device: &Device) -> Self {
-    let layer_caches = (0..num_layers)
+    let layer_caches = (0 .. num_layers)
       .map(|_| QwenImageKVLayerCache {
         k: Tensor::zeros([batch_size, 1, 32, 128], device),
         v: Tensor::zeros([batch_size, 1, 32, 128], device),
@@ -431,7 +434,7 @@ struct QwenImageAttention {
   to_q: Linear,
   to_k: Linear,
   to_v: Linear,
-  to_out: Vec<Linear>, // (Original ModuleList was [Linear, Dropout] but dropout isn't used in inference and we need the name mapping to work, so using Vec<Linear>)
+  to_out: Vec<Linear>, /* (Original ModuleList was [Linear, Dropout] but dropout isn't used in inference and we need the name mapping to work, so using Vec<Linear>) */
   norm_q: RMSNorm,
   norm_k: RMSNorm,
 }
@@ -459,29 +462,27 @@ fn qwen_attention(
   ); // (B, H, S, D)
   return out.swap_dims(1, 2); // (B, S, H, D)
 
-  /*
-  let head_dim = query.dims()[3] as f64;
-  let scale = 1.0 / head_dim.sqrt();
-
-  let query = query * scale;
+  // let head_dim = query.dims()[3] as f64;
+  // let scale = 1.0 / head_dim.sqrt();
+  //
+  // let query = query * scale;
   // (B, H, S, D) @ (B, H, D, S) => (B, H, S, S)
-  let mut scores = query.matmul(key.transpose());
-
-  if let Some(mask) = attention_mask {
-      let neg_inf = Tensor::zeros_like(&scores).add_scalar(-1e9);
-      scores = scores.mask_where(mask.bool_not(), neg_inf);
-  }
-
+  // let mut scores = query.matmul(key.transpose());
+  //
+  // if let Some(mask) = attention_mask {
+  // let neg_inf = Tensor::zeros_like(&scores).add_scalar(-1e9);
+  // scores = scores.mask_where(mask.bool_not(), neg_inf);
+  // }
+  //
   // Upcast softmax
-  let initial_dtype = scores.dtype();
-  let scores = scores.cast(FloatDType::F32);
-  let weights = softmax(scores, 3); // (B, H, S, S)
-  let weights = weights.cast(initial_dtype);
-
+  // let initial_dtype = scores.dtype();
+  // let scores = scores.cast(FloatDType::F32);
+  // let weights = softmax(scores, 3); // (B, H, S, S)
+  // let weights = weights.cast(initial_dtype);
+  //
   // (B, H, S, S) @ (B, H, S, D) => (B, H, S, D)
-  let context = weights.matmul(value); //.cast(initial_dtype);
-  context.swap_dims(1, 2) //(B, S, H, D)
-   */
+  // let context = weights.matmul(value); //.cast(initial_dtype);
+  // context.swap_dims(1, 2) //(B, S, H, D)
 }
 
 impl QwenImageAttention {
@@ -517,8 +518,8 @@ impl QwenImageAttention {
       match kv_cache_mode {
         KvCacheMode::EXTRACT => {
           layer_cache.store(
-            key.clone().slice(s![.., ..prefix_len, .., ..]),
-            value.clone().slice(s![.., ..prefix_len, .., ..]),
+            key.clone().slice(s![.., .. prefix_len, .., ..]),
+            value.clone().slice(s![.., .. prefix_len, .., ..]),
           );
         }
         KvCacheMode::CACHED => {
@@ -552,7 +553,7 @@ impl QwenImageAttention {
         }
         if let Some(key_valid) = key_valid.clone() {
           let mut seg_key_valid = key_valid.unsqueeze_dims::<4>(&[1, 2]); // (B, 1, 1, S)
-          seg_key_valid = seg_key_valid.slice(s![.., .., .., 0..end]);
+          seg_key_valid = seg_key_valid.slice(s![.., .., .., 0 .. end]);
           seg_mask = match seg_mask {
             Some(mask) => Some(mask.bool_and(seg_key_valid)),
             None => Some(seg_key_valid),
@@ -560,26 +561,26 @@ impl QwenImageAttention {
         }
 
         outputs.push(qwen_attention(
-          query.clone().slice(s![.., start..end, .., ..]),
-          key.clone().slice(s![.., 0..end, .., ..]),
-          value.clone().slice(s![.., 0..end, .., ..]),
+          query.clone().slice(s![.., start .. end, .., ..]),
+          key.clone().slice(s![.., 0 .. end, .., ..]),
+          value.clone().slice(s![.., 0 .. end, .., ..]),
           seg_mask,
         ));
       }
       // (B, 1, 1, S)
       let trailing_mask = key_valid.map(|kv| kv.unsqueeze_dims::<4>(&[1, 2]));
       outputs.push(qwen_attention(
-        query.slice(s![.., prefix_len.., .., ..]),
+        query.slice(s![.., prefix_len .., .., ..]),
         key,
         value,
         trailing_mask,
       ));
 
       let prefill_hidden_states = Tensor::cat(outputs, 1);
-      prefill_hidden_states.slice(s![.., 0..seq_len_q, .., ..]) // (B, S, 32, 128)
+      prefill_hidden_states.slice(s![.., 0 .. seq_len_q, .., ..]) // (B, S, 32, 128)
     } else {
       let decode_hidden_states = qwen_attention(query, key, value, attention_mask);
-      decode_hidden_states.slice(s![.., 0..seq_len_q, .., ..])
+      decode_hidden_states.slice(s![.., 0 .. seq_len_q, .., ..])
     };
 
     let hidden_states = hidden_states.reshape([b, seq_len_q, num_attention_heads * head_dim]);
@@ -746,16 +747,16 @@ impl QwenImageRope {
     let mut position = 0;
 
     for (_frame, height, width) in img_shapes {
-      let block_start = is_image_token[cursor..].iter().position(|&x| x).unwrap() + cursor;
+      let block_start = is_image_token[cursor ..].iter().position(|&x| x).unwrap() + cursor;
       let text_len = block_start - cursor;
 
-      for p in position..position + text_len {
+      for p in position .. position + text_len {
         frame_index.push(p as i64);
       }
       position += text_len;
 
       cursor = block_start + height * width;
-      for _ in 0..height * width {
+      for _ in 0 .. height * width {
         frame_index.push(position as i64);
       }
 
@@ -764,20 +765,20 @@ impl QwenImageRope {
       let half_h = (height as i64) / 2;
       let half_w = (width as i64) / 2;
 
-      for h in -(height as i64 - half_h)..half_h {
-        for _ in 0..width {
+      for h in -(height as i64 - half_h) .. half_h {
+        for _ in 0 .. width {
           image_height_index.push(h);
         }
       }
-      for _ in 0..height {
-        for w in -(width as i64 - half_w)..half_w {
+      for _ in 0 .. height {
+        for w in -(width as i64 - half_w) .. half_w {
           image_width_index.push(w);
         }
       }
     }
 
     if cursor < total_len {
-      for p in position..(position + total_len - cursor) {
+      for p in position .. (position + total_len - cursor) {
         frame_index.push(p as i64);
       }
     }
@@ -835,8 +836,8 @@ pub struct QwenImageRopeConfig {
 
 impl QwenImageRopeConfig {
   pub fn init(&self, device: &Device) -> QwenImageRope {
-    let pos_index = Tensor::<1, Int>::arange(0..8192, device).cast(FloatDType::F32);
-    let neg_index = Tensor::<1, Int>::arange(-1024..0, device).cast(FloatDType::F32);
+    let pos_index = Tensor::<1, Int>::arange(0 .. 8192, device).cast(FloatDType::F32);
+    let neg_index = Tensor::<1, Int>::arange(-1024 .. 0, device).cast(FloatDType::F32);
 
     let index = Tensor::cat(vec![pos_index, neg_index], 0); // (9216,)
     let index_unsqueezed = index.unsqueeze_dim::<2>(1); // (9216, 1)
@@ -848,7 +849,7 @@ impl QwenImageRopeConfig {
 
     for &dim in self.axes_dim.iter() {
       let dim_f32 = dim as f32;
-      let arange = Tensor::<1, Int>::arange_step(0..dim as i64, 2, device).cast(FloatDType::F32);
+      let arange = Tensor::<1, Int>::arange_step(0 .. dim as i64, 2, device).cast(FloatDType::F32);
       let inv_freq = (arange / dim_f32 * -theta_ln).exp();
       let inv_freq_unsqueezed = inv_freq.unsqueeze_dim::<2>(0); // (1, dim/2)
 

@@ -11,8 +11,8 @@ use burn::{
 fn rotate_half(x: Tensor<4>) -> Tensor<4> {
   // x: (b, num_heads, seq_len, head_dim)
   let head_dim = x.dims()[3];
-  let x1 = x.clone().slice(s![.., .., .., 0..head_dim / 2]);
-  let x2 = x.slice(s![.., .., .., head_dim / 2..]);
+  let x1 = x.clone().slice(s![.., .., .., 0 .. head_dim / 2]);
+  let x2 = x.slice(s![.., .., .., head_dim / 2 ..]);
   Tensor::cat(vec![-x2, x1], 3)
 }
 
@@ -41,8 +41,11 @@ pub struct Qwen3VLTextRotaryEmbedding {
 impl Qwen3VLTextRotaryEmbedding {
   pub fn recomposition_frequencies(&self, freq: Tensor<4>) -> Tensor<3> {
     // freq: (3, b, seq_len, head_dim / 2)
-    let mut freqs_thw = freq.clone().slice(s![0..1, .., .., ..]).squeeze_dim::<3>(0); // (b, seq_len, head_dim / 2)
-    for dim in 1..=2 {
+    let mut freqs_thw = freq
+      .clone()
+      .slice(s![0 .. 1, .., .., ..])
+      .squeeze_dim::<3>(0); // (b, seq_len, head_dim / 2)
+    for dim in 1 ..= 2 {
       let offset = dim;
       let length = self.mrope_section[dim] * 3;
 
@@ -89,7 +92,7 @@ impl Qwen3VLTextRotaryEmbeddingConfig {
 
   fn compute_axial_rope_parameters(&self, device: &Device) -> Tensor<1> {
     let dim = self.head_dim;
-    let arange = Tensor::arange_step(0..dim as i64, 2, device).float();
+    let arange = Tensor::arange_step(0 .. dim as i64, 2, device).float();
     // 1/(base^x) = base^(-x) = exp(-x * ln(base))
     // x = arange / spatial_dim
     let inv_freq = (arange / (dim as f32) * -self.rope_base.ln()).exp();

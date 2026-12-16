@@ -76,7 +76,8 @@ impl QwenImageAvgDown3DConfig {
     let factor = self.factor_t * self.factor_s * self.factor_s;
     assert!(
       (self.in_channels * factor % self.out_channels == 0),
-      "`in_channels` ({}) times the downsampling factor ({}) must be divisible by `out_channels` ({}).",
+      "`in_channels` ({}) times the downsampling factor ({}) must be divisible by `out_channels` \
+       ({}).",
       self.in_channels,
       factor,
       self.out_channels
@@ -127,7 +128,7 @@ impl QwenImageDupUp3D {
     let new_w = w * self.factor_s;
     let x = x.reshape([b, self.out_channels, new_t, new_h, new_w]);
 
-    x.slice(s![.., .., self.factor_t - 1.., .., ..])
+    x.slice(s![.., .., self.factor_t - 1 .., .., ..])
   }
 }
 
@@ -501,7 +502,7 @@ impl QwenImageMidBlockConfig {
   pub fn init(&self, device: &Device) -> QwenImageMidBlock {
     let mut resnets = vec![QwenImageResidualBlockConfig::new(self.dim, self.dim).init(device)];
     let mut attentions = vec![];
-    for _ in 0..self.num_layers {
+    for _ in 0 .. self.num_layers {
       attentions.push(QwenImageAttentionBlockConfig::new(self.dim).init(device));
       resnets.push(QwenImageResidualBlockConfig::new(self.dim, self.dim).init(device));
     }
@@ -552,7 +553,7 @@ impl QwenImageResidualDownBlockConfig {
     let factor_s = if self.down_flag { 2 } else { 1 };
     let mut resnets = vec![];
     let mut in_dim = self.in_dim;
-    for _ in 0..self.num_res_blocks {
+    for _ in 0 .. self.num_res_blocks {
       resnets.push(QwenImageResidualBlockConfig::new(in_dim, self.out_dim).init(device));
       in_dim = self.out_dim;
     }
@@ -630,7 +631,7 @@ impl QwenImageResidualUpBlockConfig {
     };
     let mut resnets = vec![];
     let mut current_dim = self.in_dim;
-    for _ in 0..self.num_res_blocks + 1 {
+    for _ in 0 .. self.num_res_blocks + 1 {
       resnets.push(QwenImageResidualBlockConfig::new(current_dim, self.out_dim).init(device));
       current_dim = self.out_dim;
     }
@@ -661,7 +662,8 @@ impl QwenImageResidualUpBlockConfig {
 #[derive(Module, Debug)]
 pub struct QwenImageUpBlock {
   resnets: Vec<QwenImageResidualBlock>,
-  upsamplers: Option<Vec<QwenImageResample>>, // Either None or ModuleList() containing exactly one Resample
+  upsamplers: Option<Vec<QwenImageResample>>, /* Either None or ModuleList() containing exactly
+                                               * one Resample */
 }
 
 impl QwenImageUpBlock {
@@ -690,7 +692,7 @@ impl QwenImageUpBlockConfig {
   pub fn init(&self, device: &Device) -> QwenImageUpBlock {
     let mut resnets = vec![];
     let mut current_dim = self.in_dim;
-    for _ in 0..self.num_res_blocks + 1 {
+    for _ in 0 .. self.num_res_blocks + 1 {
       resnets.push(QwenImageResidualBlockConfig::new(current_dim, self.out_dim).init(device));
       current_dim = self.out_dim;
     }

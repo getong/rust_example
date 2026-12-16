@@ -10,8 +10,8 @@ crate-type = ["cdylib"]
 anyhow = "1.0.105"
 futures = "0.3.34"
 rand = "0.10.5"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = "0.8.9"

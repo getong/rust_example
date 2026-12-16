@@ -96,7 +96,7 @@ impl QwenImageTransformerModel {
     let mut repeat_indices = Vec::new();
     for (i, &is_img) in img_mask_bool.iter().enumerate() {
       if is_img {
-        for _ in 0..4 {
+        for _ in 0 .. 4 {
           image_pad_mask_vec.push(true);
           repeat_indices.push(i as i64);
         }
@@ -129,7 +129,7 @@ impl QwenImageTransformerModel {
         .map(|(i, _)| i)
         .collect();
 
-      for b in 0..batch_size_mask {
+      for b in 0 .. batch_size_mask {
         for (idx, &orig_i) in text_in_orig.iter().enumerate() {
           if idx < text_in_joint.len() {
             let joint_j = text_in_joint[idx];
@@ -202,12 +202,16 @@ impl QwenImageTransformerModel {
       let mask_len = modulation_mask.dims()[0];
 
       joint_hidden_states =
-        joint_hidden_states.slice(s![0..batch_size, prefix_len..seq_len, 0..dim]);
+        joint_hidden_states.slice(s![0 .. batch_size, prefix_len .. seq_len, 0 .. dim]);
       rotary_emb = (
-        rotary_emb.0.slice(s![prefix_len..rope_len, 0..rope_dim]),
-        rotary_emb.1.slice(s![prefix_len..rope_len, 0..rope_dim]),
+        rotary_emb
+          .0
+          .slice(s![prefix_len .. rope_len, 0 .. rope_dim]),
+        rotary_emb
+          .1
+          .slice(s![prefix_len .. rope_len, 0 .. rope_dim]),
       );
-      modulation_mask = modulation_mask.slice(s![prefix_len..mask_len]);
+      modulation_mask = modulation_mask.slice(s![prefix_len .. mask_len]);
 
       attention_mask = block_key_valid.map(|jkv| jkv.unsqueeze_dims::<4>(&[1, 2]));
       block_key_valid = None;
@@ -215,7 +219,7 @@ impl QwenImageTransformerModel {
       segments = Some(qwenimage_prefix_segments(&image_ids, prefix_len));
     }
 
-    for i in 0..streamer.num_layers {
+    for i in 0 .. streamer.num_layers {
       let layer_cache = kv_cache.as_deref_mut().map(|cache| cache.get_layer_mut(i));
 
       joint_hidden_states = streamer.get(i).forward(
@@ -270,7 +274,7 @@ impl QwenImageTransformerModelConfig {
   pub fn init(&self, device: &Device) -> QwenImageTransformerModel {
     let inner_dim = self.num_attention_heads * self.attention_head_dim;
     let mut transformer_blocks = vec![];
-    for _ in 0..self.num_layers {
+    for _ in 0 .. self.num_layers {
       transformer_blocks.push(
         QwenImageTransformerBlockConfig::new(
           inner_dim,

@@ -45,7 +45,8 @@ esac
     );
     executable(
       &root.join("bin/cargo"),
-      "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CARGO_LOG\"\nprintf '%s\\n' \"$OLLAMA_HOST\" > \"$HOST_LOG\"\n",
+      "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CARGO_LOG\"\nprintf '%s\\n' \"$OLLAMA_HOST\" > \
+       \"$HOST_LOG\"\n",
     );
     Self { directory }
   }

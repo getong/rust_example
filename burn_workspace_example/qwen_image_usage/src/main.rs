@@ -23,7 +23,7 @@ use qwen_image::{QwenImageTransformerModel, QwenImageTransformerModelConfig};
 use qwen_image_modules::{KvCacheMode, QwenImageKVCache};
 use streamer::{QwenImageBlockStreamerWeb, QwenImageTextEncoderStreamerWeb};
 use text_encoder::model::{Qwen3VLTextModel, Qwen3VLTextModelConfig};
-use tokenizers::Tokenizer;
+use tokenizers::{EncodeOptions, Tokenizer};
 use vae::model::{AutoencoderKLQwenImage, AutoencoderKLQwenImageConfig};
 use weights::load_shards;
 
@@ -42,9 +42,9 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-  "Usage: cargo run --release -- [--output image.png] [--model Qwen/Qwen-Image-2.1] \
-   [--model-dir LOCAL_DIRECTORY] [--device auto|metal|cpu] [--width 512] [--height 512] \
-   [--steps 20] [--prompt TEXT]\nWithout --prompt, enter prompts on stdin, one per line. Ctrl-D exits."
+  "Usage: cargo run --release -- [--output image.png] [--model Qwen/Qwen-Image-2.1] [--model-dir \
+   LOCAL_DIRECTORY] [--device auto|metal|cpu] [--width 512] [--height 512] [--steps 20] [--prompt \
+   TEXT]\nWithout --prompt, enter prompts on stdin, one per line. Ctrl-D exits."
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
@@ -146,8 +146,8 @@ fn model_files(options: &Options) -> AppResult<(PathBuf, Vec<PathBuf>, Vec<PathB
   }
   Ok((
     files[0].clone(),
-    files[1..5].to_vec(),
-    files[5..7].to_vec(),
+    files[1 .. 5].to_vec(),
+    files[5 .. 7].to_vec(),
     files[7].clone(),
   ))
 }
@@ -175,7 +175,7 @@ fn schedule(steps: usize, sequence_length: usize) -> Vec<f32> {
   let slope = (max_shift - base_shift) / (8192.0 - 256.0);
   let mu = sequence_length as f64 * slope + (base_shift - slope * 256.0);
   let exp_mu = mu.exp();
-  let mut sigma: Vec<f64> = (0..steps)
+  let mut sigma: Vec<f64> = (0 .. steps)
     .map(|i| {
       let x = 1.0 + (1.0 / steps as f64 - 1.0) * i as f64 / (steps - 1) as f64;
       exp_mu / (exp_mu + (1.0 / x - 1.0))
@@ -205,7 +205,7 @@ impl Pipeline {
     let (tokenizer_file, text_shards, dit_shards, vae_path) = model_files(options)?;
     eprintln!("Initializing inference device...");
     let device = device_for(options)?;
-    let tokenizer = Tokenizer::from_file(tokenizer_file).map_err(|e| e.to_string())?;
+    let tokenizer = tokenizers::from_file(tokenizer_file).map_err(|e| e.to_string())?;
     eprintln!("Loading text encoder root weights...");
     let mut text_encoder = Qwen3VLTextModelConfig::new()
       .with_num_hidden_layers(0)
@@ -239,16 +239,18 @@ impl Pipeline {
   fn encode(&mut self, prompt: &str) -> AppResult<(Vec<f32>, usize)> {
     eprintln!("Encoding prompt...");
     let formatted = format!(
-      "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+      "<|im_start|>system\nComprehend and analyze the provided \
+       prompt.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
     );
-    let encoding = self
+    let encodings = self
       .tokenizer
-      .encode(formatted, true)
+      .encode(formatted, &EncodeOptions::default())
+      .wait()
       .map_err(|e| e.to_string())?;
-    let ids: Vec<i64> = encoding.get_ids().iter().map(|id| i64::from(*id)).collect();
+    let ids: Vec<i64> = encodings[0].ids().iter().map(|id| i64::from(*id)).collect();
     let len = ids.len();
     let input_ids = Tensor::<1, Int>::from_ints(ids.as_slice(), &self.device).reshape([1, len]);
-    let positions: Vec<i64> = (0..len as i64).collect();
+    let positions: Vec<i64> = (0 .. len as i64).collect();
     let position_ids = Tensor::<1, Int>::from_ints(positions.as_slice(), &self.device)
       .reshape([1, 1, len])
       .repeat_dim(0, 3);
@@ -277,9 +279,11 @@ impl Pipeline {
     )
     .cast(FloatDType::F32);
     let mut kv_cache = QwenImageKVCache::new(self.dit_streamer.num_layers, 1, &self.device);
-    let img_mask: Vec<bool> = (0..text_len + tokens / 4).map(|i| i >= text_len).collect();
+    let img_mask: Vec<bool> = (0 .. text_len + tokens / 4)
+      .map(|i| i >= text_len)
+      .collect();
 
-    for step in 0..options.steps {
+    for step in 0 .. options.steps {
       let step_started = Instant::now();
       let mode = if step == 0 {
         KvCacheMode::EXTRACT
@@ -299,7 +303,7 @@ impl Pipeline {
         Some(mode),
       );
       let n = out.dims()[1];
-      let pred = out.slice(s![.., n - tokens..n, ..]).cast(FloatDType::F32);
+      let pred = out.slice(s![.., n - tokens .. n, ..]).cast(FloatDType::F32);
       latents = latents + pred * (sigmas[step + 1] - sigmas[step]);
       eprintln!(
         "Denoising {}/{} done in {:.1}s",
@@ -333,9 +337,9 @@ impl Pipeline {
     }
     let data = result.into_data().try_into_vec::<f32>()?;
     let mut rgba = vec![0_u8; oh * ow * 4];
-    for y in 0..oh {
-      for x in 0..ow {
-        for c in 0..4 {
+    for y in 0 .. oh {
+      for x in 0 .. ow {
+        for c in 0 .. 4 {
           rgba[(y * ow + x) * 4 + c] = ((data[c * oh * ow + y * ow + x] + 1.0) * 127.5)
             .round()
             .clamp(0.0, 255.0) as u8;
@@ -417,6 +421,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn loads_legacy_tokenizer_file_and_encodes_special_tokens() {
+    let tokenizer_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+      tokenizer_file.path(),
+      r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [{
+          "id": 4,
+          "content": "<|im_start|>",
+          "single_word": false,
+          "lstrip": false,
+          "rstrip": false,
+          "normalized": false,
+          "special": true
+        }],
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+          "type": "BPE",
+          "dropout": null,
+          "unk_token": null,
+          "continuing_subword_prefix": null,
+          "end_of_word_suffix": null,
+          "fuse_unk": false,
+          "byte_fallback": false,
+          "ignore_merges": false,
+          "vocab": {"h": 0, "e": 1, "l": 2, "o": 3},
+          "merges": []
+        }
+      }"#,
+    )
+    .unwrap();
+    let tokenizer = tokenizers::from_file(tokenizer_file.path()).unwrap();
+    let encodings = tokenizer
+      .encode("<|im_start|>hello", &EncodeOptions::default())
+      .wait()
+      .unwrap();
+    assert_eq!(encodings[0].ids(), &[4, 0, 1, 2, 2, 3]);
+  }
 
   #[test]
   fn accepts_stdin_mode_and_validates_sizes() {

@@ -11,9 +11,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use serde_json::json;
-
 use cli::Args;
+use serde_json::json;
 
 fn main() -> Result<()> {
   let mut args = Args::parse();
@@ -60,7 +59,7 @@ fn output_path(args: &Args) -> Result<PathBuf> {
   if let Some(output) = &args.output {
     return Ok(output.clone());
   }
-  for sequence in 1..=u32::MAX {
+  for sequence in 1 ..= u32::MAX {
     let output = PathBuf::from(format!("output-{sequence:04}.png"));
     if !output.exists() && !artifacts_path(&output).exists() {
       return Ok(output);

@@ -44,7 +44,7 @@ impl Qwen3VLTextModel {
 
     let flat = input_ids.reshape([b * seq_len]); // [n]
 
-    let range = Tensor::<1, Int>::arange(0..vocab as i64, &device); // [vocab]
+    let range = Tensor::<1, Int>::arange(0 .. vocab as i64, &device); // [vocab]
     let one_hot = flat
       .unsqueeze_dim::<2>(1)
       .equal(range.unsqueeze_dim::<2>(0))
@@ -55,7 +55,7 @@ impl Qwen3VLTextModel {
 
     let position_embeddings = self.rotary_emb.forward(position_ids);
 
-    for i in 0..streamer.num_layers {
+    for i in 0 .. streamer.num_layers {
       hidden_states = streamer.get(i).forward(
         hidden_states,
         position_embeddings.clone(),
@@ -96,7 +96,7 @@ pub struct Qwen3VLTextModelConfig {
 impl Qwen3VLTextModelConfig {
   pub fn init(&self, device: &Device) -> Qwen3VLTextModel {
     let mut layers = vec![];
-    for _ in 0..self.num_hidden_layers {
+    for _ in 0 .. self.num_hidden_layers {
       layers.push(
         Qwen3VLTextDecoderLayerConfig::new(
           self.hidden_size,
