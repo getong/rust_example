@@ -11,10 +11,10 @@ axum-server = { version = "0.9.2", features = ["tls-rustls-no-provider"] }
 futures = "0.3.34"
 futures-util = { version = "0.3.34", features = ["sink", "std"] }
 headers = "0.4.2"
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
