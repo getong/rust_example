@@ -1,0 +1,24 @@
+[package]
+name = "grpc_example"
+version = "0.1.0"
+edition = "2024"
+default-run = "grpc-example-client"
+
+[[bin]]
+name = "grpc-example-server"
+path = "src/server.rs"
+
+[[bin]]
+name = "grpc-example-client"
+path = "src/main.rs"
+
+[dependencies]
+grpc = "0.8.3"
+grpc-protobuf = "0.8.3"
+protobuf = { version = "2.18.2", features = ["with-bytes"] }
+tokio = { version = "1.54.2", features = ["macros", "rt", "signal", "time"] }
+
+[build-dependencies]
+grpc-compiler = "0.8.3"
+protobuf = "2.18.2"
+protobuf-codegen = "2.18.2"

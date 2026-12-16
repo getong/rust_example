@@ -15,10 +15,10 @@ path = "src/client.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-prost = "0.14.4"
-tokio = { version = "1.54.1", features = ["full"] }
-tonic = "0.14.9"
-tonic-prost = "0.14.9"
+prost = "0.14.6"
+tokio = { version = "1.54.2", features = ["full"] }
+tonic = "0.14.11"
+tonic-prost = "0.14.11"
 
 [build-dependencies]
-tonic-prost-build = "0.14.9"
+tonic-prost-build = "0.14.11"
