@@ -10,19 +10,20 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use surrealdb::{
-  RecordId, Surreal,
+  Surreal,
   engine::remote::ws::{Client, Ws},
   opt::auth::Root,
+  types::{RecordId, SurrealValue},
 };
 use tokio::sync::Mutex;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, SurrealValue)]
 struct NewUser<'a> {
   name: &'a str,
   balance: &'a str,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, SurrealValue)]
 pub struct User {
   pub id: RecordId,
   pub name: String,
@@ -45,8 +46,8 @@ async fn main() {
 
   // Sign in as root user
   db.signin(Root {
-    username: "root",
-    password: "root",
+    username: "root".into(),
+    password: "root".into(),
   })
   .await
   .expect("Failed to authenticate");

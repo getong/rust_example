@@ -1,33 +1,33 @@
 use serde::{Deserialize, Serialize};
 use surrealdb::{
+  Surreal,
   engine::remote::ws::{Client, Ws},
   opt::auth::Root,
-  sql::Thing,
-  Surreal,
+  types::{RecordId, SurrealValue},
 };
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, SurrealValue)]
 struct Name<'a> {
   first: &'a str,
   last: &'a str,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, SurrealValue)]
 struct Person<'a> {
   title: &'a str,
   name: Name<'a>,
   marketing: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, SurrealValue)]
 struct Responsibility {
   marketing: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, SurrealValue)]
 struct Record {
   #[allow(dead_code)]
-  id: Thing,
+  id: RecordId,
 }
 
 #[tokio::main]
@@ -39,8 +39,8 @@ async fn main() -> surrealdb::Result<()> {
   db.connect::<Ws>(addr).await?;
   // Sign in as root user
   db.signin(Root {
-    username: "root",
-    password: "root",
+    username: "root".into(),
+    password: "root".into(),
   })
   .await?;
 
