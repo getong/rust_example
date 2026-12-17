@@ -2,7 +2,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use chitchat::{
   Chitchat, ChitchatConfig, ChitchatHandle, ChitchatId, ClusterStateSnapshot,
-  FailureDetectorConfig, spawn_chitchat, transport::UdpTransport,
+  FailureDetectorConfig, ProtocolVersion, spawn_chitchat, transport::UdpTransport,
 };
 use itertools::Itertools;
 use tokio::sync::Mutex;
@@ -21,7 +21,7 @@ fn snapshot_members(snapshot: ClusterStateSnapshot) -> Vec<Member> {
     if let Some(service) = state.get(SERVICE_KEY) {
       if let Ok(service) = serde_json::from_str(service) {
         res.push(Member::with_id(
-          state.chitchat_id().node_id.clone(),
+          state.chitchat_id().node_id.to_string(),
           service,
         ));
       }
@@ -61,6 +61,7 @@ impl Cluster {
 
     let config = ChitchatConfig {
       cluster_id: CLUSTER_ID.to_string(),
+      extra_cluster_ids: Default::default(),
       chitchat_id,
       gossip_interval: GOSSIP_INTERVAL,
       listen_addr: gossip_addr,
@@ -72,6 +73,7 @@ impl Cluster {
       marked_for_deletion_grace_period: Duration::from_secs(60),
       catchup_callback: None,
       extra_liveness_predicate: None,
+      protocol_version: ProtocolVersion::V0,
     };
 
     Self::join_with_config(
@@ -105,6 +107,7 @@ impl Cluster {
 
     let config = ChitchatConfig {
       cluster_id: CLUSTER_ID.to_string(),
+      extra_cluster_ids: Default::default(),
       chitchat_id,
       gossip_interval: GOSSIP_INTERVAL,
       listen_addr: gossip_addr,
@@ -116,6 +119,7 @@ impl Cluster {
       marked_for_deletion_grace_period: Duration::from_secs(60),
       catchup_callback: None,
       extra_liveness_predicate: None,
+      protocol_version: ProtocolVersion::V0,
     };
 
     Self::join_with_config(config, vec![], None).await

@@ -2,7 +2,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use chitchat::{
   spawn_chitchat, transport::UdpTransport, Chitchat, ChitchatConfig, ChitchatId,
-  FailureDetectorConfig,
+  FailureDetectorConfig, ProtocolVersion,
 };
 use clap::Parser;
 use cool_id_generator::Size;
@@ -70,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
   let chitchat_id = ChitchatId::new(node_id, 0, public_addr);
   let config = ChitchatConfig {
     cluster_id: "testing".to_string(),
+    extra_cluster_ids: Default::default(),
     chitchat_id,
     gossip_interval: Duration::from_millis(opt.interval),
     listen_addr: opt.listen_addr,
@@ -81,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
     marked_for_deletion_grace_period: Duration::from_secs(60),
     catchup_callback: None,
     extra_liveness_predicate: None,
+    protocol_version: ProtocolVersion::V0,
   };
 
   let chitchat_handler = spawn_chitchat(config, Vec::new(), &UdpTransport).await?;

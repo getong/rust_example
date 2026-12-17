@@ -13,15 +13,15 @@ aide = { version = "=0.16.0-alpha.1", features = [
 ] }
 anyhow = "1"
 axum = { version = "0.8", features = ["macros"] }
-chitchat = "0.10"
+chitchat = "0.14"
 # chitchat = { git = "https://github.com/quickwit-oss/chitchat" }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 cool-id-generator = "1"
-itertools = "0.14"
+itertools = "0.16"
 schemars = { version = "1.2", features = ["uuid1"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-tokio = { version = "1.49.0", features = [
+tokio = { version = "1.54.2", features = [
   "net",
   "sync",
   "rt-multi-thread",
@@ -29,9 +29,9 @@ tokio = { version = "1.49.0", features = [
   "time",
 ] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 tracing-subscriber = "0.3"
-uuid = { version = "1.19", features = ["serde", "v4"] }
+uuid = { version = "1.29", features = ["serde", "v4"] }
 
 [dev-dependencies]
 assert_cmd = "2"
