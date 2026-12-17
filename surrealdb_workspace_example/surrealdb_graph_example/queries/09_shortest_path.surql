@@ -1,1 +1,1 @@
-RETURN ($start.{1..4+shortest=$target+inclusive+acyclic}(->follows->person)).name;
+RETURN ($start.{1..9+shortest=$target+inclusive+acyclic}(->follows->person)).name;

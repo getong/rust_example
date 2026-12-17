@@ -3,42 +3,27 @@ use surrealdb::{
   Surreal,
   engine::remote::ws::{Client, Ws},
   opt::auth::Root,
-  types::{RecordId, SurrealValue},
+  types::{RecordId, SurrealValue, ToSql, Value},
 };
 
-#[derive(Debug, Deserialize, SurrealValue)]
+const MAX_HOPS: usize = 9;
+
+#[derive(Deserialize, SurrealValue)]
 struct Person {
   id: RecordId,
   name: String,
 }
 
-#[derive(Debug, Deserialize, SurrealValue)]
+#[derive(Deserialize, SurrealValue)]
 struct Connection {
-  id: RecordId,
   in_: RecordId,
   out: RecordId,
   relationship: String,
+  since: i64,
 }
 
-#[derive(Debug, Deserialize, SurrealValue)]
-struct PathNode {
-  id: RecordId,
-  name: String,
-}
-
-#[derive(Debug, Deserialize, SurrealValue)]
-struct PathResult {
-  neighbors: Vec<PathNode>,
-}
-
-#[derive(Debug, Deserialize, SurrealValue)]
-struct FollowerResult {
-  followers: Vec<PathNode>,
-}
-
-#[derive(Debug, Deserialize, SurrealValue)]
+#[derive(Deserialize, SurrealValue)]
 struct OutgoingCount {
-  id: RecordId,
   name: String,
   outgoing_count: i64,
 }
@@ -46,61 +31,29 @@ struct OutgoingCount {
 #[tokio::main]
 async fn main() -> surrealdb::Result<()> {
   let db: Surreal<Client> = Surreal::init();
-  db.connect::<Ws>("127.0.0.1:9000").await?;
+  let endpoint = std::env::var("SURREALDB_ENDPOINT").unwrap_or_else(|_| "127.0.0.1:9000".into());
+  db.connect::<Ws>(endpoint).await?;
   db.signin(Root {
     username: "root".into(),
     password: "root".into(),
   })
   .await?;
-  db.use_ns("graph_examples").use_db("graph_demo").await?;
+  db.query("DEFINE NAMESPACE IF NOT EXISTS graph_examples")
+    .await?
+    .check()?;
+  db.use_ns("graph_examples").await?;
+  db.query("DEFINE DATABASE IF NOT EXISTS graph_demo")
+    .await?
+    .check()?;
+  db.use_db("graph_demo").await?;
 
-  define_schema(&db).await?;
-  seed_graph(&db).await?;
+  db.query(include_str!("../schema.surql")).await?.check()?;
+  db.query(include_str!("../seed.surql")).await?.check()?;
   print_people(&db).await?;
   print_directed_edges(&db).await?;
-  print_outgoing_neighbors(&db).await?;
-  print_incoming_neighbors(&db).await?;
-  print_two_hop_neighbors(&db).await?;
-  print_three_hop_paths(&db).await?;
+  print_hop_neighbors(&db).await?;
+  print_query_examples(&db).await?;
   print_outgoing_counts(&db).await?;
-
-  Ok(())
-}
-
-async fn define_schema(db: &Surreal<Client>) -> surrealdb::Result<()> {
-  db.query(
-    r#"
-    DEFINE TABLE IF NOT EXISTS person SCHEMAFULL;
-    DEFINE TABLE IF NOT EXISTS follows TYPE RELATION IN person OUT person ENFORCED;
-    DEFINE FIELD IF NOT EXISTS name ON person TYPE string;
-    DEFINE FIELD IF NOT EXISTS relationship ON follows TYPE string;
-    "#,
-  )
-  .await?
-  .check()?;
-
-  Ok(())
-}
-
-async fn seed_graph(db: &Surreal<Client>) -> surrealdb::Result<()> {
-  db.query(
-    r#"
-    UPSERT person:alice SET name = 'Alice';
-    UPSERT person:bob SET name = 'Bob';
-    UPSERT person:carol SET name = 'Carol';
-    UPSERT person:dave SET name = 'Dave';
-    UPSERT person:erin SET name = 'Erin';
-
-    DELETE follows;
-    RELATE person:alice->follows->person:bob SET relationship = 'friend';
-    RELATE person:bob->follows->person:carol SET relationship = 'colleague';
-    RELATE person:carol->follows->person:dave SET relationship = 'friend';
-    RELATE person:bob->follows->person:erin SET relationship = 'friend';
-    RELATE person:alice->follows->person:erin SET relationship = 'friend';
-    "#,
-  )
-  .await?
-  .check()?;
 
   Ok(())
 }
@@ -108,70 +61,106 @@ async fn seed_graph(db: &Surreal<Client>) -> surrealdb::Result<()> {
 async fn print_people(db: &Surreal<Client>) -> surrealdb::Result<()> {
   let mut response = db.query("SELECT id, name FROM person ORDER BY id").await?;
   let people: Vec<Person> = response.take(0)?;
-  println!("\n所有节点 person：{people:#?}");
+  println!("\n所有人物节点（{} 个）：", people.len());
+  for person in people {
+    println!("  {}: {}", person.id.to_sql(), person.name);
+  }
   Ok(())
 }
 
 async fn print_directed_edges(db: &Surreal<Client>) -> surrealdb::Result<()> {
   let mut response = db
-    .query("SELECT id, in AS in_, out, relationship FROM follows ORDER BY id")
+    .query("SELECT in AS in_, out, relationship, since FROM follows ORDER BY id")
     .await?;
   let connections: Vec<Connection> = response.take(0)?;
-  println!("\n所有边 follows：{connections:#?}");
+  println!("\n所有关注边（{} 条）：", connections.len());
+  for connection in connections {
+    println!(
+      "  {} -> {}: {}, {}",
+      connection.in_.to_sql(),
+      connection.out.to_sql(),
+      connection.relationship,
+      connection.since
+    );
+  }
   Ok(())
 }
 
-async fn print_outgoing_neighbors(db: &Surreal<Client>) -> surrealdb::Result<()> {
-  let mut response = db
-    .query("SELECT ->follows->person.{ id, name } AS neighbors FROM person:alice")
-    .await?;
-  let neighbors: Vec<PathResult> = response.take(0)?;
-  println!("\nAlice 的一层出边邻居：{neighbors:#?}");
+async fn print_hop_neighbors(db: &Surreal<Client>) -> surrealdb::Result<()> {
+  for hops in 1 ..= MAX_HOPS {
+    let traversal = "->follows->person".repeat(hops);
+    let query = format!("RETURN array::sort(array::distinct($start{traversal}.name));");
+    let mut response = db
+      .query(query)
+      .bind(("start", RecordId::new("person", "alice")))
+      .await?
+      .check()?;
+    let neighbors: Vec<String> = response.take(0)?;
+    println!("\nAlice 恰好 {hops} 跳可达的人物（终点去重，允许路径中出现环）：{neighbors:?}");
+  }
   Ok(())
 }
 
-async fn print_incoming_neighbors(db: &Surreal<Client>) -> surrealdb::Result<()> {
-  let mut response = db
-    .query("SELECT <-follows<-person.{ id, name } AS followers FROM person:erin")
-    .await?;
-  let followers: Vec<FollowerResult> = response.take(0)?;
-  println!("\n关注 Erin 的一层入边邻居：{followers:#?}");
-  Ok(())
-}
+async fn print_query_examples(db: &Surreal<Client>) -> surrealdb::Result<()> {
+  let examples = [
+    ("一层反向关注", include_str!("../queries/02_reverse.surql")),
+    (
+      "两层好友推荐",
+      include_str!("../queries/05_recommendations.surql"),
+    ),
+    (
+      "九跳好友关系，每条边自 2020 年起",
+      include_str!("../queries/06_edge_filter.surql"),
+    ),
+    (
+      "九跳混合关系：七跳关注 + 公司 + 城市",
+      include_str!("../queries/07_mixed_relations.surql"),
+    ),
+    (
+      "九跳内无环可达的人物",
+      include_str!("../queries/08_recursive.surql"),
+    ),
+    (
+      "Alice 到 Judy 的最短路径（九跳、十个节点）",
+      include_str!("../queries/09_shortest_path.surql"),
+    ),
+    (
+      "Alice 到 Judy 的全部最短路径",
+      include_str!("../queries/10_all_shortest_paths.surql"),
+    ),
+    (
+      "九跳显式正向遍历",
+      include_str!("../queries/11_nine_hops.surql"),
+    ),
+    (
+      "从 Judy 反向遍历九跳",
+      include_str!("../queries/12_reverse_nine_hops.surql"),
+    ),
+  ];
 
-async fn print_two_hop_neighbors(db: &Surreal<Client>) -> surrealdb::Result<()> {
-  let mut response = db
-    .query("SELECT ->follows->person->follows->person.{ id, name } AS neighbors FROM person:alice")
-    .await?;
-  let neighbors: Vec<PathResult> = response.take(0)?;
-  println!("\nAlice 的两层关系：{neighbors:#?}");
-  Ok(())
-}
-
-async fn print_three_hop_paths(db: &Surreal<Client>) -> surrealdb::Result<()> {
-  let mut response = db
-    .query(
-      "SELECT ->follows->person->follows->person->follows->person.{ id, name } AS neighbors FROM \
-       person:alice",
-    )
-    .await?;
-  let neighbors: Vec<PathResult> = response.take(0)?;
-  println!("\nAlice 的三层关系：{neighbors:#?}");
+  for (label, query) in examples {
+    let mut response = db
+      .query(query)
+      .bind(("start", RecordId::new("person", "alice")))
+      .bind(("target", RecordId::new("person", "judy")))
+      .bind(("min_year", 2020_i64))
+      .bind(("relationship", "friend"))
+      .await?
+      .check()?;
+    let result: Value = response.take(0)?;
+    println!("\n{label}：{}", result.to_sql());
+  }
   Ok(())
 }
 
 async fn print_outgoing_counts(db: &Surreal<Client>) -> surrealdb::Result<()> {
   let mut response = db
-    .query(
-      r#"
-      SELECT id, name, count(->follows->person) AS outgoing_count
-      FROM person
-      WHERE id IN [person:alice, person:bob, person:carol, person:dave, person:erin]
-      ORDER BY id
-      "#,
-    )
+    .query("SELECT name, count(->follows->person) AS outgoing_count FROM person ORDER BY name")
     .await?;
-  let reachable: Vec<OutgoingCount> = response.take(0)?;
-  println!("\n每个节点的直接出边数量（关系数量统计）：{reachable:#?}");
+  let counts: Vec<OutgoingCount> = response.take(0)?;
+  println!("\n每个人物的直接出边数量：");
+  for count in counts {
+    println!("  {}: {}", count.name, count.outgoing_count);
+  }
   Ok(())
 }
