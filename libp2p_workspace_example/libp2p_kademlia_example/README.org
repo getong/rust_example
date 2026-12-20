@@ -5,3 +5,48 @@
 copy from [[https://mp.weixin.qq.com/s/BOhCclVtS8bKyaCmgIOb2A][Rust
 P2P网络应用实战-3 分布式键值存储程序]] copy from
 [[https://github.com/Justin02180218/p2p_learn][p2p_learn]]
+
+* RocksDB 持久化
+
+运行时可以指定独立的数据目录；相对路径基于当前工作目录：
+
+#+begin_src sh
+cargo run -p libp2p_kademlia_example -- --data-dir /tmp/kad-node-a
+cargo run -p libp2p_kademlia_example -- --data-dir /tmp/kad-node-b
+#+end_src
+
+默认目录为 =data/libp2p_kademlia=。每个进程必须使用独立目录，目录被占用时启动失败。
+RocksDB 的编译依赖 C++ 编译器和 libclang。
+
+启动先打开数据库，读取或原子创建节点密钥，再恢复 Record 和 ProviderRecord，
+最后构建 Swarm 并监听。密钥与数据保存在同一个数据库，重启后 PeerId 不变，
+本节点的 provider 记录也能继续被识别并由 Kademlia 重新发布。
+数据库包含私钥，Unix 新建目录的权限为 0700；使用已有目录时应确保只允许当前用户访问。
+
+存储实现保留有容量限制的内存缓存，每次新增、修改、删除都先同步写入 RocksDB WAL，
+成功后才更新内存。默认容量与 libp2p MemoryStoreConfig 一致。
+过期时间以 Unix 时间保存，恢复时换回 Instant，停机时间计入 TTL，过期数据会在启动时清理。
+运行期间的过期检查和删除仍由 Kademlia 执行。路由表与连接不持久化，通过 mDNS 重新发现邻居。
+
+输入 =QUIT=、关闭标准输入、按 Ctrl-C 或 Unix SIGTERM 都进入统一关闭流程：
+停止处理网络事件，等待 WAL 同步和数据库 flush，销毁 Swarm 并释放数据库锁。
+数据库打开、flush 和销毁在 blocking 线程执行。标准输入使用独立线程，避免信号退出时
+被 Tokio 无法取消的 stdin 读取阻塞。异常中断后，已经成功返回的存储操作也可从 WAL 恢复。
+
+RecordStore 的错误枚举不包含 I/O 错误，因此写失败时返回相应的容量错误，
+同时保留原始错误；事件循环在每次处理后检查存储状态并退出，关闭流程报告真实原因。
+数据库损坏、版本不兼容和身份读取失败都会终止启动，不自动覆盖数据或生成新身份。
+
+#+begin_src text
+PUT greeting hello
+GET greeting
+PUT_PROVIDER greeting
+GET_PROVIDERS greeting
+QUIT
+#+end_src
+
+使用相同目录重启后，可再次 GET 查询之前的记录。
+
+#+begin_src sh
+cargo test -p libp2p_kademlia_example
+#+end_src

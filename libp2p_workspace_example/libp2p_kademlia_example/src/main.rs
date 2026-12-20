@@ -1,299 +1,230 @@
-use std::collections::HashSet;
+mod store;
 
-use anyhow::Result;
+use std::{collections::HashSet, io::BufRead, path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use libp2p::{
-  identity,
-  kad::{self, store::MemoryStore, Event as KademliaEvent, Quorum, Record, RecordKey},
+  PeerId, Swarm, SwarmBuilder,
+  kad::{self, Event as KademliaEvent, Quorum, Record, RecordKey},
   mdns, noise,
   swarm::{NetworkBehaviour, SwarmEvent},
-  tcp, yamux, PeerId, SwarmBuilder,
+  tcp, yamux,
 };
-// use libp2p_kad::Event as KademliaEvent;
-use tokio::io::{self, AsyncBufReadExt};
-use tokio::time::Duration;
+use store::RocksDbStore;
+use tokio::sync::mpsc;
 
-// 自定义网络行为，组合Kademlia和mDNS.
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "MyBehaviourEvent")]
 struct MyBehaviour {
-  // kademlia: Kademlia<MemoryStore>,
-  kademlia: kad::Behaviour<kad::store::MemoryStore>,
+  kademlia: kad::Behaviour<RocksDbStore>,
   mdns: mdns::tokio::Behaviour,
 }
 
 impl MyBehaviour {
-  // 传入peerId，构建MyBehaviour
-  fn new(peer_id: PeerId) -> Result<Self> {
-    let kademlia = kad::Behaviour::new(peer_id, MemoryStore::new(peer_id));
-
+  fn new(peer_id: PeerId, store: RocksDbStore) -> Result<Self> {
+    let mut kademlia = kad::Behaviour::new(peer_id, store);
+    kademlia.set_mode(Some(kad::Mode::Server));
     Ok(Self {
-      // floodsub协议初始化
       kademlia,
-      // mDNS协议初始化
-      mdns: mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id).unwrap(),
+      mdns: mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)?,
     })
   }
 
-  pub fn known_peers(&mut self) -> HashSet<PeerId> {
-    let mut peers = HashSet::new();
-    for b in self.kademlia.kbuckets() {
-      for e in b.iter() {
-        if !peers.contains(e.node.key.preimage()) {
-          peers.insert(*e.node.key.preimage());
-        }
-      }
-    }
-
-    peers
+  fn known_peers(&mut self) -> HashSet<PeerId> {
+    self
+      .kademlia
+      .kbuckets()
+      .flat_map(|bucket| {
+        bucket
+          .iter()
+          .map(|entry| *entry.node.key.preimage())
+          .collect::<Vec<_>>()
+      })
+      .collect()
   }
 }
 
-pub enum MyBehaviourEvent {
-  Kademlia(KademliaEvent),
+#[derive(Debug)]
+enum MyBehaviourEvent {
+  Kademlia(Box<KademliaEvent>),
   Mdns(mdns::Event),
 }
 
 impl From<KademliaEvent> for MyBehaviourEvent {
   fn from(event: KademliaEvent) -> Self {
-    MyBehaviourEvent::Kademlia(event)
+    Self::Kademlia(Box::new(event))
   }
 }
 
 impl From<mdns::Event> for MyBehaviourEvent {
   fn from(event: mdns::Event) -> Self {
-    MyBehaviourEvent::Mdns(event)
+    Self::Mdns(event)
   }
 }
 
-// // 处理mDNS网络行为事件
-// impl NetworkBehaviourEventProcess<MdnsEvent> for MyBehaviour {
-//     // 当产生一个mDNS事件时，该方法被调用。
-//     fn inject_event(&mut self, event: MdnsEvent) {
-//         // 发现新节点时，将节点加入到Kademlia网络中。
-//         if let MdnsEvent::Discovered(list) = event {
-//             for (peer_id, multiaddr) in list {
-//                 self.kademlia.add_address(&peer_id, multiaddr);
-//             }
-//         }
-//     }
-// }
-
-// // 处理Kademlia网络行为事件
-// impl NetworkBehaviourEventProcess<KademliaEvent> for MyBehaviour {
-//     // 当产生一个kademlia事件时，该方法被调用。
-//     fn inject_event(&mut self, message: KademliaEvent) {
-//         if let KademliaEvent::OutboundQueryCompleted { result, .. } = message {
-//             match result {
-//                 // 查询提供key的节点事件
-//                 QueryResult::GetProviders(Ok(ok)) => {
-//                     for peer in ok.providers {
-//                         println!(
-//                             "节点 {:?} 提供了key {:?}",
-//                             peer,
-//                             std::str::from_utf8(ok.key.as_ref()).unwrap()
-//                         );
-//                     }
-//                 }
-//                 QueryResult::GetProviders(Err(err)) => {
-//                     eprintln!("Failed to get providers: {:?}", err);
-//                 }
-//                 // 查询存储记录事件
-//                 QueryResult::GetRecord(Ok(ok)) => {
-//                     for PeerRecord {
-//                         record: Record { key, value, .. },
-//                         ..
-//                     } in ok.records
-//                     {
-//                         println!(
-//                             "获取存储记录 {:?} {:?}",
-//                             std::str::from_utf8(key.as_ref()).unwrap(),
-//                             std::str::from_utf8(&value).unwrap(),
-//                         );
-//                     }
-//                 }
-//                 QueryResult::GetRecord(Err(err)) => {
-//                     eprintln!("Failed to get record: {:?}", err);
-//                 }
-//                 // 记录存储成功事件
-//                 QueryResult::PutRecord(Ok(PutRecordOk { key })) => {
-//                     println!(
-//                         "成功存储记录  {:?}",
-//                         std::str::from_utf8(key.as_ref()).unwrap()
-//                     );
-//                 }
-//                 QueryResult::PutRecord(Err(err)) => {
-//                     eprintln!("Failed to put record: {:?}", err);
-//                 }
-//                 // 成功存储记录提供者事件
-//                 QueryResult::StartProviding(Ok(AddProviderOk { key })) => {
-//                     println!(
-//                         "成功存储记录提供者 {:?}",
-//                         std::str::from_utf8(key.as_ref()).unwrap()
-//                     );
-//                 }
-//                 QueryResult::StartProviding(Err(err)) => {
-//                     eprintln!("Failed to put provider record: {:?}", err);
-//                 }
-//                 _ => {}
-//             }
-//         }
-//     }
-// }
-
 #[tokio::main]
 async fn main() -> Result<()> {
-  // 生成密钥对
-  let key_pair = identity::Keypair::generate_ed25519();
-
-  // 基于密钥对的公钥，生成节点唯一标识peerId
-  // let peer_id = PeerId::from(key_pair.public());
-  // println!("节点ID: {peer_id}");
-
-  // 在Mplex协议上建立一个加密的，启用dns的TCP传输
-  // let transport = libp2p::development_transport(key_pair).await?;
-
-  // 创建Swarm网络管理器，来管理节点网络及事件。
-  // let mut swarm = {
-  //   let behaviour = MyBehaviour::new(peer_id).await?;
-
-  //   SwarmBuilder::with_tokio_executor(transport, behaviour, peer_id).build()
-  // };
-  let mut swarm = SwarmBuilder::with_existing_identity(key_pair)
+  let path = data_directory()?;
+  let shutdown = shutdown_signal()?;
+  let (identity, store) = tokio::task::spawn_blocking(move || RocksDbStore::open(&path))
+    .await
+    .context("join RocksDB startup")??;
+  let peer_id = identity.public().to_peer_id();
+  let behaviour = MyBehaviour::new(peer_id, store)?;
+  let swarm = SwarmBuilder::with_existing_identity(identity)
     .with_tokio()
     .with_tcp(
       tcp::Config::default(),
       noise::Config::new,
       yamux::Config::default,
     )?
-    .with_behaviour(|key| {
-      let peer_id = PeerId::from(key.public());
-      MyBehaviour::new(peer_id).unwrap()
-    })?
-    .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+    .with_behaviour(|_| behaviour)?
+    .with_swarm_config(|config| config.with_idle_connection_timeout(Duration::from_secs(60)))
     .build();
+  println!("节点ID: {peer_id}");
+  println!("命令: GET key / PUT key value / GET_PROVIDERS key / PUT_PROVIDER key / QUIT");
+  let mut swarm = swarm;
+  let result = run(&mut swarm, shutdown).await;
+  println!("正在关闭节点并同步 RocksDB...");
+  let cleanup = tokio::task::spawn_blocking(move || {
+    let flushed = swarm.behaviour_mut().kademlia.store_mut().flush();
+    drop(swarm);
+    flushed
+  })
+  .await
+  .context("join RocksDB shutdown")?;
+  result.and(cleanup)
+}
 
-  // 从标准输入中读取消息
-  let mut stdin = io::BufReader::new(io::stdin()).lines();
-
-  // 监听操作系统分配的端口
-  swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
-
-  loop {
-    let mut internal_timer1 = tokio::time::interval(Duration::from_secs(3));
-    let mut internal_timer2 = tokio::time::interval(Duration::from_secs(5));
-    tokio::select! {
-    line = stdin.next_line() => {
-        let line = line?.expect("stdin closed");
-        handle_input_line(&mut swarm.behaviour_mut().kademlia, line);
-    },
-    event = swarm.select_next_some() => {
-        if let SwarmEvent::NewListenAddr { address, .. } = event {
-            println!("本地监听地址: {address}");
-        }
-    }
-    _ = internal_timer1.tick() => {
-        let mut peers = HashSet::new();
-        for connected_peer in swarm.connected_peers() {
-            peers.insert(connected_peer.clone());
-        }
-
-        for i in peers.iter() {
-            println!("swarm connected peer is {:?}", i);
-        }
-    }
-    _ = internal_timer2.tick() => {
-        let peers = swarm.behaviour_mut().known_peers();
-        for i in peers.iter() {
-            println!("swarm kad connected peer is {:?}", i);
-        }
-    }}
+fn data_directory() -> Result<PathBuf> {
+  let mut arguments = std::env::args_os().skip(1);
+  match (arguments.next(), arguments.next(), arguments.next()) {
+    (None, None, None) => Ok(PathBuf::from("data/libp2p_kademlia")),
+    (Some(flag), Some(path), None) if flag == "--data-dir" => Ok(PathBuf::from(path)),
+    _ => bail!("usage: libp2p_kademlia_example [--data-dir PATH]"),
   }
 }
 
-// 处理输入命令
-fn handle_input_line(kademlia: &mut kad::Behaviour<kad::store::MemoryStore>, line: String) {
-  let mut args = line.split(' ');
-
-  match args.next() {
-    // 处理 GET 命令，获取存储的kv记录
-    Some("GET") => {
-      let key = {
-        match args.next() {
-          Some(key) => RecordKey::new(&key),
-          None => {
-            eprintln!("Expected key");
-            return;
-          }
+async fn run(
+  swarm: &mut Swarm<MyBehaviour>,
+  shutdown: impl Future<Output = std::io::Result<()>>,
+) -> Result<()> {
+  swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse()?)?;
+  let mut stdin = input_lines()?;
+  let mut connected_timer = tokio::time::interval(Duration::from_secs(3));
+  let mut known_timer = tokio::time::interval(Duration::from_secs(5));
+  tokio::pin!(shutdown);
+  loop {
+    tokio::select! {
+      biased;
+      signal = &mut shutdown => {
+        signal.context("receive shutdown signal")?;
+        break;
+      }
+      line = stdin.recv() => {
+        match line {
+          Some(Ok(line)) if line.trim() == "QUIT" => break,
+          Some(Ok(line)) => handle_input_line(&mut swarm.behaviour_mut().kademlia, &line),
+          Some(Err(error)) => return Err(error).context("read stdin"),
+          None => break,
         }
-      };
-      // 获取v记录
+      }
+      event = swarm.select_next_some() => {
+        match event {
+          SwarmEvent::NewListenAddr { address, .. } => println!("本地监听地址: {address}"),
+          SwarmEvent::Behaviour(MyBehaviourEvent::Mdns(mdns::Event::Discovered(peers))) => {
+            for (peer, address) in peers {
+              swarm.behaviour_mut().kademlia.add_address(&peer, address);
+            }
+          }
+          SwarmEvent::Behaviour(MyBehaviourEvent::Mdns(mdns::Event::Expired(peers))) => {
+            for (peer, address) in peers {
+              swarm.behaviour_mut().kademlia.remove_address(&peer, &address);
+            }
+          }
+          SwarmEvent::Behaviour(MyBehaviourEvent::Kademlia(event)) => println!("Kademlia: {event:?}"),
+          _ => {}
+        }
+      }
+      _ = connected_timer.tick() => {
+        for peer in swarm.connected_peers() {
+          println!("swarm connected peer is {peer}");
+        }
+      }
+      _ = known_timer.tick() => {
+        for peer in swarm.behaviour_mut().known_peers() {
+          println!("swarm kad connected peer is {peer}");
+        }
+      }
+    }
+    swarm.behaviour_mut().kademlia.store_mut().check_health()?;
+  }
+  Ok(())
+}
+
+fn input_lines() -> std::io::Result<mpsc::Receiver<std::io::Result<String>>> {
+  let (sender, receiver) = mpsc::channel(32);
+  std::thread::Builder::new()
+    .name("stdin".into())
+    .spawn(move || {
+      for line in std::io::stdin().lock().lines() {
+        let failed = line.is_err();
+        if sender.blocking_send(line).is_err() || failed {
+          break;
+        }
+      }
+    })?;
+  Ok(receiver)
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+  use tokio::signal::unix::{SignalKind, signal};
+  let mut interrupt = signal(SignalKind::interrupt())?;
+  let mut terminate = signal(SignalKind::terminate())?;
+  Ok(async move {
+    tokio::select! {
+      _ = interrupt.recv() => Ok(()),
+      _ = terminate.recv() => Ok(()),
+    }
+  })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+  Ok(tokio::signal::ctrl_c())
+}
+
+fn handle_input_line(kademlia: &mut kad::Behaviour<RocksDbStore>, line: &str) {
+  let mut arguments = line.split_whitespace();
+  let command = arguments.next();
+  let Some(key) = arguments.next() else {
+    eprintln!("需要命令和 key");
+    return;
+  };
+  let key = RecordKey::new(&key);
+  match command {
+    Some("GET") => {
       kademlia.get_record(key);
     }
-    // 处理 GET_PROVIDERS 命令，获取存储kv记录的节点PeerId
     Some("GET_PROVIDERS") => {
-      let key = {
-        match args.next() {
-          Some(key) => RecordKey::new(&key),
-          None => {
-            eprintln!("Expected key");
-            return;
-          }
-        }
-      };
-      // 获取存储kv记录的节点
       kademlia.get_providers(key);
     }
-    // 处理 PUT 命令，存储kv记录
     Some("PUT") => {
-      let key = {
-        match args.next() {
-          Some(key) => RecordKey::new(&key),
-          None => {
-            eprintln!("Expected key");
-            return;
-          }
-        }
+      let Some(value) = arguments.next() else {
+        eprintln!("需要 value");
+        return;
       };
-      // 将值转换成Vec<u8>类型
-      let value = {
-        match args.next() {
-          Some(value) => value.as_bytes().to_vec(),
-          None => {
-            eprintln!("Expected value");
-            return;
-          }
-        }
-      };
-      let record = Record {
-        key,
-        value,
-        publisher: None,
-        expires: None,
-      };
-      // 存储kv记录
-      kademlia
-        .put_record(record, Quorum::One)
-        .expect("Failed to store record locally.");
+      match kademlia.put_record(Record::new(key, value.as_bytes().to_vec()), Quorum::One) {
+        Ok(_) => println!("本地记录已保存，正在发布"),
+        Err(error) => eprintln!("无法写入记录: {error}"),
+      }
     }
-    // 处理 PUT_PROVIDER 命令，保存kv记录的提供者(节点)
-    Some("PUT_PROVIDER") => {
-      let key = {
-        match args.next() {
-          Some(key) => RecordKey::new(&key),
-          None => {
-            eprintln!("Expected key");
-            return;
-          }
-        }
-      };
-
-      kademlia
-        .start_providing(key)
-        .expect("Failed to start providing key");
-    }
-    _ => {
-      eprintln!("expected GET, GET_PROVIDERS, PUT or PUT_PROVIDER");
-    }
+    Some("PUT_PROVIDER") => match kademlia.start_providing(key) {
+      Ok(_) => println!("本地 provider 已保存，正在发布"),
+      Err(error) => eprintln!("无法发布 provider: {error}"),
+    },
+    _ => eprintln!("支持 GET / GET_PROVIDERS / PUT / PUT_PROVIDER / QUIT"),
   }
 }
