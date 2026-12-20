@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tantivy = "0.25.0"
+tantivy = "0.27.0"

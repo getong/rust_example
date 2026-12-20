@@ -61,7 +61,7 @@ fn main() -> tantivy::Result<()> {
   let query_parser = QueryParser::for_index(&index, vec![title, body]);
   let query = query_parser.parse_query("sea whale")?;
 
-  let top_docs = searcher.search(&query, &TopDocs::with_limit(10))?;
+  let top_docs = searcher.search(&query, &TopDocs::with_limit(10).order_by_score())?;
 
   for (_score, doc_address) in top_docs {
     let retrieved_doc: TantivyDocument = searcher.doc(doc_address)?;
@@ -71,7 +71,7 @@ fn main() -> tantivy::Result<()> {
   let query = query_parser.parse_query("title:sea^20 body:whale^70")?;
 
   let (_score, doc_address) = searcher
-    .search(&query, &TopDocs::with_limit(1))?
+    .search(&query, &TopDocs::with_limit(1).order_by_score())?
     .into_iter()
     .next()
     .unwrap();

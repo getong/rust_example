@@ -1,4 +1,4 @@
-egmenter:
+segmenter:
   mode: "normal"
   dictionary: "embedded://ipadic"
   # user_dictionary:

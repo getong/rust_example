@@ -1,6 +1,6 @@
 use lindera::{
-  LinderaResult, dictionary::load_dictionary, mode::Mode, segmenter::Segmenter,
-  tokenizer::Tokenizer,
+  LinderaResult, analysis::tokenizer::Tokenizer, dictionary::load_dictionary, mode::Mode,
+  segmenter::Segmenter,
 };
 
 fn main() -> LinderaResult<()> {
