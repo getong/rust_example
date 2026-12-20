@@ -1,0 +1,7 @@
+[package]
+name = "frostem_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+frostem = "3.20261220.0"
