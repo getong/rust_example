@@ -198,7 +198,8 @@ fn build_clients(
     }
   }
 
-  let tls = ClientConfig::builder()
+  let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+    .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
 

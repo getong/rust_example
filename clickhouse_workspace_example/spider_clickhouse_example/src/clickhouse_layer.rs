@@ -14,7 +14,7 @@ use hyper_util::{
   rt::TokioExecutor,
 };
 use once_cell::sync::Lazy;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 use rustls_native_certs::load_native_certs;
 use rustls_pemfile::certs;
 use tokio::sync::OnceCell;
@@ -178,7 +178,8 @@ fn build_clients(
     }
   }
 
-  let tls = ClientConfig::builder()
+  let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+    .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
 

@@ -7,9 +7,9 @@ edition = "2024"
 
 [dependencies]
 clickhouse = "0.15.3"
-serde = "1.0.229"
-serde_derive = "1.0.229"
-tokio = { version = "1.54.1", features = ["full"] }
+serde = "1.0.230"
+serde_derive = "1.0.230"
+tokio = { version = "1.55.0", features = ["full"] }
 
 [dev-dependencies]
 clickhouse = { version = "0.15.3", features = ["test-util"] }
