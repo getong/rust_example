@@ -6,6 +6,7 @@ use database_view::{
   kv_catalog::{KvCatalog, KvCollectionId, KvSummary},
   records::{FieldSpec, SearchResult},
   rocks_catalog::RocksCatalog,
+  turso_catalog::TursoCatalog,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -26,20 +27,21 @@ enum Dataset {
   Tantivy(CollectionId),
   SurrealKv(KvCollectionId),
   RocksDb(KvCollectionId),
+  Turso(KvCollectionId),
 }
 
 impl Dataset {
   fn fields(self) -> &'static [FieldSpec] {
     match self {
       Self::Tantivy(id) => id.fields(),
-      Self::SurrealKv(id) | Self::RocksDb(id) => id.fields(),
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => id.fields(),
     }
   }
 
   fn name(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.name(),
-      Self::SurrealKv(id) | Self::RocksDb(id) => id.name(),
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => id.name(),
     }
   }
 
@@ -50,13 +52,16 @@ impl Dataset {
       Self::RocksDb(KvCollectionId::Users) => "/rocksdb/users",
       Self::RocksDb(KvCollectionId::Orders) => "/rocksdb/orders",
       Self::RocksDb(KvCollectionId::Settings) => "/rocksdb/settings",
+      Self::Turso(KvCollectionId::Users) => "/turso/users",
+      Self::Turso(KvCollectionId::Orders) => "/turso/orders",
+      Self::Turso(KvCollectionId::Settings) => "/turso/settings",
     }
   }
 
   fn detail_path(self, row: &Map<String, Value>) -> Option<String> {
     let identifier = match self {
       Self::Tantivy(_) => row.get("id")?.as_u64()?.to_string(),
-      Self::SurrealKv(id) | Self::RocksDb(id) => row
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => row
         .get("key")?
         .as_str()?
         .strip_prefix(id.prefix())?
@@ -77,28 +82,29 @@ impl Dataset {
       Self::Tantivy(_) => "Tantivy",
       Self::SurrealKv(_) => "SurrealKV",
       Self::RocksDb(_) => "RocksDB",
+      Self::Turso(_) => "Turso",
     }
   }
 
   fn description(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.description(),
-      Self::SurrealKv(id) | Self::RocksDb(id) => id.description(),
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => id.description(),
     }
   }
 
   fn placeholder(self) -> &'static str {
     match self {
       Self::Tantivy(_) => "模糊搜索，如 stu；也可输入字段表达式…",
-      Self::SurrealKv(KvCollectionId::Users) | Self::RocksDb(KvCollectionId::Users) => {
-        "筛选键名或值，如 users/0001、Alice…"
-      }
-      Self::SurrealKv(KvCollectionId::Orders) | Self::RocksDb(KvCollectionId::Orders) => {
-        "筛选键名或值，如 orders/0001、paid…"
-      }
-      Self::SurrealKv(KvCollectionId::Settings) | Self::RocksDb(KvCollectionId::Settings) => {
-        "筛选键名或值，如 settings/0001、theme…"
-      }
+      Self::SurrealKv(KvCollectionId::Users)
+      | Self::RocksDb(KvCollectionId::Users)
+      | Self::Turso(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
+      Self::SurrealKv(KvCollectionId::Orders)
+      | Self::RocksDb(KvCollectionId::Orders)
+      | Self::Turso(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
+      Self::SurrealKv(KvCollectionId::Settings)
+      | Self::RocksDb(KvCollectionId::Settings)
+      | Self::Turso(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
     }
   }
 }
@@ -108,15 +114,26 @@ enum DataSource {
   Tantivy(Arc<Catalog>),
   SurrealKv(Arc<KvCatalog>),
   RocksDb(Arc<RocksCatalog>),
+  Turso(Arc<TursoCatalog>),
 }
 
 impl DataSource {
-  fn get(&self, id: Dataset, identifier: &str) -> anyhow::Result<Option<Map<String, Value>>> {
-    let identifier = percent_decode_str(identifier)
+  async fn get(
+    self,
+    id: Dataset,
+    identifier: String,
+  ) -> anyhow::Result<Option<Map<String, Value>>> {
+    let identifier = percent_decode_str(&identifier)
       .decode_utf8()
-      .context("记录地址不是有效的 UTF-8")?;
+      .context("记录地址不是有效的 UTF-8")?
+      .into_owned();
     anyhow::ensure!(!identifier.is_empty(), "记录标识不能为空");
-    match (self, id) {
+    if let (Self::Turso(catalog), Dataset::Turso(id)) = (&self, id) {
+      return catalog
+        .get(id, &format!("{}{identifier}", id.prefix()))
+        .await;
+    }
+    tokio::task::spawn_blocking(move || match (self, id) {
       (Self::Tantivy(catalog), Dataset::Tantivy(id)) => catalog.collection(id)?.get(
         identifier
           .parse()
@@ -129,20 +146,29 @@ impl DataSource {
         catalog.get(id, &format!("{}{identifier}", id.prefix()))
       }
       _ => anyhow::bail!("数据集合与数据库不匹配"),
-    }
+    })
+    .await
+    .context("读取记录任务失败")?
   }
 
-  fn search(&self, id: Dataset, text: &str, offset: usize) -> anyhow::Result<SearchResult> {
-    match (self, id) {
+  async fn search(self, id: Dataset, text: String, offset: usize) -> anyhow::Result<SearchResult> {
+    if let (Self::Turso(catalog), Dataset::Turso(id)) = (&self, id) {
+      return catalog.search(id, &text, offset, PAGE_SIZE).await;
+    }
+    tokio::task::spawn_blocking(move || match (self, id) {
       (Self::Tantivy(catalog), Dataset::Tantivy(id)) => {
-        catalog.collection(id)?.search(text, offset, PAGE_SIZE)
+        catalog.collection(id)?.search(&text, offset, PAGE_SIZE)
       }
       (Self::SurrealKv(catalog), Dataset::SurrealKv(id)) => {
-        catalog.search(id, text, offset, PAGE_SIZE)
+        catalog.search(id, &text, offset, PAGE_SIZE)
       }
-      (Self::RocksDb(catalog), Dataset::RocksDb(id)) => catalog.search(id, text, offset, PAGE_SIZE),
+      (Self::RocksDb(catalog), Dataset::RocksDb(id)) => {
+        catalog.search(id, &text, offset, PAGE_SIZE)
+      }
       _ => anyhow::bail!("数据集合与数据库不匹配"),
-    }
+    })
+    .await
+    .context("查询任务失败")?
   }
 }
 
@@ -151,6 +177,7 @@ enum BackendKind {
   Tantivy,
   SurrealKv,
   RocksDb,
+  Turso,
 }
 
 struct RecordsTable {
@@ -322,20 +349,17 @@ impl CollectionPage {
       table.delegate_mut().rows.clear();
       table.refresh(cx);
     });
-    let runtime = self.runtime.clone();
     let task = self.runtime.spawn(async move {
       if debounce {
         tokio::time::sleep(Duration::from_millis(200)).await;
       }
-      runtime
-        .spawn_blocking(move || source.search(id, &text, offset))
-        .await
+      source.search(id, text, offset).await
     });
     self.pending_query = Some(task.abort_handle());
     self.query_task = Some(cx.spawn(async move |page, cx| {
       let result = match task.await {
-        Ok(Ok(result)) => result.map_err(|error| format!("{error:#}")),
-        Ok(Err(error)) | Err(error) => Err(format!("查询任务失败：{error}")),
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("查询任务失败：{error}")),
       };
       let _ = page.update(cx, |page, cx| {
         if page.generation != generation {
@@ -515,7 +539,7 @@ impl RecordDetailPage {
     let identifier = self.identifier.clone();
     let task = self
       .runtime
-      .spawn_blocking(move || source.get(dataset, &identifier));
+      .spawn(async move { source.get(dataset, identifier).await });
     self.pending_query = Some(task.abort_handle());
     self.query_task = Some(cx.spawn(async move |page, cx| {
       let result = match task.await {
@@ -689,6 +713,11 @@ pub struct DatabaseView {
   rocks_pages: Vec<Entity<CollectionPage>>,
   rocks_error: Option<String>,
   rocks_initializing: bool,
+  turso_store: Arc<OnceCell<Arc<TursoCatalog>>>,
+  turso: Option<Arc<TursoCatalog>>,
+  turso_pages: Vec<Entity<CollectionPage>>,
+  turso_error: Option<String>,
+  turso_initializing: bool,
 }
 
 impl DatabaseView {
@@ -696,6 +725,7 @@ impl DatabaseView {
     runtime: Handle,
     kv_store: Arc<OnceCell<Arc<KvCatalog>>>,
     rocks_store: Arc<OnceCell<Arc<RocksCatalog>>>,
+    turso_store: Arc<OnceCell<Arc<TursoCatalog>>>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
@@ -713,6 +743,10 @@ impl DatabaseView {
       .into_iter()
       .map(|id| cx.new(|cx| CollectionPage::new(Dataset::RocksDb(id), runtime.clone(), window, cx)))
       .collect();
+    let turso_pages = KvCollectionId::ALL
+      .into_iter()
+      .map(|id| cx.new(|cx| CollectionPage::new(Dataset::Turso(id), runtime.clone(), window, cx)))
+      .collect();
     let mut view = Self {
       runtime,
       catalog: None,
@@ -729,10 +763,16 @@ impl DatabaseView {
       rocks_pages,
       rocks_error: None,
       rocks_initializing: false,
+      turso_store,
+      turso: None,
+      turso_pages,
+      turso_error: None,
+      turso_initializing: false,
     };
     view.initialize(cx);
     view.initialize_surreal(cx);
     view.initialize_rocks(cx);
+    view.initialize_turso(cx);
     view
   }
 
@@ -892,6 +932,66 @@ impl DatabaseView {
               });
             }
             view.rocks_error = Some(error);
+          }
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+    cx.notify();
+  }
+
+  fn initialize_turso(&mut self, cx: &mut Context<Self>) {
+    if self.turso_initializing {
+      return;
+    }
+    self.turso_initializing = true;
+    self.turso_error = None;
+    for page in &self.turso_pages {
+      page.update(cx, |page, cx| {
+        page.loading = true;
+        page.error = None;
+        cx.notify();
+      });
+    }
+    let store = self.turso_store.clone();
+    let path = std::env::var_os("DATABASE_VIEW_TURSO_PATH")
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/turso.db")
+      });
+    let task = self.runtime.spawn(async move {
+      store
+        .get_or_try_init(|| async move { TursoCatalog::open(path).await.map(Arc::new) })
+        .await
+        .cloned()
+    });
+    cx.spawn(async move |view, cx| {
+      let result = match task.await {
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("Turso 初始化任务失败：{error}")),
+      };
+      let _ = view.update(cx, |view, cx| {
+        view.turso_initializing = false;
+        match result {
+          Ok(catalog) => {
+            for page in &view.turso_pages {
+              page.update(cx, |page, cx| {
+                page.source = Some(DataSource::Turso(catalog.clone()));
+                page.search(false, cx);
+              });
+            }
+            view.turso = Some(catalog);
+          }
+          Err(error) => {
+            for page in &view.turso_pages {
+              page.update(cx, |page, cx| {
+                page.loading = false;
+                page.error = Some(error.clone());
+                cx.notify();
+              });
+            }
+            view.turso_error = Some(error);
           }
         }
         cx.notify();
@@ -1205,6 +1305,36 @@ impl Render for DatabaseView {
     for page in &self.rocks_pages {
       rocks = rocks.child(collection_route(page, cx));
     }
+    let turso_catalog = self.turso.clone();
+    let turso_initializing = self.turso_initializing;
+    let turso_error = self.turso_error.clone();
+    let view = cx.entity().downgrade();
+    let mut turso = Route::new()
+      .path("turso")
+      .element(move |_, cx| {
+        browser_layout(
+          Outlet::new(),
+          BackendKind::Turso,
+          turso_initializing,
+          turso_error.clone(),
+          view.clone(),
+          cx,
+        )
+      })
+      .child(Route::new().index().element(move |_, cx| {
+        Self::kv_overview(
+          "Turso",
+          "表",
+          turso_catalog
+            .as_ref()
+            .map(|catalog| (catalog.path(), catalog.summaries())),
+          Dataset::Turso,
+          cx,
+        )
+      }));
+    for page in &self.turso_pages {
+      turso = turso.child(collection_route(page, cx));
+    }
     let mut route = Route::new()
       .path("/")
       .element(|_, cx| database_layout(Outlet::new(), cx))
@@ -1216,6 +1346,7 @@ impl Render for DatabaseView {
       .child(tantivy)
       .child(surreal)
       .child(rocks)
+      .child(turso)
       .child(Route::new().path("{*not_match}").element(|_, _| {
         div()
           .p_6()
@@ -1259,6 +1390,7 @@ fn browser_layout(
       "正在打开 SurrealKV 并加载本地数据…",
     ),
     BackendKind::RocksDb => ("RocksDB", "/rocksdb", "正在打开 RocksDB 并加载本地数据…"),
+    BackendKind::Turso => ("Turso", "/turso", "正在打开 Turso 并加载本地数据…"),
   };
   let mut sidebar = div()
     .flex()
@@ -1286,6 +1418,11 @@ fn browser_layout(
     BackendKind::RocksDb => {
       for id in KvCollectionId::ALL {
         sidebar = sidebar.child(navigation(Dataset::RocksDb(id).path(), id.name(), cx).end(false));
+      }
+    }
+    BackendKind::Turso => {
+      for id in KvCollectionId::ALL {
+        sidebar = sidebar.child(navigation(Dataset::Turso(id).path(), id.name(), cx).end(false));
       }
     }
   }
@@ -1327,6 +1464,7 @@ fn browser_layout(
                       BackendKind::Tantivy => view.initialize(cx),
                       BackendKind::SurrealKv => view.initialize_surreal(cx),
                       BackendKind::RocksDb => view.initialize_rocks(cx),
+                      BackendKind::Turso => view.initialize_turso(cx),
                     });
                   }),
               ),
@@ -1369,6 +1507,11 @@ fn database_layout(outlet: Outlet, cx: &App) -> AnyElement {
           div()
             .w(px(130.))
             .child(navigation("/rocksdb", "RocksDB", cx).end(false)),
+        )
+        .child(
+          div()
+            .w(px(110.))
+            .child(navigation("/turso", "Turso", cx).end(false)),
         ),
     )
     .child(div().flex_1().min_h_0().child(outlet))

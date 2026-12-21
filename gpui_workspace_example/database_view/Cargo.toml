@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
+branches = { version = "0.4.6", default-features = false, features = ["std"] }
 gpui = "0.3.0"
 gpui-kit = "1.1.0"
 gpui-router = "0.8.1"
@@ -15,3 +16,4 @@ serde_json = "1.0.157"
 surrealkv = { version = "1.4.0", default-features = false }
 tantivy = "0.27.0"
 tokio = { version = "1.55.0", features = ["full"] }
+turso = "=0.9.0-pre.10"

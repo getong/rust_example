@@ -1,9 +1,13 @@
+#![recursion_limit = "256"]
+
 mod ui;
 
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use database_view::{kv_catalog::KvCatalog, rocks_catalog::RocksCatalog};
+use database_view::{
+  kv_catalog::KvCatalog, rocks_catalog::RocksCatalog, turso_catalog::TursoCatalog,
+};
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use tokio::{runtime::Runtime, sync::OnceCell};
 
@@ -13,6 +17,7 @@ fn main() -> Result<()> {
   let kv_store = Arc::new(OnceCell::<Arc<KvCatalog>>::new());
   let app_store = kv_store.clone();
   let app_rocks_store = Arc::new(OnceCell::<Arc<RocksCatalog>>::new());
+  let app_turso_store = Arc::new(OnceCell::<Arc<TursoCatalog>>::new());
   gpui_kit::application()
     .with_assets(gpui_kit::assets::Assets)
     .run(move |cx: &mut App| {
@@ -20,6 +25,7 @@ fn main() -> Result<()> {
       gpui_router::init(cx);
       let shutdown_store = app_store.clone();
       let shutdown_rocks_store = app_rocks_store.clone();
+      let shutdown_turso_store = app_turso_store.clone();
       let shutdown_runtime = handle.clone();
       cx.on_app_quit(move |_| {
         let surreal_task = shutdown_store.get().map(|store| {
@@ -30,8 +36,16 @@ fn main() -> Result<()> {
           let store = store.clone();
           shutdown_runtime.spawn_blocking(move || store.close())
         });
+        let turso_task = shutdown_turso_store.get().map(|store| {
+          let store = store.clone();
+          shutdown_runtime.spawn(async move { store.close().await })
+        });
         async move {
-          for (name, task) in [("SurrealKV", surreal_task), ("RocksDB", rocks_task)] {
+          for (name, task) in [
+            ("SurrealKV", surreal_task),
+            ("RocksDB", rocks_task),
+            ("Turso", turso_task),
+          ] {
             if let Some(task) = task {
               match task.await {
                 Ok(Ok(())) => {}
@@ -59,9 +73,18 @@ fn main() -> Result<()> {
         ..Default::default()
       };
       gpui_kit::open_window(options, cx, move |window, cx| {
-        window.set_window_title("数据库浏览器 · Tantivy / SurrealKV / RocksDB");
+        window.set_window_title("数据库浏览器 · Tantivy / SurrealKV / RocksDB / Turso");
         cx.activate(true);
-        cx.new(|cx| ui::DatabaseView::new(handle, app_store, app_rocks_store, window, cx))
+        cx.new(|cx| {
+          ui::DatabaseView::new(
+            handle,
+            app_store,
+            app_rocks_store,
+            app_turso_store,
+            window,
+            cx,
+          )
+        })
       })
       .detach_and_log_err(cx);
     });
