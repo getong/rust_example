@@ -1,5 +1,6 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
+use anyhow::Context as _;
 use database_view::{
   catalog::{Catalog, CollectionId},
   kv_catalog::{KvCatalog, KvCollectionId, KvSummary},
@@ -11,9 +12,10 @@ use gpui_kit::component::{
   ActiveTheme as _, Disableable as _, StyledExt as _,
   button::{Button, ButtonVariants as _},
   input::{Input, InputEvent, InputState},
-  table::{Column, DataTable, TableDelegate, TableState},
+  table::{Column, DataTable, TableDelegate, TableEvent, TableState},
 };
-use gpui_router::{NavLink, Outlet, Redirect, Route, Routes};
+use gpui_router::{Link, NavLink, Outlet, Redirect, Route, Routes, use_navigate, use_params};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Value};
 use tokio::{runtime::Handle, sync::OnceCell};
 
@@ -51,6 +53,33 @@ impl Dataset {
     }
   }
 
+  fn detail_path(self, row: &Map<String, Value>) -> Option<String> {
+    let identifier = match self {
+      Self::Tantivy(_) => row.get("id")?.as_u64()?.to_string(),
+      Self::SurrealKv(id) | Self::RocksDb(id) => row
+        .get("key")?
+        .as_str()?
+        .strip_prefix(id.prefix())?
+        .to_owned(),
+    };
+    if identifier.is_empty() {
+      return None;
+    }
+    Some(format!(
+      "{}/{}",
+      self.path(),
+      utf8_percent_encode(&identifier, NON_ALPHANUMERIC)
+    ))
+  }
+
+  fn backend_name(self) -> &'static str {
+    match self {
+      Self::Tantivy(_) => "Tantivy",
+      Self::SurrealKv(_) => "SurrealKV",
+      Self::RocksDb(_) => "RocksDB",
+    }
+  }
+
   fn description(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.description(),
@@ -82,6 +111,27 @@ enum DataSource {
 }
 
 impl DataSource {
+  fn get(&self, id: Dataset, identifier: &str) -> anyhow::Result<Option<Map<String, Value>>> {
+    let identifier = percent_decode_str(identifier)
+      .decode_utf8()
+      .context("记录地址不是有效的 UTF-8")?;
+    anyhow::ensure!(!identifier.is_empty(), "记录标识不能为空");
+    match (self, id) {
+      (Self::Tantivy(catalog), Dataset::Tantivy(id)) => catalog.collection(id)?.get(
+        identifier
+          .parse()
+          .context("记录 ID 必须是有效的无符号整数")?,
+      ),
+      (Self::SurrealKv(catalog), Dataset::SurrealKv(id)) => {
+        catalog.get(id, &format!("{}{identifier}", id.prefix()))
+      }
+      (Self::RocksDb(catalog), Dataset::RocksDb(id)) => {
+        catalog.get(id, &format!("{}{identifier}", id.prefix()))
+      }
+      _ => anyhow::bail!("数据集合与数据库不匹配"),
+    }
+  }
+
   fn search(&self, id: Dataset, text: &str, offset: usize) -> anyhow::Result<SearchResult> {
     match (self, id) {
       (Self::Tantivy(catalog), Dataset::Tantivy(id)) => {
@@ -104,6 +154,7 @@ enum BackendKind {
 }
 
 struct RecordsTable {
+  dataset: Dataset,
   fields: &'static [FieldSpec],
   rows: Vec<Map<String, Value>>,
 }
@@ -112,7 +163,7 @@ impl RecordsTable {
   fn cell(&self, row: usize, column: usize) -> String {
     let value = self
       .fields
-      .get(column)
+      .get(column.saturating_sub(1))
       .and_then(|field| self.rows.get(row)?.get(field.name));
     match value {
       Some(Value::String(text)) => text.clone(),
@@ -124,7 +175,7 @@ impl RecordsTable {
 
 impl TableDelegate for RecordsTable {
   fn columns_count(&self, _: &App) -> usize {
-    self.fields.len()
+    self.fields.len() + 1
   }
 
   fn rows_count(&self, _: &App) -> usize {
@@ -132,7 +183,10 @@ impl TableDelegate for RecordsTable {
   }
 
   fn column(&self, column: usize, _: &App) -> Column {
-    let field = &self.fields[column];
+    if column == 0 {
+      return Column::new("details", "操作").width(px(110.));
+    }
+    let field = &self.fields[column - 1];
     let width = match field.name {
       "id" => 70.,
       "key" | "email" | "created_at" => 240.,
@@ -150,12 +204,30 @@ impl TableDelegate for RecordsTable {
     row: usize,
     column: usize,
     _: &mut Window,
-    _: &mut Context<TableState<Self>>,
+    cx: &mut Context<TableState<Self>>,
   ) -> impl IntoElement {
-    div().child(self.cell(row, column))
+    if column == 0 {
+      return self
+        .rows
+        .get(row)
+        .and_then(|record| self.dataset.detail_path(record))
+        .map(|path| {
+          Link::new()
+            .to(path)
+            .text_color(cx.theme().primary)
+            .cursor_pointer()
+            .child("查看详情")
+            .into_any_element()
+        })
+        .unwrap_or_else(|| div().child("—").into_any_element());
+    }
+    div().child(self.cell(row, column)).into_any_element()
   }
 
   fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
+    if column == 0 {
+      return Some("查看详情".into());
+    }
     Some(self.cell(row, column).into())
   }
 }
@@ -174,6 +246,7 @@ struct CollectionPage {
   query_task: Option<Task<()>>,
   pending_query: Option<tokio::task::AbortHandle>,
   _input_subscription: Subscription,
+  _table_subscription: Subscription,
 }
 
 impl CollectionPage {
@@ -182,6 +255,7 @@ impl CollectionPage {
     let table = cx.new(|cx| {
       TableState::new(
         RecordsTable {
+          dataset: id,
           fields: id.fields(),
           rows: Vec::new(),
         },
@@ -193,6 +267,22 @@ impl CollectionPage {
       if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
         page.offset = 0;
         page.search(matches!(event, InputEvent::Change), cx);
+      }
+    });
+    let table_subscription = cx.subscribe_in(&table, window, |page, table, event, window, cx| {
+      if let TableEvent::DoubleClickedRow(row) = event {
+        if page.loading {
+          return;
+        }
+        let path = table
+          .read(cx)
+          .delegate()
+          .rows
+          .get(*row)
+          .and_then(|record| page.id.detail_path(record));
+        if let Some(path) = path {
+          use_navigate(window, cx).push(path);
+        }
       }
     });
     Self {
@@ -209,6 +299,7 @@ impl CollectionPage {
       query_task: None,
       pending_query: None,
       _input_subscription: subscription,
+      _table_subscription: table_subscription,
     }
   }
 
@@ -375,6 +466,211 @@ impl Render for CollectionPage {
           ),
       )
   }
+}
+
+struct RecordDetailPage {
+  dataset: Dataset,
+  identifier: String,
+  runtime: Handle,
+  source: DataSource,
+  record: Option<Map<String, Value>>,
+  loading: bool,
+  error: Option<String>,
+  query_task: Option<Task<()>>,
+  pending_query: Option<tokio::task::AbortHandle>,
+}
+
+impl RecordDetailPage {
+  fn new(
+    dataset: Dataset,
+    identifier: String,
+    runtime: Handle,
+    source: DataSource,
+    cx: &mut Context<Self>,
+  ) -> Self {
+    let mut page = Self {
+      dataset,
+      identifier,
+      runtime,
+      source,
+      record: None,
+      loading: false,
+      error: None,
+      query_task: None,
+      pending_query: None,
+    };
+    page.load(cx);
+    page
+  }
+
+  fn load(&mut self, cx: &mut Context<Self>) {
+    if let Some(task) = self.pending_query.take() {
+      task.abort();
+    }
+    self.loading = true;
+    self.error = None;
+    self.record = None;
+    let source = self.source.clone();
+    let dataset = self.dataset;
+    let identifier = self.identifier.clone();
+    let task = self
+      .runtime
+      .spawn_blocking(move || source.get(dataset, &identifier));
+    self.pending_query = Some(task.abort_handle());
+    self.query_task = Some(cx.spawn(async move |page, cx| {
+      let result = match task.await {
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("读取详情任务失败：{error}")),
+      };
+      let _ = page.update(cx, |page, cx| {
+        page.loading = false;
+        page.pending_query = None;
+        match result {
+          Ok(record) => page.record = record,
+          Err(error) => page.error = Some(error),
+        }
+        cx.notify();
+      });
+    }));
+    cx.notify();
+  }
+}
+
+impl Drop for RecordDetailPage {
+  fn drop(&mut self) {
+    if let Some(task) = &self.pending_query {
+      task.abort();
+    }
+  }
+}
+
+impl Render for RecordDetailPage {
+  fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let identifier = percent_decode_str(&self.identifier).decode_utf8_lossy();
+    let mut content = div()
+      .id("record-detail-scroll")
+      .overflow_y_scroll()
+      .flex()
+      .flex_col()
+      .flex_1()
+      .min_h_0()
+      .gap_3();
+    if self.loading {
+      content = content.child("正在读取记录详情…");
+    } else if let Some(error) = &self.error {
+      content = content.child(div().text_color(cx.theme().danger).child(error.clone()));
+    } else if let Some(record) = &self.record {
+      for (name, value) in record {
+        let kind = self
+          .dataset
+          .fields()
+          .iter()
+          .find(|field| field.name == name)
+          .map(|field| field.kind.label())
+          .unwrap_or("JSON");
+        let value = match value {
+          Value::String(text) => text.clone(),
+          value => serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+        };
+        content = content.child(
+          div()
+            .flex()
+            .gap_4()
+            .p_4()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+              div()
+                .w(px(180.))
+                .flex_shrink_0()
+                .child(div().font_semibold().child(name.clone()))
+                .child(
+                  div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(kind),
+                ),
+            )
+            .child(div().flex_1().min_w_0().whitespace_normal().child(value)),
+        );
+      }
+    } else {
+      content = content.child("记录不存在，可能已被删除或地址中的标识有误。");
+    }
+    div()
+      .flex()
+      .flex_col()
+      .size_full()
+      .gap_4()
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .child(
+            Link::new()
+              .to(self.dataset.path())
+              .cursor_pointer()
+              .text_color(cx.theme().primary)
+              .child(format!("返回{}列表", self.dataset.name())),
+          )
+          .child(
+            Button::new("reload-record")
+              .label("重新加载")
+              .disabled(self.loading)
+              .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
+          ),
+      )
+      .child(
+        div()
+          .text_2xl()
+          .font_semibold()
+          .child(format!("{}详情", self.dataset.name())),
+      )
+      .child(
+        div()
+          .text_sm()
+          .text_color(cx.theme().muted_foreground)
+          .child(format!("{} · {identifier}", self.dataset.backend_name())),
+      )
+      .child(content)
+  }
+}
+
+fn collection_route(page: &Entity<CollectionPage>, cx: &App) -> Route {
+  let collection = page.read(cx);
+  let dataset = collection.id;
+  let path = dataset.path().rsplit('/').next().unwrap_or_default();
+  let runtime = collection.runtime.clone();
+  let source = collection.source.clone();
+  let page = page.clone();
+  Route::new()
+    .path(path)
+    .element(|_, _| Outlet::new())
+    .child(Route::new().index().element(move |_, _| page.clone()))
+    .child(Route::new().path("{record}").element(move |window, cx| {
+      let identifier = use_params(cx)
+        .get("record")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+      if let Some(source) = source.clone() {
+        let key = SharedString::from(format!("record-detail:{}:{identifier}", dataset.path()));
+        window
+          .use_keyed_state(key, cx, |_, cx| {
+            RecordDetailPage::new(dataset, identifier, runtime.clone(), source, cx)
+          })
+          .into_any_element()
+      } else {
+        div()
+          .flex()
+          .flex_col()
+          .gap_4()
+          .child(Link::new().to(dataset.path()).child("返回列表"))
+          .child("数据库尚未就绪，初始化完成后将自动读取详情。")
+          .into_any_element()
+      }
+    }))
 }
 
 pub struct DatabaseView {
@@ -847,15 +1143,7 @@ impl Render for DatabaseView {
           .element(move |_, cx| Self::schemas(schema_catalog.as_deref(), cx)),
       );
     for page in &self.pages {
-      let path = page
-        .read(cx)
-        .id
-        .path()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-      let page = page.clone();
-      tantivy = tantivy.child(Route::new().path(path).element(move |_, _| page.clone()));
+      tantivy = tantivy.child(collection_route(page, cx));
     }
     let surreal_catalog = self.surreal.clone();
     let surreal_initializing = self.surreal_initializing;
@@ -885,15 +1173,7 @@ impl Render for DatabaseView {
         )
       }));
     for page in &self.surreal_pages {
-      let path = page
-        .read(cx)
-        .id
-        .path()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-      let page = page.clone();
-      surreal = surreal.child(Route::new().path(path).element(move |_, _| page.clone()));
+      surreal = surreal.child(collection_route(page, cx));
     }
     let rocks_catalog = self.rocks.clone();
     let rocks_initializing = self.rocks_initializing;
@@ -923,15 +1203,7 @@ impl Render for DatabaseView {
         )
       }));
     for page in &self.rocks_pages {
-      let path = page
-        .read(cx)
-        .id
-        .path()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-      let page = page.clone();
-      rocks = rocks.child(Route::new().path(path).element(move |_, _| page.clone()));
+      rocks = rocks.child(collection_route(page, cx));
     }
     let mut route = Route::new()
       .path("/")
@@ -1002,18 +1274,18 @@ fn browser_layout(
   match backend {
     BackendKind::Tantivy => {
       for id in CollectionId::ALL {
-        sidebar = sidebar.child(navigation(id.path(), id.name(), cx));
+        sidebar = sidebar.child(navigation(id.path(), id.name(), cx).end(false));
       }
       sidebar = sidebar.child(navigation("/tantivy/schema", "索引 Schema", cx));
     }
     BackendKind::SurrealKv => {
       for id in KvCollectionId::ALL {
-        sidebar = sidebar.child(navigation(id.path(), id.name(), cx));
+        sidebar = sidebar.child(navigation(id.path(), id.name(), cx).end(false));
       }
     }
     BackendKind::RocksDb => {
       for id in KvCollectionId::ALL {
-        sidebar = sidebar.child(navigation(Dataset::RocksDb(id).path(), id.name(), cx));
+        sidebar = sidebar.child(navigation(Dataset::RocksDb(id).path(), id.name(), cx).end(false));
       }
     }
   }

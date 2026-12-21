@@ -81,6 +81,30 @@ impl RocksCatalog {
     &self.summaries
   }
 
+  pub fn get(&self, id: KvCollectionId, key: &str) -> Result<Option<Map<String, Value>>> {
+    ensure!(
+      key.starts_with(id.prefix()) && key.len() > id.prefix().len(),
+      "记录键不属于当前列族的键空间"
+    );
+    let database = self
+      .database
+      .read()
+      .map_err(|error| anyhow::anyhow!("读取 RocksDB 存储锁失败：{error}"))?;
+    let database = database.as_ref().context("RocksDB 已关闭")?;
+    let family = database
+      .cf_handle(id.prefix().trim_end_matches('/'))
+      .context("RocksDB 列族不存在")?;
+    database
+      .get_cf(family, key.as_bytes())?
+      .map(|value| {
+        let mut row: Map<String, Value> = serde_json::from_slice(&value)
+          .with_context(|| format!("解析 RocksDB 记录 {key} 失败"))?;
+        row.insert("key".to_owned(), Value::String(key.to_owned()));
+        Ok(row)
+      })
+      .transpose()
+  }
+
   pub fn search(
     &self,
     id: KvCollectionId,

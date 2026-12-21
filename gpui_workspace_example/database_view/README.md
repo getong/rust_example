@@ -65,4 +65,18 @@ SurrealKV 同样支持 200ms 输入防抖、回车立即筛选、上一页/下�
 
 每个数据页在对应列族和键前缀内扫描，按键升序分页，每页 15 条。支持不区分大小写的键名、值包含筛选，200ms 防抖、回车或按钮立即筛选，以及独立的加载、错误、空结果和重试状态。切换数据库或子页面后保留筛选条件和页码。
 
-共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，RocksDB 存储逻辑位于 `src/rocks_catalog.rs`，路由和界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。
+## 记录详情
+
+三个数据库下的九个数据列表都提供“操作 / 查看详情”列。点击“查看详情”或双击记录行，都会跳转到该记录的独立详情路由，展示完整字段及其类型；JSON 对象、数组和未在表格中定义的额外字段也会显示。
+
+| 数据库 | 详情路由 | 示例 |
+| --- | --- | --- |
+| Tantivy | `/tantivy/{books\|products\|logs}/{id}` | `/tantivy/books/1` |
+| SurrealKV | `/surrealkv/{users\|orders\|settings}/{key}` | `/surrealkv/users/0001` |
+| RocksDB | `/rocksdb/{users\|orders\|settings}/{key}` | `/rocksdb/settings/0001` |
+
+Tantivy 通过数值 ID 精确读取文档；SurrealKV 和 RocksDB 通过对应键空间中的完整键读取值，地址只保留键前缀之后的部分。包含中文、空格、斜杠或其他特殊字符的键名使用百分号编码，读取时还原，不会把相似的键当作同一条记录。
+
+详情读取在后台执行，支持加载、读取错误、记录不存在以及重新加载状态。数据库尚未初始化时等待就绪后读取，初始化失败可使用当前数据库的重试入口。点击“返回列表”或通过路由历史返回后，原列表的筛选条件和页码保持不变；详情页的侧边栏仍高亮所属集合。
+
+共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，RocksDB 存储逻辑位于 `src/rocks_catalog.rs`，路由、列表和记录详情界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。

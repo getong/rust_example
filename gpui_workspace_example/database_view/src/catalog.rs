@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use tantivy::{
-  Index, IndexReader, TantivyDocument, Term,
+  DocAddress, Index, IndexReader, Searcher, TantivyDocument, Term,
   collector::{Count, TopDocs},
   query::{
     AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, QueryParser, TermQuery,
   },
   query_grammar::{Delimiter, UserInputAst, UserInputLeaf},
-  schema::{Document, FAST, INDEXED, STORED, STRING, Schema, TEXT},
+  schema::{Document, FAST, INDEXED, IndexRecordOption, STORED, STRING, Schema, TEXT},
 };
 use tokio::task::JoinSet;
 
@@ -298,6 +298,36 @@ impl Collection {
     &self.schema
   }
 
+  fn document(&self, searcher: &Searcher, address: DocAddress) -> Result<Map<String, Value>> {
+    let document: TantivyDocument = searcher.doc(address)?;
+    let stored: Map<String, Value> = serde_json::from_str(&document.to_json(&self.schema))?;
+    Ok(
+      stored
+        .into_iter()
+        .map(|(name, values)| {
+          let value = values
+            .as_array()
+            .and_then(|values| values.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+          (name, value)
+        })
+        .collect(),
+    )
+  }
+
+  pub fn get(&self, id: u64) -> Result<Option<Map<String, Value>>> {
+    let field = self.schema.get_field("id")?;
+    let query = TermQuery::new(Term::from_field_u64(field, id), IndexRecordOption::Basic);
+    let searcher = self.reader.searcher();
+    let hits = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
+    hits
+      .into_iter()
+      .next()
+      .map(|(_, address)| self.document(&searcher, address))
+      .transpose()
+  }
+
   fn expand_text_terms(&self, query: Box<dyn Query>) -> Box<dyn Query> {
     if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
       let clauses = boolean
@@ -422,23 +452,7 @@ impl Collection {
     )?;
     let rows = hits
       .into_iter()
-      .map(|(_, address)| {
-        let document: TantivyDocument = searcher.doc(address)?;
-        let stored: Map<String, Value> = serde_json::from_str(&document.to_json(&self.schema))?;
-        Ok(
-          stored
-            .into_iter()
-            .map(|(name, values)| {
-              let value = values
-                .as_array()
-                .and_then(|values| values.first())
-                .cloned()
-                .unwrap_or(Value::Null);
-              (name, value)
-            })
-            .collect(),
-        )
-      })
+      .map(|(_, address)| self.document(&searcher, address))
       .collect::<Result<Vec<_>>>()?;
     Ok(SearchResult { total, rows })
   }

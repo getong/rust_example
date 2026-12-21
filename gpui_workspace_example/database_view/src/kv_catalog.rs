@@ -244,6 +244,23 @@ impl KvCatalog {
     &self.summaries
   }
 
+  pub fn get(&self, id: KvCollectionId, key: &str) -> Result<Option<Map<String, Value>>> {
+    ensure!(
+      key.starts_with(id.prefix()) && key.len() > id.prefix().len(),
+      "记录键不属于当前键空间"
+    );
+    let transaction = self.tree.begin_with_mode(Mode::ReadOnly)?;
+    transaction
+      .get(key.as_bytes())?
+      .map(|value| {
+        let mut row: Map<String, Value> = serde_json::from_slice(value.as_ref())
+          .with_context(|| format!("解析 SurrealKV 记录 {key} 失败"))?;
+        row.insert("key".to_owned(), Value::String(key.to_owned()));
+        Ok(row)
+      })
+      .transpose()
+  }
+
   pub fn search(
     &self,
     id: KvCollectionId,
