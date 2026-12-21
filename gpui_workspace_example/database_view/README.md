@@ -1,12 +1,12 @@
 # 数据库浏览器
 
-使用 Tokio、Tantivy、SurrealKV、GPUI、GPUI Kit 和 GPUI Router 构建的桌面示例。顶部按数据库切换，每个数据库有独立的概览和数据子页面；切换数据库或子页面会保留各自的搜索条件和页码。
+使用 Tokio、Tantivy、SurrealKV、RocksDB、GPUI、GPUI Kit 和 GPUI Router 构建的桌面示例。顶部按数据库切换，每个数据库有独立的概览和数据子页面；切换数据库或子页面会保留各自的搜索条件和页码。
 
 ```sh
 cargo run -p database_view
 ```
 
-两个数据库独立初始化、查询和显示错误；其中一个初始化失败时，另一个仍可使用。后台任务负责存储打开、数据扫描及索引查询，避免阻塞界面。
+三个数据库独立初始化、查询和显示错误；其中一个初始化失败时，其他数据库仍可使用。后台任务负责存储打开、数据扫描及索引查询，避免阻塞界面。
 
 ## Tantivy
 
@@ -51,4 +51,18 @@ cargo run -p database_view
 
 SurrealKV 同样支持 200ms 输入防抖、回车立即筛选、上一页/下一页、空结果提示和失败重试。
 
-共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，路由和界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。
+## RocksDB
+
+入口为 `/rocksdb`，与 Tantivy、SurrealKV 同级。概览显示三个业务列族的记录数及存储位置，子页面如下：
+
+| 子页面 | 地址 | 列族 | 键前缀 | 演示数量 |
+| --- | --- | --- | --- | --- |
+| 用户 | `/rocksdb/users` | users | `users/` | 36 |
+| 订单 | `/rocksdb/orders` | orders | `orders/` | 30 |
+| 配置 | `/rocksdb/settings` | settings | `settings/` | 24 |
+
+使用真实的 RocksDB 存储，默认目录为本项目下的 `data/rocksdb`，也可以通过 `DATABASE_VIEW_ROCKSDB_PATH` 指定目录。字段和演示数据结构与 SurrealKV 一致，两个数据库分别保存数据。启动时以同步写入的批次补齐缺失的演示键，保留已有值及其他列族；正常退出时同步日志并释放数据库句柄。
+
+每个数据页在对应列族和键前缀内扫描，按键升序分页，每页 15 条。支持不区分大小写的键名、值包含筛选，200ms 防抖、回车或按钮立即筛选，以及独立的加载、错误、空结果和重试状态。切换数据库或子页面后保留筛选条件和页码。
+
+共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，RocksDB 存储逻辑位于 `src/rocks_catalog.rs`，路由和界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。

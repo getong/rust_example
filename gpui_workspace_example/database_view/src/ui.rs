@@ -1,9 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use database_view::{
   catalog::{Catalog, CollectionId},
-  kv_catalog::{KvCatalog, KvCollectionId},
+  kv_catalog::{KvCatalog, KvCollectionId, KvSummary},
   records::{FieldSpec, SearchResult},
+  rocks_catalog::RocksCatalog,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -22,20 +23,21 @@ const PAGE_SIZE: usize = 15;
 enum Dataset {
   Tantivy(CollectionId),
   SurrealKv(KvCollectionId),
+  RocksDb(KvCollectionId),
 }
 
 impl Dataset {
   fn fields(self) -> &'static [FieldSpec] {
     match self {
       Self::Tantivy(id) => id.fields(),
-      Self::SurrealKv(id) => id.fields(),
+      Self::SurrealKv(id) | Self::RocksDb(id) => id.fields(),
     }
   }
 
   fn name(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.name(),
-      Self::SurrealKv(id) => id.name(),
+      Self::SurrealKv(id) | Self::RocksDb(id) => id.name(),
     }
   }
 
@@ -43,22 +45,31 @@ impl Dataset {
     match self {
       Self::Tantivy(id) => id.path(),
       Self::SurrealKv(id) => id.path(),
+      Self::RocksDb(KvCollectionId::Users) => "/rocksdb/users",
+      Self::RocksDb(KvCollectionId::Orders) => "/rocksdb/orders",
+      Self::RocksDb(KvCollectionId::Settings) => "/rocksdb/settings",
     }
   }
 
   fn description(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.description(),
-      Self::SurrealKv(id) => id.description(),
+      Self::SurrealKv(id) | Self::RocksDb(id) => id.description(),
     }
   }
 
   fn placeholder(self) -> &'static str {
     match self {
       Self::Tantivy(_) => "模糊搜索，如 stu；也可输入字段表达式…",
-      Self::SurrealKv(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
-      Self::SurrealKv(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
-      Self::SurrealKv(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
+      Self::SurrealKv(KvCollectionId::Users) | Self::RocksDb(KvCollectionId::Users) => {
+        "筛选键名或值，如 users/0001、Alice…"
+      }
+      Self::SurrealKv(KvCollectionId::Orders) | Self::RocksDb(KvCollectionId::Orders) => {
+        "筛选键名或值，如 orders/0001、paid…"
+      }
+      Self::SurrealKv(KvCollectionId::Settings) | Self::RocksDb(KvCollectionId::Settings) => {
+        "筛选键名或值，如 settings/0001、theme…"
+      }
     }
   }
 }
@@ -67,6 +78,7 @@ impl Dataset {
 enum DataSource {
   Tantivy(Arc<Catalog>),
   SurrealKv(Arc<KvCatalog>),
+  RocksDb(Arc<RocksCatalog>),
 }
 
 impl DataSource {
@@ -78,6 +90,7 @@ impl DataSource {
       (Self::SurrealKv(catalog), Dataset::SurrealKv(id)) => {
         catalog.search(id, text, offset, PAGE_SIZE)
       }
+      (Self::RocksDb(catalog), Dataset::RocksDb(id)) => catalog.search(id, text, offset, PAGE_SIZE),
       _ => anyhow::bail!("数据集合与数据库不匹配"),
     }
   }
@@ -87,6 +100,7 @@ impl DataSource {
 enum BackendKind {
   Tantivy,
   SurrealKv,
+  RocksDb,
 }
 
 struct RecordsTable {
@@ -374,12 +388,18 @@ pub struct DatabaseView {
   surreal_pages: Vec<Entity<CollectionPage>>,
   surreal_error: Option<String>,
   surreal_initializing: bool,
+  rocks_store: Arc<OnceCell<Arc<RocksCatalog>>>,
+  rocks: Option<Arc<RocksCatalog>>,
+  rocks_pages: Vec<Entity<CollectionPage>>,
+  rocks_error: Option<String>,
+  rocks_initializing: bool,
 }
 
 impl DatabaseView {
   pub fn new(
     runtime: Handle,
     kv_store: Arc<OnceCell<Arc<KvCatalog>>>,
+    rocks_store: Arc<OnceCell<Arc<RocksCatalog>>>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
@@ -393,6 +413,10 @@ impl DatabaseView {
         cx.new(|cx| CollectionPage::new(Dataset::SurrealKv(id), runtime.clone(), window, cx))
       })
       .collect();
+    let rocks_pages = KvCollectionId::ALL
+      .into_iter()
+      .map(|id| cx.new(|cx| CollectionPage::new(Dataset::RocksDb(id), runtime.clone(), window, cx)))
+      .collect();
     let mut view = Self {
       runtime,
       catalog: None,
@@ -404,9 +428,15 @@ impl DatabaseView {
       surreal_pages,
       surreal_error: None,
       surreal_initializing: false,
+      rocks_store,
+      rocks: None,
+      rocks_pages,
+      rocks_error: None,
+      rocks_initializing: false,
     };
     view.initialize(cx);
     view.initialize_surreal(cx);
+    view.initialize_rocks(cx);
     view
   }
 
@@ -513,32 +543,101 @@ impl DatabaseView {
     cx.notify();
   }
 
-  fn surreal_overview(catalog: Option<&KvCatalog>, cx: &App) -> AnyElement {
+  fn initialize_rocks(&mut self, cx: &mut Context<Self>) {
+    if self.rocks_initializing {
+      return;
+    }
+    self.rocks_initializing = true;
+    self.rocks_error = None;
+    for page in &self.rocks_pages {
+      page.update(cx, |page, cx| {
+        page.loading = true;
+        page.error = None;
+        cx.notify();
+      });
+    }
+    let store = self.rocks_store.clone();
+    let path = std::env::var_os("DATABASE_VIEW_ROCKSDB_PATH")
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/rocksdb"));
+    let task = self.runtime.spawn(async move {
+      store
+        .get_or_try_init(|| async move {
+          tokio::task::spawn_blocking(move || RocksCatalog::open(path).map(Arc::new))
+            .await
+            .map_err(anyhow::Error::from)?
+        })
+        .await
+        .cloned()
+    });
+    cx.spawn(async move |view, cx| {
+      let result = match task.await {
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("RocksDB 初始化任务失败：{error}")),
+      };
+      let _ = view.update(cx, |view, cx| {
+        view.rocks_initializing = false;
+        match result {
+          Ok(catalog) => {
+            for page in &view.rocks_pages {
+              page.update(cx, |page, cx| {
+                page.source = Some(DataSource::RocksDb(catalog.clone()));
+                page.search(false, cx);
+              });
+            }
+            view.rocks = Some(catalog);
+          }
+          Err(error) => {
+            for page in &view.rocks_pages {
+              page.update(cx, |page, cx| {
+                page.loading = false;
+                page.error = Some(error.clone());
+                cx.notify();
+              });
+            }
+            view.rocks_error = Some(error);
+          }
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+    cx.notify();
+  }
+
+  fn kv_overview(
+    title: &'static str,
+    group_name: &'static str,
+    catalog: Option<(&Path, &[KvSummary])>,
+    dataset: fn(KvCollectionId) -> Dataset,
+    cx: &App,
+  ) -> AnyElement {
     let mut page = div()
       .flex()
       .flex_col()
       .gap_5()
-      .child(div().text_2xl().font_semibold().child("SurrealKV 数据概览"))
+      .child(
+        div()
+          .text_2xl()
+          .font_semibold()
+          .child(format!("{title} 数据概览")),
+      )
       .child(
         div()
           .text_color(cx.theme().muted_foreground)
           .child("使用左侧子页面查看用户、订单和配置键值。"),
       );
-    if let Some(catalog) = catalog {
-      let total: usize = catalog
-        .summaries()
-        .iter()
-        .map(|summary| summary.count)
-        .sum();
+    if let Some((path, summaries)) = catalog {
+      let total: usize = summaries.iter().map(|summary| summary.count).sum();
       page = page.child(div().text_lg().child(format!(
-        "{} 个键空间 · {total} 条记录",
-        catalog.summaries().len()
+        "{} 个{group_name} · {total} 条记录",
+        summaries.len()
       )));
-      for summary in catalog.summaries() {
+      for summary in summaries {
         page = page.child(
           NavLink::new()
-            .to(summary.id.path())
-            .element_id(format!("kv-overview-{}", summary.id.prefix()))
+            .to(dataset(summary.id).path())
+            .element_id(format!("{title}-overview-{}", summary.id.prefix()))
             .child(
               div()
                 .p_5()
@@ -567,7 +666,7 @@ impl DatabaseView {
           .text_color(cx.theme().muted_foreground)
           .child(format!(
             "存储位置：{}。已有数据会在下次启动时保留，筛选按键名或值进行包含匹配。",
-            catalog.path().display()
+            path.display()
           )),
       );
     }
@@ -774,11 +873,17 @@ impl Render for DatabaseView {
           cx,
         )
       })
-      .child(
-        Route::new()
-          .index()
-          .element(move |_, cx| Self::surreal_overview(surreal_catalog.as_deref(), cx)),
-      );
+      .child(Route::new().index().element(move |_, cx| {
+        Self::kv_overview(
+          "SurrealKV",
+          "键空间",
+          surreal_catalog
+            .as_ref()
+            .map(|catalog| (catalog.path(), catalog.summaries())),
+          Dataset::SurrealKv,
+          cx,
+        )
+      }));
     for page in &self.surreal_pages {
       let path = page
         .read(cx)
@@ -790,6 +895,44 @@ impl Render for DatabaseView {
       let page = page.clone();
       surreal = surreal.child(Route::new().path(path).element(move |_, _| page.clone()));
     }
+    let rocks_catalog = self.rocks.clone();
+    let rocks_initializing = self.rocks_initializing;
+    let rocks_error = self.rocks_error.clone();
+    let view = cx.weak_entity();
+    let mut rocks = Route::new()
+      .path("rocksdb")
+      .element(move |_, cx| {
+        browser_layout(
+          Outlet::new(),
+          BackendKind::RocksDb,
+          rocks_initializing,
+          rocks_error.clone(),
+          view.clone(),
+          cx,
+        )
+      })
+      .child(Route::new().index().element(move |_, cx| {
+        Self::kv_overview(
+          "RocksDB",
+          "列族",
+          rocks_catalog
+            .as_ref()
+            .map(|catalog| (catalog.path(), catalog.summaries())),
+          Dataset::RocksDb,
+          cx,
+        )
+      }));
+    for page in &self.rocks_pages {
+      let path = page
+        .read(cx)
+        .id
+        .path()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+      let page = page.clone();
+      rocks = rocks.child(Route::new().path(path).element(move |_, _| page.clone()));
+    }
     let mut route = Route::new()
       .path("/")
       .element(|_, cx| database_layout(Outlet::new(), cx))
@@ -800,6 +943,7 @@ impl Render for DatabaseView {
       )
       .child(tantivy)
       .child(surreal)
+      .child(rocks)
       .child(Route::new().path("{*not_match}").element(|_, _| {
         div()
           .p_6()
@@ -842,6 +986,7 @@ fn browser_layout(
       "/surrealkv",
       "正在打开 SurrealKV 并加载本地数据…",
     ),
+    BackendKind::RocksDb => ("RocksDB", "/rocksdb", "正在打开 RocksDB 并加载本地数据…"),
   };
   let mut sidebar = div()
     .flex()
@@ -864,6 +1009,11 @@ fn browser_layout(
     BackendKind::SurrealKv => {
       for id in KvCollectionId::ALL {
         sidebar = sidebar.child(navigation(id.path(), id.name(), cx));
+      }
+    }
+    BackendKind::RocksDb => {
+      for id in KvCollectionId::ALL {
+        sidebar = sidebar.child(navigation(Dataset::RocksDb(id).path(), id.name(), cx));
       }
     }
   }
@@ -904,6 +1054,7 @@ fn browser_layout(
                     let _ = view.update(cx, |view, cx| match backend {
                       BackendKind::Tantivy => view.initialize(cx),
                       BackendKind::SurrealKv => view.initialize_surreal(cx),
+                      BackendKind::RocksDb => view.initialize_rocks(cx),
                     });
                   }),
               ),
@@ -941,6 +1092,11 @@ fn database_layout(outlet: Outlet, cx: &App) -> AnyElement {
           div()
             .w(px(140.))
             .child(navigation("/surrealkv", "SurrealKV", cx).end(false)),
+        )
+        .child(
+          div()
+            .w(px(130.))
+            .child(navigation("/rocksdb", "RocksDB", cx).end(false)),
         ),
     )
     .child(div().flex_1().min_h_0().child(outlet))

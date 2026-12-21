@@ -8,6 +8,7 @@ anyhow = "1.0"
 gpui = "0.3.0"
 gpui-kit = "1.1.0"
 gpui-router = "0.8.1"
+rocksdb = "0.25.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 surrealkv = { version = "1.4.0", default-features = false }

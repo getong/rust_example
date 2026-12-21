@@ -127,7 +127,7 @@ impl KvCollectionId {
     }
   }
 
-  fn seed_documents(self) -> Vec<Value> {
+  pub(crate) fn seed_documents(self) -> Vec<Value> {
     match self {
       Self::Users => (0 .. 36)
         .map(|number| {
