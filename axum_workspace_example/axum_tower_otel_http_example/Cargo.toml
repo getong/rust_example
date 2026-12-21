@@ -12,7 +12,7 @@ opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic"] }
 opentelemetry_sdk = "0.33.1"
 pin-project = "1.2.0"
-tokio = { version = "1.54.2", features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "rt-multi-thread"] }
 tower = "0.5.3"
 tower-otel = { version = "0.12.0", features = ["axum"] }
 tracing = "0.1.45"

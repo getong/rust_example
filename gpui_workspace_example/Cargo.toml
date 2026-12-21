@@ -19,5 +19,6 @@ members = [
   # "gpui_video_player_example",
   "gpui_video_example",
   "gpui_mai_ui_client",
-  "gpui-kit-chart-demo", "database_view",
+  "gpui-kit-chart-demo",
+  "database_view",
 ]

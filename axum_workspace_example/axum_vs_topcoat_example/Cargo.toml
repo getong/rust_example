@@ -17,5 +17,5 @@ rustls = { version = "0.23.49", default-features = false, features = [
   "std",
   "prefer-post-quantum",
 ] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 topcoat = { version = "0.12.1", features = ["tower"] }

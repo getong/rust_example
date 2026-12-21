@@ -9,7 +9,7 @@ axum = "0.8.9"
 http = "1.6.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs", "trace"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
