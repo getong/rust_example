@@ -1,16 +1,22 @@
-# Tantivy 数据浏览器
+# 数据库浏览器
 
-使用 Tokio、Tantivy、GPUI、GPUI Kit 和 GPUI Router 构建的桌面示例。
+使用 Tokio、Tantivy、SurrealKV、GPUI、GPUI Kit 和 GPUI Router 构建的桌面示例。顶部按数据库切换，每个数据库有独立的概览和数据子页面；切换数据库或子页面会保留各自的搜索条件和页码。
 
 ```sh
 cargo run -p database_view
 ```
 
-启动后由 Tokio 的阻塞线程池并行创建三个独立的内存索引，分别写入 36 条图书、30 条商品和 42 条日志。窗口先显示加载状态，索引就绪后自动加载数据。退出后内存数据释放，下次启动重新生成。
+两个数据库独立初始化、查询和显示错误；其中一个初始化失败时，另一个仍可使用。后台任务负责存储打开、数据扫描及索引查询，避免阻塞界面。
+
+## Tantivy
+
+入口为 `/tantivy`。启动后由 Tokio 的阻塞线程池并行创建三个独立的内存索引，分别写入 36 条图书、30 条商品和 42 条日志。窗口先显示加载状态，索引就绪后自动加载数据。退出后内存数据释放，下次启动重新生成。
 
 - **数据概览**：显示索引数量、记录数量和各集合的入口。
-- **图书 / 商品 / 日志**：展示各自 schema 的字段，支持模糊前缀检索、字段检索和分页，每页 15 条。切换页面保留搜索条件和当前页。
-- **索引 Schema**：查看字段类型以及实际的 indexed、stored、fast 配置。
+- **图书 / 商品 / 日志**：对应 `/tantivy/books`、`/tantivy/products`、`/tantivy/logs`，展示各自 schema 的字段，支持模糊前缀检索、字段检索和分页，每页 15 条。
+- **索引 Schema**：`/tantivy/schema` 查看字段类型以及实际的 indexed、stored、fast 配置。
+
+原来的 `/books`、`/products`、`/logs`、`/schema` 地址会重定向到对应的 Tantivy 子页面。
 
 输入搜索词后延迟 200ms 查询，也可以回车或点击“搜索”立即提交。清空输入显示全部记录。查询由后台线程执行，界面显示加载、语法错误和空结果状态；旧请求不会覆盖新请求的结果。
 
@@ -29,4 +35,20 @@ cargo run -p database_view
 
 `TEXT` 字段使用 Tantivy 默认分词器。文本查询优先匹配完整词和准确前缀；三个字符及以上的输入另外允许一次相邻字符颠倒后匹配前缀。因此 `stu` 可以匹配 `Studio` 和 `sutdio`，但不会因删除、插入或替换字符而匹配 `storage`、`Steve`、`su` 等无关词。五个字符及以上的输入还支持对完整词的一次编辑容错，这种容错不会应用到任意长度的前缀上。完整词及准确前缀具有更高权重，颠倒匹配和完整词容错具有较低权重。双引号内的内容保留精确词组语义。演示文本使用英文，不包含中文分词扩展。`STRING` 字段仍精确匹配并区分大小写，数值字段仍支持范围查询。空格分隔的多个词默认使用 AND，也可以显式使用 OR、括号和权重。搜索结果按 Tantivy 查询评分排序。
 
-数据模型及索引逻辑位于 `src/catalog.rs`，路由和界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。
+## SurrealKV
+
+入口为 `/surrealkv`。使用真实的 SurrealKV 本地键值存储，JSON 对象作为值，按不同的键前缀划分三个键空间。
+
+| 子页面 | 地址 | 键前缀 | 演示数量 | 展示字段 |
+| --- | --- | --- | --- | --- |
+| 用户 | `/surrealkv/users` | `users/` | 36 | key、id、name、email、role |
+| 订单 | `/surrealkv/orders` | `orders/` | 30 | key、id、user_id、total、status、created_at |
+| 配置 | `/surrealkv/settings` | `settings/` | 24 | key、name、value、scope、description |
+
+默认存储目录是本项目下的 `data/surrealkv`，该目录已加入 Git 忽略规则。也可以通过环境变量 `DATABASE_VIEW_SURREALKV_PATH` 指定另一个目录。演示初始化只补齐缺失的键，不覆盖已有的值；正常退出时关闭存储，后续启动会读回已保存的数据。
+
+数据概览显示各键空间的记录数和存储位置。每个数据页直接扫描对应键空间，每页 15 条，按键升序展示。输入键名或值的一部分进行不区分大小写的包含匹配，例如用户页输入 `Alice` 或 `users/0001`、订单页输入 `paid`、配置页输入 `theme`。SurrealKV 页面的筛选内容按普通文本处理，不使用 Tantivy 查询表达式。
+
+SurrealKV 同样支持 200ms 输入防抖、回车立即筛选、上一页/下一页、空结果提示和失败重试。
+
+共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，路由和界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。

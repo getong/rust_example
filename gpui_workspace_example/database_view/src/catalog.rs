@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tantivy::{
   Index, IndexReader, TantivyDocument, Term,
@@ -12,36 +11,13 @@ use tantivy::{
 };
 use tokio::task::JoinSet;
 
+pub use crate::records::{FieldKind, FieldSpec, SearchResult};
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CollectionId {
   Books,
   Products,
   Logs,
-}
-
-#[derive(Clone, Copy)]
-pub enum FieldKind {
-  Text,
-  Keyword,
-  Unsigned,
-  Float,
-}
-
-impl FieldKind {
-  pub fn label(self) -> &'static str {
-    match self {
-      Self::Text => "TEXT",
-      Self::Keyword => "STRING",
-      Self::Unsigned => "U64",
-      Self::Float => "F64",
-    }
-  }
-}
-
-#[derive(Clone, Copy)]
-pub struct FieldSpec {
-  pub name: &'static str,
-  pub kind: FieldKind,
 }
 
 impl CollectionId {
@@ -57,9 +33,9 @@ impl CollectionId {
 
   pub fn path(self) -> &'static str {
     match self {
-      Self::Books => "/books",
-      Self::Products => "/products",
-      Self::Logs => "/logs",
+      Self::Books => "/tantivy/books",
+      Self::Products => "/tantivy/products",
+      Self::Logs => "/tantivy/logs",
     }
   }
 
@@ -280,12 +256,6 @@ pub struct Collection {
   index: Index,
   reader: IndexReader,
   schema: Schema,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SearchResult {
-  pub total: usize,
-  pub rows: Vec<Map<String, Value>>,
 }
 
 impl Collection {

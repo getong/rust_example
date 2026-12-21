@@ -1,6 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
-use database_view::catalog::{Catalog, CollectionId, FieldSpec, SearchResult};
+use database_view::{
+  catalog::{Catalog, CollectionId},
+  kv_catalog::{KvCatalog, KvCollectionId},
+  records::{FieldSpec, SearchResult},
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
   ActiveTheme as _, Disableable as _, StyledExt as _,
@@ -8,11 +12,82 @@ use gpui_kit::component::{
   input::{Input, InputEvent, InputState},
   table::{Column, DataTable, TableDelegate, TableState},
 };
-use gpui_router::{NavLink, Outlet, Route, Routes};
+use gpui_router::{NavLink, Outlet, Redirect, Route, Routes};
 use serde_json::{Map, Value};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::OnceCell};
 
 const PAGE_SIZE: usize = 15;
+
+#[derive(Clone, Copy)]
+enum Dataset {
+  Tantivy(CollectionId),
+  SurrealKv(KvCollectionId),
+}
+
+impl Dataset {
+  fn fields(self) -> &'static [FieldSpec] {
+    match self {
+      Self::Tantivy(id) => id.fields(),
+      Self::SurrealKv(id) => id.fields(),
+    }
+  }
+
+  fn name(self) -> &'static str {
+    match self {
+      Self::Tantivy(id) => id.name(),
+      Self::SurrealKv(id) => id.name(),
+    }
+  }
+
+  fn path(self) -> &'static str {
+    match self {
+      Self::Tantivy(id) => id.path(),
+      Self::SurrealKv(id) => id.path(),
+    }
+  }
+
+  fn description(self) -> &'static str {
+    match self {
+      Self::Tantivy(id) => id.description(),
+      Self::SurrealKv(id) => id.description(),
+    }
+  }
+
+  fn placeholder(self) -> &'static str {
+    match self {
+      Self::Tantivy(_) => "模糊搜索，如 stu；也可输入字段表达式…",
+      Self::SurrealKv(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
+      Self::SurrealKv(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
+      Self::SurrealKv(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
+    }
+  }
+}
+
+#[derive(Clone)]
+enum DataSource {
+  Tantivy(Arc<Catalog>),
+  SurrealKv(Arc<KvCatalog>),
+}
+
+impl DataSource {
+  fn search(&self, id: Dataset, text: &str, offset: usize) -> anyhow::Result<SearchResult> {
+    match (self, id) {
+      (Self::Tantivy(catalog), Dataset::Tantivy(id)) => {
+        catalog.collection(id)?.search(text, offset, PAGE_SIZE)
+      }
+      (Self::SurrealKv(catalog), Dataset::SurrealKv(id)) => {
+        catalog.search(id, text, offset, PAGE_SIZE)
+      }
+      _ => anyhow::bail!("数据集合与数据库不匹配"),
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+enum BackendKind {
+  Tantivy,
+  SurrealKv,
+}
 
 struct RecordsTable {
   fields: &'static [FieldSpec],
@@ -46,6 +121,8 @@ impl TableDelegate for RecordsTable {
     let field = &self.fields[column];
     let width = match field.name {
       "id" => 70.,
+      "key" | "email" | "created_at" => 240.,
+      "value" => 220.,
       "summary" | "description" | "message" => 380.,
       "title" | "name" => 290.,
       "timestamp" => 230.,
@@ -70,9 +147,9 @@ impl TableDelegate for RecordsTable {
 }
 
 struct CollectionPage {
-  id: CollectionId,
+  id: Dataset,
   runtime: Handle,
-  catalog: Option<Arc<Catalog>>,
+  source: Option<DataSource>,
   input: Entity<InputState>,
   table: Entity<TableState<RecordsTable>>,
   total: usize,
@@ -86,9 +163,8 @@ struct CollectionPage {
 }
 
 impl CollectionPage {
-  fn new(id: CollectionId, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-    let input =
-      cx.new(|cx| InputState::new(window, cx).placeholder("模糊搜索，如 stu；也可输入字段表达式…"));
+  fn new(id: Dataset, runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(id.placeholder()));
     let table = cx.new(|cx| {
       TableState::new(
         RecordsTable {
@@ -108,7 +184,7 @@ impl CollectionPage {
     Self {
       id,
       runtime,
-      catalog: None,
+      source: None,
       input,
       table,
       total: 0,
@@ -123,7 +199,7 @@ impl CollectionPage {
   }
 
   fn search(&mut self, debounce: bool, cx: &mut Context<Self>) {
-    let Some(catalog) = self.catalog.clone() else {
+    let Some(source) = self.source.clone() else {
       return;
     };
     if let Some(task) = self.pending_query.take() {
@@ -147,7 +223,7 @@ impl CollectionPage {
         tokio::time::sleep(Duration::from_millis(200)).await;
       }
       runtime
-        .spawn_blocking(move || catalog.collection(id)?.search(&text, offset, PAGE_SIZE))
+        .spawn_blocking(move || source.search(id, &text, offset))
         .await
     });
     self.pending_query = Some(task.abort_handle());
@@ -192,7 +268,7 @@ impl Render for CollectionPage {
     let status = if self.loading {
       "正在查询…".to_owned()
     } else if self.error.is_some() {
-      "查询失败，请修正表达式后重试。".to_owned()
+      "查询失败，请查看错误提示并重试。".to_owned()
     } else if self.total == 0 {
       "没有匹配记录，清空搜索可查看全部数据。".to_owned()
     } else {
@@ -225,7 +301,7 @@ impl Render for CollectionPage {
             Button::new("search")
               .primary()
               .label("搜索")
-              .disabled(self.catalog.is_none())
+              .disabled(self.source.is_none())
               .on_click(cx.listener(|page, _, _, cx| {
                 page.offset = 0;
                 page.search(false, cx);
@@ -293,13 +369,29 @@ pub struct DatabaseView {
   pages: Vec<Entity<CollectionPage>>,
   error: Option<String>,
   initializing: bool,
+  kv_store: Arc<OnceCell<Arc<KvCatalog>>>,
+  surreal: Option<Arc<KvCatalog>>,
+  surreal_pages: Vec<Entity<CollectionPage>>,
+  surreal_error: Option<String>,
+  surreal_initializing: bool,
 }
 
 impl DatabaseView {
-  pub fn new(runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+  pub fn new(
+    runtime: Handle,
+    kv_store: Arc<OnceCell<Arc<KvCatalog>>>,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> Self {
     let pages = CollectionId::ALL
       .into_iter()
-      .map(|id| cx.new(|cx| CollectionPage::new(id, runtime.clone(), window, cx)))
+      .map(|id| cx.new(|cx| CollectionPage::new(Dataset::Tantivy(id), runtime.clone(), window, cx)))
+      .collect();
+    let surreal_pages = KvCollectionId::ALL
+      .into_iter()
+      .map(|id| {
+        cx.new(|cx| CollectionPage::new(Dataset::SurrealKv(id), runtime.clone(), window, cx))
+      })
       .collect();
     let mut view = Self {
       runtime,
@@ -307,8 +399,14 @@ impl DatabaseView {
       pages,
       error: None,
       initializing: false,
+      kv_store,
+      surreal: None,
+      surreal_pages,
+      surreal_error: None,
+      surreal_initializing: false,
     };
     view.initialize(cx);
+    view.initialize_surreal(cx);
     view
   }
 
@@ -331,7 +429,7 @@ impl DatabaseView {
             let catalog = Arc::new(catalog);
             for page in &view.pages {
               page.update(cx, |page, cx| {
-                page.catalog = Some(catalog.clone());
+                page.source = Some(DataSource::Tantivy(catalog.clone()));
                 page.search(false, cx);
               });
             }
@@ -355,12 +453,133 @@ impl DatabaseView {
     cx.notify();
   }
 
+  fn initialize_surreal(&mut self, cx: &mut Context<Self>) {
+    if self.surreal_initializing {
+      return;
+    }
+    self.surreal_initializing = true;
+    self.surreal_error = None;
+    for page in &self.surreal_pages {
+      page.update(cx, |page, cx| {
+        page.loading = true;
+        page.error = None;
+        cx.notify();
+      });
+    }
+    let store = self.kv_store.clone();
+    let path = std::env::var_os("DATABASE_VIEW_SURREALKV_PATH")
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/surrealkv")
+      });
+    let task = self.runtime.spawn(async move {
+      store
+        .get_or_try_init(|| async move { KvCatalog::open(path).await.map(Arc::new) })
+        .await
+        .cloned()
+    });
+    cx.spawn(async move |view, cx| {
+      let result = match task.await {
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("SurrealKV 初始化任务失败：{error}")),
+      };
+      let _ = view.update(cx, |view, cx| {
+        view.surreal_initializing = false;
+        match result {
+          Ok(catalog) => {
+            for page in &view.surreal_pages {
+              page.update(cx, |page, cx| {
+                page.source = Some(DataSource::SurrealKv(catalog.clone()));
+                page.search(false, cx);
+              });
+            }
+            view.surreal = Some(catalog);
+          }
+          Err(error) => {
+            for page in &view.surreal_pages {
+              page.update(cx, |page, cx| {
+                page.loading = false;
+                page.error = Some(error.clone());
+                cx.notify();
+              });
+            }
+            view.surreal_error = Some(error);
+          }
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+    cx.notify();
+  }
+
+  fn surreal_overview(catalog: Option<&KvCatalog>, cx: &App) -> AnyElement {
+    let mut page = div()
+      .flex()
+      .flex_col()
+      .gap_5()
+      .child(div().text_2xl().font_semibold().child("SurrealKV 数据概览"))
+      .child(
+        div()
+          .text_color(cx.theme().muted_foreground)
+          .child("使用左侧子页面查看用户、订单和配置键值。"),
+      );
+    if let Some(catalog) = catalog {
+      let total: usize = catalog
+        .summaries()
+        .iter()
+        .map(|summary| summary.count)
+        .sum();
+      page = page.child(div().text_lg().child(format!(
+        "{} 个键空间 · {total} 条记录",
+        catalog.summaries().len()
+      )));
+      for summary in catalog.summaries() {
+        page = page.child(
+          NavLink::new()
+            .to(summary.id.path())
+            .element_id(format!("kv-overview-{}", summary.id.prefix()))
+            .child(
+              div()
+                .p_5()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .child(div().text_lg().font_semibold().child(format!(
+                  "{} · {} 条",
+                  summary.id.name(),
+                  summary.count
+                )))
+                .child(
+                  div()
+                    .mt_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(summary.id.description()),
+                ),
+            ),
+        );
+      }
+      page = page.child(
+        div()
+          .text_sm()
+          .text_color(cx.theme().muted_foreground)
+          .child(format!(
+            "存储位置：{}。已有数据会在下次启动时保留，筛选按键名或值进行包含匹配。",
+            catalog.path().display()
+          )),
+      );
+    }
+    page.into_any_element()
+  }
+
   fn overview(catalog: Option<&Catalog>, cx: &App) -> AnyElement {
     let mut page = div()
       .flex()
       .flex_col()
       .gap_5()
-      .child(div().text_2xl().font_semibold().child("数据概览"))
+      .child(div().text_2xl().font_semibold().child("Tantivy 数据概览"))
       .child(
         div()
           .text_color(cx.theme().muted_foreground)
@@ -485,6 +704,7 @@ impl DatabaseView {
 fn navigation(path: &'static str, name: &'static str, cx: &App) -> NavLink {
   NavLink::new()
     .to(path)
+    .end(true)
     .w_full()
     .px_4()
     .py_3()
@@ -505,10 +725,17 @@ impl Render for DatabaseView {
     let initializing = self.initializing;
     let error = self.error.clone();
     let view = cx.weak_entity();
-    let mut route = Route::new()
-      .path("/")
+    let mut tantivy = Route::new()
+      .path("tantivy")
       .element(move |_, cx| {
-        browser_layout(Outlet::new(), initializing, error.clone(), view.clone(), cx)
+        browser_layout(
+          Outlet::new(),
+          BackendKind::Tantivy,
+          initializing,
+          error.clone(),
+          view.clone(),
+          cx,
+        )
       })
       .child(
         Route::new()
@@ -521,26 +748,101 @@ impl Render for DatabaseView {
           .element(move |_, cx| Self::schemas(schema_catalog.as_deref(), cx)),
       );
     for page in &self.pages {
-      let path = page.read(cx).id.path().trim_start_matches('/');
+      let path = page
+        .read(cx)
+        .id
+        .path()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
       let page = page.clone();
-      route = route.child(Route::new().path(path).element(move |_, _| page.clone()));
+      tantivy = tantivy.child(Route::new().path(path).element(move |_, _| page.clone()));
     }
-    route = route.child(Route::new().path("{*not_match}").element(|_, _| {
-      div()
-        .child("页面不存在。")
-        .child(NavLink::new().to("/").child("返回概览"))
-    }));
+    let surreal_catalog = self.surreal.clone();
+    let surreal_initializing = self.surreal_initializing;
+    let surreal_error = self.surreal_error.clone();
+    let view = cx.weak_entity();
+    let mut surreal = Route::new()
+      .path("surrealkv")
+      .element(move |_, cx| {
+        browser_layout(
+          Outlet::new(),
+          BackendKind::SurrealKv,
+          surreal_initializing,
+          surreal_error.clone(),
+          view.clone(),
+          cx,
+        )
+      })
+      .child(
+        Route::new()
+          .index()
+          .element(move |_, cx| Self::surreal_overview(surreal_catalog.as_deref(), cx)),
+      );
+    for page in &self.surreal_pages {
+      let path = page
+        .read(cx)
+        .id
+        .path()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+      let page = page.clone();
+      surreal = surreal.child(Route::new().path(path).element(move |_, _| page.clone()));
+    }
+    let mut route = Route::new()
+      .path("/")
+      .element(|_, cx| database_layout(Outlet::new(), cx))
+      .child(
+        Route::new()
+          .index()
+          .element(|_, _| Redirect::to("/tantivy")),
+      )
+      .child(tantivy)
+      .child(surreal)
+      .child(Route::new().path("{*not_match}").element(|_, _| {
+        div()
+          .p_6()
+          .child("页面不存在。")
+          .child(NavLink::new().to("/tantivy").child("返回概览"))
+      }));
+    for id in CollectionId::ALL {
+      let old_path = id.path().rsplit('/').next().unwrap_or_default();
+      route = route.child(
+        Route::new()
+          .path(old_path)
+          .element(move |_, _| Redirect::to(id.path())),
+      );
+    }
+    route = route.child(
+      Route::new()
+        .path("schema")
+        .element(|_, _| Redirect::to("/tantivy/schema")),
+    );
     Routes::new().basename("/").child(route)
   }
 }
 
 fn browser_layout(
   outlet: Outlet,
+  backend: BackendKind,
   initializing: bool,
   error: Option<String>,
   view: WeakEntity<DatabaseView>,
   cx: &App,
 ) -> AnyElement {
+  let (title, overview_path, loading_text) = match backend {
+    BackendKind::Tantivy => (
+      "Tantivy",
+      "/tantivy",
+      "正在创建 Tantivy 索引并写入演示数据…",
+    ),
+    BackendKind::SurrealKv => (
+      "SurrealKV",
+      "/surrealkv",
+      "正在打开 SurrealKV 并加载本地数据…",
+    ),
+  };
   let mut sidebar = div()
     .flex()
     .flex_col()
@@ -550,27 +852,27 @@ fn browser_layout(
     .p_4()
     .border_r_1()
     .border_color(cx.theme().border)
-    .child(
-      div()
-        .px_4()
-        .py_3()
-        .text_lg()
-        .font_semibold()
-        .child("Tantivy 浏览器"),
-    )
-    .child(navigation("/", "数据概览", cx));
-  for id in CollectionId::ALL {
-    sidebar = sidebar.child(navigation(id.path(), id.name(), cx));
+    .child(div().px_4().py_3().text_lg().font_semibold().child(title))
+    .child(navigation(overview_path, "数据概览", cx));
+  match backend {
+    BackendKind::Tantivy => {
+      for id in CollectionId::ALL {
+        sidebar = sidebar.child(navigation(id.path(), id.name(), cx));
+      }
+      sidebar = sidebar.child(navigation("/tantivy/schema", "索引 Schema", cx));
+    }
+    BackendKind::SurrealKv => {
+      for id in KvCollectionId::ALL {
+        sidebar = sidebar.child(navigation(id.path(), id.name(), cx));
+      }
+    }
   }
-  sidebar = sidebar
-    .child(navigation("/schema", "索引 Schema", cx))
-    .child(div().flex_1())
-    .child(
-      div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child("GPUI Kit · Tokio · Tantivy"),
-    );
+  sidebar = sidebar.child(div().flex_1()).child(
+    div()
+      .text_xs()
+      .text_color(cx.theme().muted_foreground)
+      .child("GPUI Kit · Tokio"),
+  );
   div()
     .flex()
     .size_full()
@@ -586,7 +888,7 @@ fn browser_layout(
         .p_6()
         .gap_4()
         .when(initializing, |element| {
-          element.child(div().child("正在后台创建索引并写入演示数据…"))
+          element.child(div().child(loading_text))
         })
         .when_some(error, |element, error| {
           element.child(
@@ -599,12 +901,48 @@ fn browser_layout(
                 Button::new("retry")
                   .label("重新初始化")
                   .on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |view, cx| view.initialize(cx));
+                    let _ = view.update(cx, |view, cx| match backend {
+                      BackendKind::Tantivy => view.initialize(cx),
+                      BackendKind::SurrealKv => view.initialize_surreal(cx),
+                    });
                   }),
               ),
           )
         })
         .child(div().flex_1().min_h_0().child(outlet)),
     )
+    .into_any_element()
+}
+
+fn database_layout(outlet: Outlet, cx: &App) -> AnyElement {
+  div()
+    .flex()
+    .flex_col()
+    .size_full()
+    .bg(cx.theme().background)
+    .text_color(cx.theme().foreground)
+    .child(
+      div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_4()
+        .px_6()
+        .py_3()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(div().font_semibold().child("数据库浏览器"))
+        .child(
+          div()
+            .w(px(120.))
+            .child(navigation("/tantivy", "Tantivy", cx).end(false)),
+        )
+        .child(
+          div()
+            .w(px(140.))
+            .child(navigation("/surrealkv", "SurrealKV", cx).end(false)),
+        ),
+    )
+    .child(div().flex_1().min_h_0().child(outlet))
     .into_any_element()
 }
