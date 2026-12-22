@@ -6,6 +6,7 @@ use database_view::{
   kv_catalog::{KvCatalog, KvCollectionId, KvSummary},
   records::{FieldSpec, SearchResult},
   rocks_catalog::RocksCatalog,
+  sqlx_catalog::SqlxCatalog,
   turso_catalog::TursoCatalog,
 };
 use gpui::{prelude::*, *};
@@ -28,20 +29,21 @@ enum Dataset {
   SurrealKv(KvCollectionId),
   RocksDb(KvCollectionId),
   Turso(KvCollectionId),
+  Sqlx(KvCollectionId),
 }
 
 impl Dataset {
   fn fields(self) -> &'static [FieldSpec] {
     match self {
       Self::Tantivy(id) => id.fields(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => id.fields(),
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => id.fields(),
     }
   }
 
   fn name(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.name(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => id.name(),
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => id.name(),
     }
   }
 
@@ -55,13 +57,16 @@ impl Dataset {
       Self::Turso(KvCollectionId::Users) => "/turso/users",
       Self::Turso(KvCollectionId::Orders) => "/turso/orders",
       Self::Turso(KvCollectionId::Settings) => "/turso/settings",
+      Self::Sqlx(KvCollectionId::Users) => "/sqlx/users",
+      Self::Sqlx(KvCollectionId::Orders) => "/sqlx/orders",
+      Self::Sqlx(KvCollectionId::Settings) => "/sqlx/settings",
     }
   }
 
   fn detail_path(self, row: &Map<String, Value>) -> Option<String> {
     let identifier = match self {
       Self::Tantivy(_) => row.get("id")?.as_u64()?.to_string(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => row
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => row
         .get("key")?
         .as_str()?
         .strip_prefix(id.prefix())?
@@ -83,13 +88,16 @@ impl Dataset {
       Self::SurrealKv(_) => "SurrealKV",
       Self::RocksDb(_) => "RocksDB",
       Self::Turso(_) => "Turso",
+      Self::Sqlx(_) => "SQLx / SQLite",
     }
   }
 
   fn description(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.description(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) => id.description(),
+      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => {
+        id.description()
+      }
     }
   }
 
@@ -98,13 +106,16 @@ impl Dataset {
       Self::Tantivy(_) => "模糊搜索，如 stu；也可输入字段表达式…",
       Self::SurrealKv(KvCollectionId::Users)
       | Self::RocksDb(KvCollectionId::Users)
-      | Self::Turso(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
+      | Self::Turso(KvCollectionId::Users)
+      | Self::Sqlx(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
       Self::SurrealKv(KvCollectionId::Orders)
       | Self::RocksDb(KvCollectionId::Orders)
-      | Self::Turso(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
+      | Self::Turso(KvCollectionId::Orders)
+      | Self::Sqlx(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
       Self::SurrealKv(KvCollectionId::Settings)
       | Self::RocksDb(KvCollectionId::Settings)
-      | Self::Turso(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
+      | Self::Turso(KvCollectionId::Settings)
+      | Self::Sqlx(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
     }
   }
 }
@@ -115,6 +126,7 @@ enum DataSource {
   SurrealKv(Arc<KvCatalog>),
   RocksDb(Arc<RocksCatalog>),
   Turso(Arc<TursoCatalog>),
+  Sqlx(Arc<SqlxCatalog>),
 }
 
 impl DataSource {
@@ -129,6 +141,11 @@ impl DataSource {
       .into_owned();
     anyhow::ensure!(!identifier.is_empty(), "记录标识不能为空");
     if let (Self::Turso(catalog), Dataset::Turso(id)) = (&self, id) {
+      return catalog
+        .get(id, &format!("{}{identifier}", id.prefix()))
+        .await;
+    }
+    if let (Self::Sqlx(catalog), Dataset::Sqlx(id)) = (&self, id) {
       return catalog
         .get(id, &format!("{}{identifier}", id.prefix()))
         .await;
@@ -155,6 +172,9 @@ impl DataSource {
     if let (Self::Turso(catalog), Dataset::Turso(id)) = (&self, id) {
       return catalog.search(id, &text, offset, PAGE_SIZE).await;
     }
+    if let (Self::Sqlx(catalog), Dataset::Sqlx(id)) = (&self, id) {
+      return catalog.search(id, &text, offset, PAGE_SIZE).await;
+    }
     tokio::task::spawn_blocking(move || match (self, id) {
       (Self::Tantivy(catalog), Dataset::Tantivy(id)) => {
         catalog.collection(id)?.search(&text, offset, PAGE_SIZE)
@@ -178,6 +198,7 @@ enum BackendKind {
   SurrealKv,
   RocksDb,
   Turso,
+  Sqlx,
 }
 
 struct RecordsTable {
@@ -718,6 +739,11 @@ pub struct DatabaseView {
   turso_pages: Vec<Entity<CollectionPage>>,
   turso_error: Option<String>,
   turso_initializing: bool,
+  sqlx_store: Arc<OnceCell<Arc<SqlxCatalog>>>,
+  sqlx: Option<Arc<SqlxCatalog>>,
+  sqlx_pages: Vec<Entity<CollectionPage>>,
+  sqlx_error: Option<String>,
+  sqlx_initializing: bool,
 }
 
 impl DatabaseView {
@@ -726,6 +752,7 @@ impl DatabaseView {
     kv_store: Arc<OnceCell<Arc<KvCatalog>>>,
     rocks_store: Arc<OnceCell<Arc<RocksCatalog>>>,
     turso_store: Arc<OnceCell<Arc<TursoCatalog>>>,
+    sqlx_store: Arc<OnceCell<Arc<SqlxCatalog>>>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
@@ -746,6 +773,10 @@ impl DatabaseView {
     let turso_pages = KvCollectionId::ALL
       .into_iter()
       .map(|id| cx.new(|cx| CollectionPage::new(Dataset::Turso(id), runtime.clone(), window, cx)))
+      .collect();
+    let sqlx_pages = KvCollectionId::ALL
+      .into_iter()
+      .map(|id| cx.new(|cx| CollectionPage::new(Dataset::Sqlx(id), runtime.clone(), window, cx)))
       .collect();
     let mut view = Self {
       runtime,
@@ -768,11 +799,17 @@ impl DatabaseView {
       turso_pages,
       turso_error: None,
       turso_initializing: false,
+      sqlx_store,
+      sqlx: None,
+      sqlx_pages,
+      sqlx_error: None,
+      sqlx_initializing: false,
     };
     view.initialize(cx);
     view.initialize_surreal(cx);
     view.initialize_rocks(cx);
     view.initialize_turso(cx);
+    view.initialize_sqlx(cx);
     view
   }
 
@@ -992,6 +1029,64 @@ impl DatabaseView {
               });
             }
             view.turso_error = Some(error);
+          }
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+    cx.notify();
+  }
+
+  fn initialize_sqlx(&mut self, cx: &mut Context<Self>) {
+    if self.sqlx_initializing {
+      return;
+    }
+    self.sqlx_initializing = true;
+    self.sqlx_error = None;
+    for page in &self.sqlx_pages {
+      page.update(cx, |page, cx| {
+        page.loading = true;
+        page.error = None;
+        cx.notify();
+      });
+    }
+    let store = self.sqlx_store.clone();
+    let path = std::env::var_os("DATABASE_VIEW_SQLX_PATH")
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sqlx.db"));
+    let task = self.runtime.spawn(async move {
+      store
+        .get_or_try_init(|| async move { SqlxCatalog::open(path).await.map(Arc::new) })
+        .await
+        .cloned()
+    });
+    cx.spawn(async move |view, cx| {
+      let result = match task.await {
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("SQLx / SQLite 初始化任务失败：{error}")),
+      };
+      let _ = view.update(cx, |view, cx| {
+        view.sqlx_initializing = false;
+        match result {
+          Ok(catalog) => {
+            for page in &view.sqlx_pages {
+              page.update(cx, |page, cx| {
+                page.source = Some(DataSource::Sqlx(catalog.clone()));
+                page.search(false, cx);
+              });
+            }
+            view.sqlx = Some(catalog);
+          }
+          Err(error) => {
+            for page in &view.sqlx_pages {
+              page.update(cx, |page, cx| {
+                page.loading = false;
+                page.error = Some(error.clone());
+                cx.notify();
+              });
+            }
+            view.sqlx_error = Some(error);
           }
         }
         cx.notify();
@@ -1335,6 +1430,36 @@ impl Render for DatabaseView {
     for page in &self.turso_pages {
       turso = turso.child(collection_route(page, cx));
     }
+    let sqlx_catalog = self.sqlx.clone();
+    let sqlx_initializing = self.sqlx_initializing;
+    let sqlx_error = self.sqlx_error.clone();
+    let view = cx.weak_entity();
+    let mut sqlx = Route::new()
+      .path("sqlx")
+      .element(move |_, cx| {
+        browser_layout(
+          Outlet::new(),
+          BackendKind::Sqlx,
+          sqlx_initializing,
+          sqlx_error.clone(),
+          view.clone(),
+          cx,
+        )
+      })
+      .child(Route::new().index().element(move |_, cx| {
+        Self::kv_overview(
+          "SQLx / SQLite",
+          "表",
+          sqlx_catalog
+            .as_ref()
+            .map(|catalog| (catalog.path(), catalog.summaries())),
+          Dataset::Sqlx,
+          cx,
+        )
+      }));
+    for page in &self.sqlx_pages {
+      sqlx = sqlx.child(collection_route(page, cx));
+    }
     let mut route = Route::new()
       .path("/")
       .element(|_, cx| database_layout(Outlet::new(), cx))
@@ -1347,6 +1472,7 @@ impl Render for DatabaseView {
       .child(surreal)
       .child(rocks)
       .child(turso)
+      .child(sqlx)
       .child(Route::new().path("{*not_match}").element(|_, _| {
         div()
           .p_6()
@@ -1391,6 +1517,7 @@ fn browser_layout(
     ),
     BackendKind::RocksDb => ("RocksDB", "/rocksdb", "正在打开 RocksDB 并加载本地数据…"),
     BackendKind::Turso => ("Turso", "/turso", "正在打开 Turso 并加载本地数据…"),
+    BackendKind::Sqlx => ("SQLx / SQLite", "/sqlx", "正在打开 SQLite 并加载本地数据…"),
   };
   let mut sidebar = div()
     .flex()
@@ -1423,6 +1550,11 @@ fn browser_layout(
     BackendKind::Turso => {
       for id in KvCollectionId::ALL {
         sidebar = sidebar.child(navigation(Dataset::Turso(id).path(), id.name(), cx).end(false));
+      }
+    }
+    BackendKind::Sqlx => {
+      for id in KvCollectionId::ALL {
+        sidebar = sidebar.child(navigation(Dataset::Sqlx(id).path(), id.name(), cx).end(false));
       }
     }
   }
@@ -1465,6 +1597,7 @@ fn browser_layout(
                       BackendKind::SurrealKv => view.initialize_surreal(cx),
                       BackendKind::RocksDb => view.initialize_rocks(cx),
                       BackendKind::Turso => view.initialize_turso(cx),
+                      BackendKind::Sqlx => view.initialize_sqlx(cx),
                     });
                   }),
               ),
@@ -1512,6 +1645,11 @@ fn database_layout(outlet: Outlet, cx: &App) -> AnyElement {
           div()
             .w(px(110.))
             .child(navigation("/turso", "Turso", cx).end(false)),
+        )
+        .child(
+          div()
+            .w(px(160.))
+            .child(navigation("/sqlx", "SQLx / SQLite", cx).end(false)),
         ),
     )
     .child(div().flex_1().min_h_0().child(outlet))

@@ -1,12 +1,12 @@
 # 数据库浏览器
 
-使用 Tokio、Tantivy、SurrealKV、RocksDB、Turso、GPUI、GPUI Kit 和 GPUI Router 构建的桌面示例。顶部按数据库切换，每个数据库有独立的概览和数据子页面；切换数据库或子页面会保留各自的搜索条件和页码。
+使用 Tokio、Tantivy、SurrealKV、RocksDB、Turso、SQLx / SQLite、GPUI、GPUI Kit 和 GPUI Router 构建的桌面示例。顶部按数据库切换，每个数据库有独立的概览和数据子页面；切换数据库或子页面会保留各自的搜索条件和页码。
 
 ```sh
 cargo run -p database_view
 ```
 
-四个数据库独立初始化、查询和显示错误；其中一个初始化失败时，其他数据库仍可使用。后台任务负责存储打开、数据扫描及索引查询，避免阻塞界面。
+五个数据库独立初始化、查询和显示错误；其中一个初始化失败时，其他数据库仍可使用。后台任务负责存储打开、数据扫描及索引查询，避免阻塞界面。
 
 ## Tantivy
 
@@ -81,9 +81,23 @@ Turso 使用原生异步接口在 Tokio 后台执行，同一个连接的查询�
 
 当前 nightly 编译器已移除 `core::intrinsics::abort`，Turso 的间接依赖 `branches 0.4.6` 仍在无 `std` 的 nightly 分支引用它；项目显式启用 `branches` 的 `std` 特性，以使用其 `std::process::abort` 实现。
 
+## SQLx / SQLite
+
+入口为 `/sqlx`，与 RocksDB 等数据库同级。通过 SQLx 的 Tokio 异步接口访问内嵌 SQLite，启用 `sqlite-bundled` 将 SQLite 编译进程序，无需额外安装数据库服务。概览显示三个表的记录数和数据库文件位置。
+
+| 子页面 | 地址 | 表 | 键前缀 | 演示数量 |
+| --- | --- | --- | --- | --- |
+| 用户 | `/sqlx/users` | users | `users/` | 36 |
+| 订单 | `/sqlx/orders` | orders | `orders/` | 30 |
+| 配置 | `/sqlx/settings` | settings | `settings/` | 24 |
+
+默认文件为本项目下的 `data/sqlx.db`，可通过 `DATABASE_VIEW_SQLX_PATH` 指定其他文件，自动创建父目录。每个表使用 `record_key TEXT PRIMARY KEY` 和 `document TEXT NOT NULL` 保存键及完整 JSON 对象，与 RocksDB 使用相同的字段和演示数据。启动时在一个事务中创建表并补齐缺失记录，保留已有值；使用 WAL 日志模式，正常退出时等待查询完成并关闭连接池。
+
+列表按键升序分页，每页 15 条；支持键名和值的不区分大小写包含筛选、200ms 防抖、立即筛选、加载、空结果、错误及重试状态。筛选按普通文本处理，支持 Unicode，`%`、`_` 和引号均按字面匹配。当前演示实现一次读取对应键空间中的记录，再在后台匹配和分页，适合小规模演示数据。切换页面保留筛选及页码，支持查看详情和双击跳转，详情按完整键参数化读取。
+
 ## 记录详情
 
-四个数据库下的十二个数据列表都提供“操作 / 查看详情”列。点击“查看详情”或双击记录行，都会跳转到该记录的独立详情路由，展示完整字段及其类型；JSON 对象、数组和未在表格中定义的额外字段也会显示。
+五个数据库下的十五个数据列表都提供“操作 / 查看详情”列。点击“查看详情”或双击记录行，都会跳转到该记录的独立详情路由，展示完整字段及其类型；JSON 对象、数组和未在表格中定义的额外字段也会显示。
 
 | 数据库 | 详情路由 | 示例 |
 | --- | --- | --- |
@@ -91,9 +105,10 @@ Turso 使用原生异步接口在 Tokio 后台执行，同一个连接的查询�
 | SurrealKV | `/surrealkv/{users\|orders\|settings}/{key}` | `/surrealkv/users/0001` |
 | RocksDB | `/rocksdb/{users\|orders\|settings}/{key}` | `/rocksdb/settings/0001` |
 | Turso | `/turso/{users\|orders\|settings}/{key}` | `/turso/users/0001` |
+| SQLx / SQLite | `/sqlx/{users\|orders\|settings}/{key}` | `/sqlx/users/0001` |
 
-Tantivy 通过数值 ID 精确读取文档；SurrealKV、RocksDB 和 Turso 通过对应键空间中的完整键读取值，地址只保留键前缀之后的部分。包含中文、空格、斜杠或其他特殊字符的键名使用百分号编码，读取时还原，不会把相似的键当作同一条记录。
+Tantivy 通过数值 ID 精确读取文档；SurrealKV、RocksDB、Turso 和 SQLx / SQLite 通过对应键空间中的完整键读取值，地址只保留键前缀之后的部分。包含中文、空格、斜杠或其他特殊字符的键名使用百分号编码，读取时还原，不会把相似的键当作同一条记录。
 
 详情读取在后台执行，支持加载、读取错误、记录不存在以及重新加载状态。数据库尚未初始化时等待就绪后读取，初始化失败可使用当前数据库的重试入口。点击“返回列表”或通过路由历史返回后，原列表的筛选条件和页码保持不变；详情页的侧边栏仍高亮所属集合。
 
-共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，RocksDB 存储逻辑位于 `src/rocks_catalog.rs`，Turso 存储逻辑位于 `src/turso_catalog.rs`，路由、列表和记录详情界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。
+共享表格字段及查询结果类型位于 `src/records.rs`；Tantivy 索引逻辑位于 `src/catalog.rs`，SurrealKV 存储逻辑位于 `src/kv_catalog.rs`，RocksDB 存储逻辑位于 `src/rocks_catalog.rs`，Turso 存储逻辑位于 `src/turso_catalog.rs`，SQLx / SQLite 存储逻辑位于 `src/sqlx_catalog.rs`，路由、列表和记录详情界面位于 `src/ui.rs`，运行时和窗口入口位于 `src/main.rs`。
