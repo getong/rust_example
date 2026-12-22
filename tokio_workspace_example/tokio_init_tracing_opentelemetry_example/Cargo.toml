@@ -7,4 +7,4 @@ edition = "2024"
 axum = "0.8.9"
 axum-tracing-opentelemetry = "0.42.1"
 init-tracing-opentelemetry = { version = "0.44.0", features = ["otlp", "tracing_subscriber_ext"] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }

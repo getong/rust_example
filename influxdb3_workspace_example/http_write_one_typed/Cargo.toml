@@ -7,4 +7,4 @@ edition = "2024"
 influx3_lp = "0.1.1"
 influxdb3 = "0.2.5"
 jiff = "1.1.1"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }

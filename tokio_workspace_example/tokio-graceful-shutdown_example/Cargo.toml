@@ -9,5 +9,5 @@ edition = "2024"
 anyhow = "1.0.105"
 env_logger = "0.11.13"
 log = "0.4.35"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-graceful-shutdown = "0.20.0"

@@ -7,4 +7,4 @@ edition = "2024"
 
 [dependencies]
 rand = { version = "0.10.5", features = [] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }

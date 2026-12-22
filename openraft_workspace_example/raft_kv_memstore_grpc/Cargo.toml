@@ -16,7 +16,7 @@ openraft = { version = "0.10.2", default-features = false, features = [
 prost = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tonic = "0.14.11"
 tonic-prost = "0.14.11"
 tracing = "0.1.45"

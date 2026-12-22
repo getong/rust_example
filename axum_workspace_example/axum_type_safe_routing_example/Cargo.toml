@@ -6,7 +6,7 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
-axum-extra = { version = "0.12.6", features = ["typed-routing"] }
+axum-extra = { version = "0.12.7", features = ["typed-routing"] }
 axum-macros = "0.5.1"
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55.0", features = ["full"] }

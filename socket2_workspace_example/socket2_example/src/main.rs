@@ -1,5 +1,3 @@
-#![feature(never_type)]
-
 use std::net::{SocketAddr, TcpListener};
 
 use socket2::{Domain, Socket, Type};

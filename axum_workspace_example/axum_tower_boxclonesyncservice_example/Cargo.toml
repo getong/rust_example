@@ -6,6 +6,6 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1.92"
 axum = "0.8.9"
-axum-extra = "0.12.6"
+axum-extra = "0.12.7"
 tokio = { version = "1.55.0", features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
