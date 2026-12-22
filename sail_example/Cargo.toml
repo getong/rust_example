@@ -1,0 +1,20 @@
+[package]
+name = "sail_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+arrow-array = { version = "60.2.0", features = ["chrono-tz"] }
+arrow-cast = { version = "60.2.0", features = ["prettyprint"] }
+arrow-ipc = "60.2.0"
+clap = { version = "4", features = ["derive", "env"] }
+prost = "0.14"
+prost-types = "0.14"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+uuid = { version = "1", features = ["v7"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"

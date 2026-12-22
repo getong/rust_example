@@ -1,0 +1,5 @@
+{"event_id":"e1","user_id":101,"event_type":"purchase","attributes":{"device":"mobile","source":"search"},"items":[{"product":"Keyboard","quantity":2},{"product":"Mouse","quantity":1}]}
+{"event_id":"e2","user_id":102,"event_type":"purchase","attributes":{"device":"desktop","source":"direct"},"items":[{"product":"Monitor","quantity":1}]}
+{"event_id":"e3","user_id":103,"event_type":"view","attributes":{"device":"mobile","source":"search"},"items":[]}
+{"event_id":"e4","user_id":101,"event_type":"purchase","attributes":{"device":"mobile","source":"email"},"items":[{"product":"Mouse","quantity":3}]}
+{"event_id":"e5","user_id":104,"event_type":"purchase","attributes":{"device":"tablet","source":"direct"},"items":[{"product":"Keyboard","quantity":1},{"product":"Monitor","quantity":2}]}

@@ -1,0 +1,10 @@
+/target/
+/.sail/
+!/data/
+!/data/orders.csv
+!/data/products.csv
+!/data/order_events.jsonl
+!/data/events.jsonl
+!/data/dirty_orders.csv
+!/data/example.sql
+/data/output/

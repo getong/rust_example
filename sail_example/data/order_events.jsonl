@@ -1,0 +1,10 @@
+{"order_id":1,"customer_id":101,"ordered_at":"2026-12-20T09:00:00"}
+{"order_id":2,"customer_id":101,"ordered_at":"2026-12-20T10:30:00"}
+{"order_id":3,"customer_id":102,"ordered_at":"2026-12-20T11:00:00"}
+{"order_id":4,"customer_id":103,"ordered_at":"2026-12-21T08:15:00"}
+{"order_id":5,"customer_id":102,"ordered_at":"2026-12-21T14:00:00"}
+{"order_id":6,"customer_id":101,"ordered_at":"2026-12-21T15:00:00"}
+{"order_id":7,"customer_id":103,"ordered_at":"2026-12-22T09:45:00"}
+{"order_id":8,"customer_id":104,"ordered_at":"2026-12-22T13:00:00"}
+{"order_id":9,"customer_id":104,"ordered_at":"2026-12-22T14:00:00"}
+{"order_id":10,"customer_id":102,"ordered_at":"2026-12-22T16:30:00"}

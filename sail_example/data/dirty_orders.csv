@@ -1,0 +1,10 @@
+order_id,region,quantity,unit_price,status
+1," east ",2,199.00," PAID "
+2,West,unknown,89.00,paid
+3,South,-1,1299.00,paid
+4,,1,199.00,paid
+5,North,5,89.00,paid
+6,East,1,bad_price,paid
+7,West,3,199.00,pending
+8,South,2,1299.00,paid
+9,East,,89.00,paid

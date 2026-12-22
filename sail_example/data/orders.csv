@@ -1,0 +1,11 @@
+order_id,region,product,quantity,unit_price,status
+1,East,Keyboard,2,199.00,paid
+2,East,Mouse,3,89.00,paid
+3,West,Monitor,1,1299.00,paid
+4,South,Keyboard,1,199.00,paid
+5,West,Mouse,2,89.00,paid
+6,East,Monitor,1,1299.00,cancelled
+7,South,Monitor,2,1299.00,paid
+8,North,Mouse,5,89.00,paid
+9,North,Keyboard,1,199.00,pending
+10,West,Keyboard,3,199.00,paid
