@@ -1,18 +1,15 @@
 use std::{env, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
+use debezium_rdkafka_example::{event, ordering, sink::RedisSink};
 use rdkafka::{
   Message, Offset, TopicPartitionList,
   config::ClientConfig,
   consumer::{CommitMode, Consumer, StreamConsumer},
 };
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
-
-mod event;
-
-use event::Change;
 
 struct Config {
   brokers: String,
@@ -34,40 +31,6 @@ impl Config {
   }
 }
 
-async fn apply_change(
-  connection: &mut ConnectionManager,
-  change: &Change,
-  prefix: &str,
-) -> Result<()> {
-  let command = match change {
-    Change::Upsert(user) => {
-      let mut command = redis::cmd("SET");
-      command
-        .arg(format!("{prefix}{}", user.id))
-        .arg(serde_json::to_string(user).context("serialize user")?);
-      command
-    }
-    Change::Delete(id) => {
-      let mut command = redis::cmd("DEL");
-      command.arg(format!("{prefix}{id}"));
-      command
-    }
-    Change::Tombstone => return Ok(()),
-  };
-
-  for attempt in 1 ..= 5 {
-    match command.query_async::<()>(connection).await {
-      Ok(()) => return Ok(()),
-      Err(error) if attempt < 5 => {
-        warn!(attempt, %error, "Redis write failed; retrying current event");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-      }
-      Err(error) => return Err(error).context("Redis write failed after 5 attempts"),
-    }
-  }
-  bail!("Redis retry loop ended unexpectedly")
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
   tracing_subscriber::fmt()
@@ -83,12 +46,21 @@ async fn main() -> Result<()> {
       .set("auto.offset.reset", "earliest")
       .set("enable.auto.commit", "false")
       .set("enable.auto.offset.store", "false")
+      .set("allow.auto.create.topics", "false")
       .set("max.poll.interval.ms", "300000")
       .set("session.timeout.ms", "10000")
       .set("socket.timeout.ms", "10000")
       .create()
       .context("create Kafka consumer")?,
   );
+  let metadata_consumer = Arc::clone(&consumer);
+  let metadata_topic = config.topic.clone();
+  tokio::task::spawn_blocking(move || {
+    ordering::validate_topic(&metadata_consumer, &metadata_topic)
+  })
+  .await
+  .context("join Kafka metadata task")?
+  .context("validate single-partition CDC ordering")?;
   consumer
     .subscribe(&[&config.topic])
     .context("subscribe to CDC topic")?;
@@ -98,9 +70,10 @@ async fn main() -> Result<()> {
     .set_connection_timeout(Some(Duration::from_secs(3)))
     .set_response_timeout(Some(Duration::from_secs(3)))
     .set_number_of_retries(2);
-  let mut connection = ConnectionManager::new_with_config(redis_client, connection_config)
+  let connection = ConnectionManager::new_with_config(redis_client, connection_config)
     .await
     .context("connect to Redis")?;
+  let mut sink = RedisSink::new(connection, config.key_prefix, &config.topic);
 
   info!(brokers = %config.brokers, topic = %config.topic, group = %config.group, "CDC consumer started");
   let shutdown = tokio::signal::ctrl_c();
@@ -116,6 +89,11 @@ async fn main() -> Result<()> {
         result = consumer.recv() => result.context("receive Kafka message")?.detach(),
     };
 
+    ensure!(
+      message.partition() == 0,
+      "ordered CDC cannot process partition {}; keep the topic at one partition",
+      message.partition()
+    );
     let change = event::decode(message.payload(), message.key()).with_context(|| {
       format!(
         "decode event at {}[{}] offset {}",
@@ -124,21 +102,36 @@ async fn main() -> Result<()> {
         message.offset()
       )
     })?;
-    apply_change(&mut connection, &change, &config.key_prefix).await?;
+    let applied = sink
+      .apply(&change, message.offset())
+      .await
+      .with_context(|| {
+        format!(
+          "apply CDC event at {}[0] offset {}",
+          message.topic(),
+          message.offset()
+        )
+      })?;
 
     info!(
       topic = message.topic(),
       partition = message.partition(),
       offset = message.offset(),
       operation = change.operation(),
-      "Applied CDC event"
+      applied,
+      "Processed CDC event"
     );
 
     let mut offsets = TopicPartitionList::new();
     offsets.add_partition_offset(
       message.topic(),
       message.partition(),
-      Offset::Offset(message.offset() + 1),
+      Offset::Offset(
+        message
+          .offset()
+          .checked_add(1)
+          .context("Kafka offset overflow")?,
+      ),
     )?;
     let commit_consumer = Arc::clone(&consumer);
     tokio::task::spawn_blocking(move || commit_consumer.commit(&offsets, CommitMode::Sync))

@@ -1,6 +1,11 @@
 {
   "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
   "tasks.max": "1",
+  "topic.creation.default.partitions": "1",
+  "topic.creation.default.replication.factor": "1",
+  "producer.override.enable.idempotence": "true",
+  "producer.override.max.in.flight.requests.per.connection": "1",
+  "producer.override.acks": "all",
   "database.hostname": "postgres",
   "database.port": "5432",
   "database.user": "debezium",

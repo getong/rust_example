@@ -39,8 +39,11 @@ PASS user:900001 => (deleted)
 | `docker/postgres/init.sql` | 建表、种子数据、复制用户、publication |
 | `docker/connect/postgres.json` | PostgreSQL CDC 连接器配置 |
 | `src/event.rs` | 解析快照、增删改、tombstone；解析单元测试 |
-| `src/main.rs` | Kafka 消费、Redis 写入与重试、手动提交 offset |
-| `examples/cdc_demo.rs` | Rust 业务端示例：参数化 SQL 增删改，等待并核对 Redis 同步结果 |
+| `src/main.rs` | 单分区顺序消费、Redis 应用后手动提交 offset |
+| `src/ordering.rs` | 校验 CDC topic 必须只有 partition 0 |
+| `src/sink.rs`、`src/apply_change.lua` | 原子更新用户缓存和应用位点，防止旧事件覆盖新值 |
+| `tests/redis_sink.rs` | Redis CRUD、重放、并发过期写入与大 offset 的集成测试 |
+| `examples/cdc_demo.rs` | CRUD、连续更新、主键变更及 Kafka 事件顺序的完整链路验证 |
 | `scripts/up.sh` | 启动服务并注册连接器，支持 `--infra-only`、`--reset` |
 | `scripts/register-connector.sh` | 单独注册或更新连接器并等待 RUNNING |
 | `scripts/smoke-test.sh` | 验证快照、INSERT、UPDATE、DELETE 的完整链路 |
@@ -82,7 +85,7 @@ bash scripts/up.sh
 cargo run -p debezium_rdkafka_example --example cdc_demo
 ```
 
-示例使用数据库生成的用户 ID 和唯一邮箱，可重复执行，也不依赖 Alice 等种子数据。它依次验证 INSERT、UPDATE、DELETE，按 JSON 内容比较 Redis 中的值，并在成功后删除测试行。验证失败会以非零状态退出，并尝试从 PostgreSQL 清理本次创建的用户；CDC 链路恢复后会继续同步清理产生的 DELETE。强制终止进程时无法保证清理，日志会打印测试用户 ID。
+示例使用数据库生成的用户 ID 和唯一邮箱，可重复执行，也不依赖 Alice 等种子数据。它验证 INSERT、UPDATE、SELECT / GET 结果一致、单个事务内连续 32 次更新、DELETE 后以相同主键重新 INSERT，以及主键 UPDATE 后旧 Redis key 删除、新 key 创建。另用独立 Kafka 审计消费者从测试前的末尾 offset 开始读取，逐项比较全部 39 个行事件与 PostgreSQL 写入序列，忽略 tombstone；不修改业务消费组位点。测试成功后删除测试行；失败时尝试按主键和唯一邮箱清理，包括主键已经改变的情况。
 
 输出示意（ID 和邮箱每次不同）：
 
@@ -90,8 +93,15 @@ cargo run -p debezium_rdkafka_example --example cdc_demo
 Created demo user id=3; observing Redis key user:3
 PASS INSERT: user:3 => {"email":"cdc-demo-...@example.com","id":3,"name":"Rust CDC Demo"}
 PASS UPDATE: user:3 => {"email":"updated-cdc-demo-...@example.com","id":3,"name":"Rust CDC Updated"}
+PASS READ (PostgreSQL SELECT / Redis GET): user:3 => ...
+PASS 32 UPDATES IN ONE TRANSACTION: user:3 => ...
 PASS DELETE: user:3 => (deleted)
-CDC demo passed: PostgreSQL INSERT / UPDATE / DELETE reached Redis.
+PASS REINSERT SAME PRIMARY KEY: user:3 => ...
+PASS PRIMARY KEY UPDATE: OLD KEY DELETED: user:3 => (deleted)
+PASS PRIMARY KEY UPDATE: NEW KEY CREATED: user:4 => ...
+PASS FINAL DELETE: user:4 => (deleted)
+PASS ORDER: all 39 row events match PostgreSQL write order
+CDC demo passed: CRUD, rapid updates, primary key changes and Kafka event order verified.
 ```
 
 可通过环境变量指定地址和等待时限，默认连接本示例的宿主机映射端口；此例子不会自动加载 `.env`：
@@ -102,7 +112,13 @@ REDIS_URL=redis://127.0.0.1:16379/ CDC_WAIT_TIMEOUT_SECS=30 \
   cargo run -p debezium_rdkafka_example --example cdc_demo
 ```
 
-如果消费者设置了 `REDIS_KEY_PREFIX`，本例子也应设置相同前缀。无需 Rust 编译环境时，仍可使用现有脚本：`bash scripts/smoke-test.sh`。
+如果消费者设置了 `REDIS_KEY_PREFIX`，本例子也应设置相同前缀。Kafka 审计消费者默认连接 `127.0.0.1:19092` 的 `cdc.public.users`，可通过 `KAFKA_BROKERS` / `KAFKA_TOPIC` 调整。无需 Rust 编译环境时，仍可使用现有脚本：`bash scripts/smoke-test.sh`。
+
+单独验证 Redis 原子应用与旧消息保护（需要 Redis，使用独立临时 key 并自动清理）：
+
+```bash
+cargo test -p debezium_rdkafka_example --test redis_sink -- --ignored
+```
 
 ## 手动操作
 
@@ -178,13 +194,19 @@ Kafka key / value 都使用关闭 schema 的 JSON converter，没有启用 unwra
 | --- | --- |
 | `r` / `c` / `u` | 将 `after` 序列化为 JSON，执行 `SET user:{id} ...` |
 | `d` | 从 `before.id` 或 Kafka key 读取主键，执行 `DEL user:{id}` |
-| Kafka null value（tombstone） | 无需写 Redis，提交 offset |
+| Kafka null value（tombstone） | 不修改用户 key，仅推进 Redis 应用位点，再提交 Kafka offset |
 
-消费者关闭自动提交和自动 offset 存储，按接收顺序处理。Redis 写成功后才同步提交该消息的 offset；提交调用通过 `spawn_blocking` 执行。Redis 连接有超时与自动重连，写入失败最多重试 5 次，最终失败或事件解析失败时进程退出，不继续提交后续消息。Docker 会在进程失败时重启；遇到无法解析的事件，需要修复数据或代码后继续。
+SQL `SELECT` 是读取，不产生 CDC 变更事件；Redis 端对应 `GET user:{id}`。Debezium 的 `r` 表示初始快照读取，不是每次执行 SQL SELECT。同步存在异步延迟，示例会等待 Redis 内容与 PostgreSQL 查询结果一致。
 
-这是 **at-least-once** 示例：Redis 写成功、Kafka offset 提交前崩溃，会重放同一事件；SET / DEL 为幂等操作。Kafka、PostgreSQL 和 Redis 使用持久数据卷，Redis AOF 配置 `appendfsync always` 方便演示恢复，但两个系统之间没有分布式事务，也不提供跨多行事务的原子同步。
+连接器仅运行一个任务，显式启用生产者幂等写入、`acks=all` 和 `max.in.flight.requests.per.connection=1`。注册脚本预建并检查 topic 只有一个分区；Rust 启动时再次校验，并拒绝处理其他分区。顺序按 PostgreSQL 逻辑复制流中的事务提交及行事件顺序定义，不按并发客户端发出 SQL 的时间定义。
 
-示例仅维护这一个表的最终状态，不同步 TRUNCATE（连接器跳过 `t`），也不实现 DDL 演进。请保持 topic 的分区数不变；改变分区数可能打乱同一主键历史事件的处理顺序。若 Redis 数据丢失而消费组 offset 仍保留，仅重启消费者不会重建缓存，需要单独规划全量快照 / 重放及缓存重建流程。
+消费者关闭自动提交和自动 offset 存储，逐条等待“Redis 应用 → 同步提交 Kafka offset”完成后才取下一条，不并行应用事件。Lua 脚本将 SET / DEL 与应用位点更新放在同一次原子执行中，位点 key 为 `user:__cdc:cdc.public.users:0`（受前缀和 topic 配置影响）。已经应用或更旧的 offset 不再修改缓存，防止提交失败重放、重试或消费者交接期间的旧请求覆盖新状态。offset 使用固定 20 位十进制字符串比较，避免 Lua 浮点数在大整数上丢失精度。
+
+Redis 连接有超时与自动重连，写入失败最多重试 5 次，最终失败或事件解析失败时进程退出，不继续提交后续消息。Docker 会在进程失败时重启；遇到无法解析的事件，需要修复数据或代码后继续。
+
+Kafka 消费仍为 **at-least-once**：Redis 写成功、Kafka offset 提交前崩溃，会重新读取同一事件；Redis 应用位点使重复事件不再改写用户 key。Kafka、PostgreSQL 和 Redis 使用持久数据卷，Redis AOF 配置 `appendfsync always` 方便演示恢复，但两个系统之间没有分布式事务，也不提供跨多行事务的原子同步。
+
+示例仅维护这一个表的最终状态，不同步 TRUNCATE（连接器跳过 `t`），也不实现 DDL 演进。请保持 topic 为一个分区，并保留用户缓存与 Redis 应用位点的一致性，不要单独删除其中一项。若 Redis 数据丢失而消费组 offset 仍保留，仅重启消费者不会重建缓存；若删除重建 Kafka topic，也不能沿用旧 Redis 应用位点。本地示例需要整体重建时使用 `bash scripts/up.sh --reset`，它会清除本项目所有数据并重新快照。
 
 这里的账号和明文协议仅用于本地示例。
 

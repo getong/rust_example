@@ -26,7 +26,15 @@ case "$1" in
     fi
     ;;
   exec)
-    if [[ "$*" == *connectors/postgres-users/config* ]]; then
+    if [[ "$*" == *kafka-topics.sh* ]]; then
+      if [[ "$*" == *--describe* ]]; then
+        partitions=1
+        if [[ "$CDC_TEST_CASE" == multiple-partitions ]]; then
+          partitions=2
+        fi
+        printf 'Topic: cdc.public.users PartitionCount: %s ReplicationFactor: 1\n' "$partitions"
+      fi
+    elif [[ "$*" == *connectors/postgres-users/config* ]]; then
       printf '{}\n'
     elif [[ "$CDC_TEST_CASE" == connector-failed ]]; then
       printf '{"connector":{"state":"RUNNING"},"tasks":[{"state":"FAILED"}]}\n'
@@ -93,6 +101,13 @@ run_case() {
         exit 1
       fi
     fi
+    if [[ "$scenario" == multiple-partitions ]]; then
+      grep -q 'exactly one partition' "$output"
+      if grep -q -- --build "$calls" || grep -q 'connectors/postgres-users/config' "$calls"; then
+        printf 'FAIL multiple-partitions: registered the connector or built the consumer\n' >&2
+        exit 1
+      fi
+    fi
   elif [[ "$scenario" == infra-only || "$scenario" == reset-infra* ]]; then
     grep -q 'All 4 required services are running' "$output"
     if grep -q -- --build "$calls"; then
@@ -121,3 +136,4 @@ run_case reset-infra-reversed 0 --infra-only --reset
 run_case reset-failed 18 --reset
 run_case invalid-option 1 --unknown
 run_case invalid-after-reset 1 --reset --unknown
+run_case multiple-partitions 1
