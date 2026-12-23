@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-chrono = "0.4.45"
-clap = "4.6.9"
-env_logger = "0.11.12"
+chrono = "0.4.46"
+clap = "4.6.10"
+env_logger = "0.11.13"
 futures = "0.3.34"
 log = "0.4.35"
-rand = "0.10.4"
+rand = "0.10.5"
 rdkafka = "0.40.0"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
