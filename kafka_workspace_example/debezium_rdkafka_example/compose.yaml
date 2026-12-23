@@ -63,7 +63,7 @@ services:
       start_period: 20s
 
   connect:
-    image: quay.io/debezium/connect:3.3.2.Final
+    image: quay.io/debezium/connect:3.8.0.Final
     environment:
       BOOTSTRAP_SERVERS: kafka:9092
       GROUP_ID: cdc-connect

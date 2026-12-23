@@ -4,6 +4,8 @@
 
 首次启动会同步已有数据，后续同步 INSERT、UPDATE、DELETE。全套服务均可运行在 Docker 内，也可以只在宿主机运行 Rust 消费者。
 
+同步方向固定为 **PostgreSQL → Debezium → Kafka → Rust → Redis**。PostgreSQL 是数据源，Redis 保存用户缓存；直接修改 Redis 不会写回 PostgreSQL。后续同一用户的 PostgreSQL UPDATE 事件会重新生成该用户的 Redis 缓存，DELETE 事件会删除缓存。
+
 ## 一键运行
 
 需要 Docker Engine / Docker Desktop、Docker Compose v2+ 和 `jq`。首次启动会下载镜像并编译 Rust，建议给 Docker 分配至少 4 GB 内存。
@@ -59,6 +61,8 @@ PASS user:900001 => (deleted)
 ## Rust 业务端使用例子
 
 `examples/cdc_demo.rs` 配合现有消费者运行，通过 `tokio-postgres` 写 PostgreSQL，再轮询 Redis 验证真实 CDC 结果。示例只向 PostgreSQL 写数据，Redis 的变化由现有 Kafka 消费者完成。
+
+这里的 PostgreSQL INSERT / UPDATE / DELETE 是业务端生成源数据变更的测试操作，Redis GET 只用于核对同步结果。消费者 `src/main.rs` 仅连接 Kafka 和 Redis；`tokio-postgres` 放在 `[dev-dependencies]` 中供测试例子使用，没有实现 Redis → PostgreSQL 的同步。
 
 ```bash
 bash scripts/up.sh
