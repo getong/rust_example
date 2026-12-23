@@ -5,5 +5,5 @@ resolver = "3"
 members = [
   "kafka_example",
   "rdkafka_example",
-  "confluent_kafka_example",
+  "confluent_kafka_example", "debezium_rdkafka_example",
 ]
