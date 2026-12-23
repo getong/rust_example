@@ -1,0 +1,9 @@
+[package]
+name = "vrl_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+vrl = { version = "0.41.0", default-features = false, features = ["stdlib-base"] }

@@ -1,0 +1,27 @@
+services:
+  vector:
+    image: timberio/vector:0.64.0-alpine
+    restart: unless-stopped
+    command: ["--config", "/etc/vector/vector.yaml"]
+    ports:
+      - "127.0.0.1:8687:8686"
+    volumes:
+      - ./vector/vector.yaml:/etc/vector/vector.yaml:ro
+      - ./vrl:/etc/vector/vrl:ro
+      - ../vector_tracing/output:/var/log/upstream:ro
+      - ./output:/var/log/vector
+      - vector-data:/var/lib/vector
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8686/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  vector-data:

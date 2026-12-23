@@ -1,0 +1,38 @@
+.level = downcase(string!(.level))
+.message = string!(.message)
+if !is_timestamp(.timestamp) {
+  .timestamp = parse_timestamp!(string!(.timestamp), format: "%+")
+}
+
+.service = string(.service) ?? "vector_tracing"
+.environment = string(.environment) ?? "local"
+.processed_by = "vrl"
+.is_error = .level == "error"
+
+if exists(.span.request_id) {
+  .request_id = .span.request_id
+}
+if exists(.span."http.method") {
+  .http_method = .span."http.method"
+}
+if exists(.span."http.path") {
+  .http_path = .span."http.path"
+}
+
+if exists(.status_code) {
+  status = to_int!(.status_code)
+  assert!(status >= 100 && status <= 599, "status_code must be between 100 and 599")
+  .status_code = status
+  .status_class = if status >= 500 {
+    "server_error"
+  } else if status >= 400 {
+    "client_error"
+  } else if status >= 300 {
+    "redirection"
+  } else if status >= 200 {
+    "success"
+  } else {
+    "informational"
+  }
+  .is_error = .is_error || status >= 500
+}

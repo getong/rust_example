@@ -1,0 +1,4 @@
+{"timestamp":"2026-12-23T09:00:00Z","level":"INFO","message":"application started","service":"vector_tracing","collector":"vector","source_type":"file","version":"0.1.0"}
+{"timestamp":"2026-12-23T09:00:01Z","level":"INFO","message":"request completed","status_code":"200","service":"vector_tracing","environment":"local","collector":"vector","span":{"name":"request","request_id":1,"http.method":"GET","http.path":"/demo"},"spans":[{"name":"vector_demo","service":"vector_tracing"},{"name":"request","request_id":1}]}
+{"timestamp":"2026-12-23T09:00:02Z","level":"ERROR","message":"simulated upstream failure","error_code":"DEMO_ERROR","service":"vector_tracing","collector":"vector","span":{"name":"request","request_id":4}}
+{"timestamp":"2026-12-23T09:00:03Z","level":"INFO","message":"request completed","status_code":500,"service":"vector_tracing","collector":"vector","span":{"name":"request","request_id":4,"http.method":"GET","http.path":"/demo"}}

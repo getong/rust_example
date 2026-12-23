@@ -1,0 +1,100 @@
+data_dir: /var/lib/vector
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  vector_events:
+    type: file
+    include:
+      - /var/log/upstream/events-*.json
+    read_from: beginning
+
+transforms:
+  decode_event:
+    type: remap
+    inputs: [vector_events]
+    drop_on_error: true
+    drop_on_abort: true
+    reroute_dropped: true
+    source: |
+      . = object!(parse_json!(.message))
+  normalize:
+    type: remap
+    inputs: [decode_event]
+    drop_on_error: true
+    drop_on_abort: true
+    reroute_dropped: true
+    file: /etc/vector/vrl/normalize.vrl
+
+sinks:
+  console:
+    type: console
+    inputs: [normalize]
+    target: stdout
+    encoding:
+      codec: json
+  archive:
+    type: file
+    inputs: [normalize]
+    path: /var/log/vector/normalized-%Y-%m-%d.json
+    encoding:
+      codec: json
+  rejected:
+    type: file
+    inputs: [decode_event.dropped, normalize.dropped]
+    path: /var/log/vector/rejected-%Y-%m-%d.json
+    encoding:
+      codec: json
+
+tests:
+  - name: vector_archive_is_normalized
+    inputs:
+      - insert_at: decode_event
+        type: log
+        log_fields:
+          message: '{"timestamp":"2026-12-23T09:00:00Z","level":"INFO","message":"request completed","status_code":"500","service":"vector_tracing","collector":"vector","span":{"request_id":4,"http.method":"GET","http.path":"/demo"},"spans":[{"service":"vector_tracing"}]}'
+    outputs:
+      - extract_from: normalize
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.level, "info")
+              assert_eq!(.status_code, 500)
+              assert_eq!(.status_class, "server_error")
+              assert_eq!(.request_id, 4)
+              assert_eq!(.http_method, "GET")
+              assert_eq!(.http_path, "/demo")
+              assert_eq!(.service, "vector_tracing")
+              assert_eq!(.collector, "vector")
+              assert_eq!(.processed_by, "vrl")
+              assert_eq!(.spans[0].service, "vector_tracing")
+              assert_eq!(.is_error, true)
+              assert!(is_timestamp(.timestamp))
+  - name: malformed_json_is_rejected
+    inputs:
+      - insert_at: decode_event
+        type: log
+        log_fields:
+          message: not-json
+    no_outputs_from: [normalize]
+    outputs:
+      - extract_from: decode_event.dropped
+        conditions:
+          - type: vrl
+            source: 'assert_eq!(.message, "not-json")'
+  - name: invalid_timestamp_is_rejected
+    inputs:
+      - insert_at: normalize
+        type: log
+        log_fields:
+          timestamp: not-a-timestamp
+          level: INFO
+          message: bad timestamp
+    no_outputs_from: [normalize]
+    outputs:
+      - extract_from: normalize.dropped
+        conditions:
+          - type: vrl
+            source: 'assert_eq!(.timestamp, "not-a-timestamp")'
