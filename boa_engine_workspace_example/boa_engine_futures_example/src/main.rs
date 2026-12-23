@@ -1,135 +1,64 @@
 use std::{
-  cell::{Cell, RefCell},
-  collections::VecDeque,
+  cell::RefCell,
   rc::Rc,
   time::{Duration, Instant},
 };
 
 use boa_engine::{
+  Context, JsArgs, JsResult, JsValue, Source,
   context::ContextBuilder,
-  job::{FutureJob, JobQueue, NativeJob},
+  job::{Job, JobExecutor, SimpleJobExecutor},
   js_string,
   native_function::NativeFunction,
   property::Attribute,
-  Context, JsArgs, JsResult, JsValue, Source,
 };
 use boa_runtime::Console;
-use futures_util::{stream::FuturesUnordered, Future};
-use smol::{future, stream::StreamExt, LocalExecutor};
+use smol::{LocalExecutor, future};
 
 /// An event queue that also drives futures to completion.
-struct Queue<'a> {
-  executor: LocalExecutor<'a>,
-  futures: RefCell<FuturesUnordered<FutureJob>>,
-  jobs: RefCell<VecDeque<NativeJob>>,
+struct Queue {
+  executor: LocalExecutor<'static>,
+  jobs: Rc<SimpleJobExecutor>,
 }
 
-impl<'a> Queue<'a> {
-  fn new(executor: LocalExecutor<'a>) -> Self {
+impl Queue {
+  fn new(executor: LocalExecutor<'static>) -> Self {
     Self {
       executor,
-      futures: RefCell::default(),
-      jobs: RefCell::default(),
+      jobs: Rc::new(SimpleJobExecutor::new()),
     }
   }
 }
 
-impl JobQueue for Queue<'_> {
-  fn enqueue_promise_job(&self, job: NativeJob, _context: &mut Context) {
-    self.jobs.borrow_mut().push_back(job);
+impl JobExecutor for Queue {
+  fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
+    Rc::clone(&self.jobs).enqueue_job(job, context);
   }
 
-  fn enqueue_future_job(&self, future: FutureJob, _context: &mut Context) {
-    self.futures.borrow().push(future);
+  fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+    future::block_on(self.run_jobs_async(&RefCell::new(context)))
   }
 
-  fn run_jobs(&self, context: &mut Context) {
-    // Early return in case there were no jobs scheduled.
-    if self.jobs.borrow().is_empty() && self.futures.borrow().is_empty() {
-      return;
-    }
-
-    let context = RefCell::new(context);
-
-    future::block_on(self.executor.run(async move {
-      // Used to sync the finalization of both tasks
-      let finished = Cell::new(0b00u8);
-
-      let fut_queue = async {
-        loop {
-          if self.futures.borrow().is_empty() {
-            finished.set(finished.get() | 0b01);
-            if finished.get() >= 0b11 {
-              // All possible futures and jobs were completed. Exit.
-              return;
-            }
-            // All possible jobs were completed, but `jqueue` could have
-            // pending jobs. Yield to the executor to try to progress on
-            // `jqueue` until we have more pending futures.
-            future::yield_now().await;
-            continue;
-          }
-          finished.set(finished.get() & 0b10);
-
-          // Blocks on all the enqueued futures, driving them all to completion.
-          let futures = &mut std::mem::take(&mut *self.futures.borrow_mut());
-          while let Some(job) = futures.next().await {
-            // Important to schedule the returned `job` into the job queue, since that's
-            // what allows updating the `Promise` seen by ECMAScript for when the future
-            // completes.
-            self.enqueue_promise_job(job, &mut context.borrow_mut());
-          }
-        }
-      };
-
-      let job_queue = async {
-        loop {
-          if self.jobs.borrow().is_empty() {
-            finished.set(finished.get() | 0b10);
-            if finished.get() >= 0b11 {
-              // All possible futures and jobs were completed. Exit.
-              return;
-            }
-            // All possible jobs were completed, but `fqueue` could have
-            // pending futures. Yield to the executor to try to progress on
-            // `fqueue` until we have more pending jobs.
-            future::yield_now().await;
-            continue;
-          };
-          finished.set(finished.get() & 0b01);
-
-          let jobs = std::mem::take(&mut *self.jobs.borrow_mut());
-          for job in jobs {
-            if let Err(e) = job.call(&mut context.borrow_mut()) {
-              eprintln!("Uncaught {e}");
-            }
-            future::yield_now().await;
-          }
-        }
-      };
-
-      // Wait for both queues to complete
-      future::zip(fut_queue, job_queue).await;
-    }));
+  async fn run_jobs_async(self: Rc<Self>, context: &RefCell<&mut Context>) -> JsResult<()> {
+    self
+      .executor
+      .run(Rc::clone(&self.jobs).run_jobs_async(context))
+      .await
   }
 }
 
-// Example async code. Note that the returned future must be 'static.
-fn delay(
+// Example async code.
+async fn delay(
   _this: &JsValue,
   args: &[JsValue],
-  context: &mut Context,
-) -> impl Future<Output = JsResult<JsValue>> {
-  let millis = args.get_or_undefined(0).to_u32(context);
-
-  async move {
-    let millis = millis?;
-    println!("Delaying for {millis} milliseconds ...");
-    let now = Instant::now();
-    smol::Timer::after(Duration::from_millis(u64::from(millis))).await;
-    let elapsed = now.elapsed().as_secs_f64();
-    Ok(elapsed.into())
-  }
+  context: &RefCell<&mut Context>,
+) -> JsResult<JsValue> {
+  let millis = args.get_or_undefined(0).to_u32(&mut context.borrow_mut())?;
+  println!("Delaying for {millis} milliseconds ...");
+  let now = Instant::now();
+  smol::Timer::after(Duration::from_millis(u64::from(millis))).await;
+  let elapsed = now.elapsed().as_secs_f64();
+  Ok(elapsed.into())
 }
 
 /// Adds the custom runtime to the context.
@@ -142,22 +71,15 @@ fn add_runtime(context: &mut Context) {
 
   // Then, bind the defined async function to the ECMAScript function "delay".
   context
-    .register_global_builtin_callable(
-      js_string!("delay").into(),
-      1,
-      NativeFunction::from_async_fn(delay),
-    )
+    .register_global_builtin_callable(js_string!("delay"), 1, NativeFunction::from_async_fn(delay))
     .expect("the delay builtin shouldn't exist");
 }
 
-fn main() {
+fn main() -> JsResult<()> {
   // Initialize the required executors and the context
   let executor = LocalExecutor::new();
   let queue = Queue::new(executor);
-  let context = &mut ContextBuilder::new()
-    .job_queue(Rc::new(queue))
-    .build()
-    .unwrap();
+  let context = &mut ContextBuilder::new().job_executor(Rc::new(queue)).build()?;
 
   // Then, add a custom runtime.
   add_runtime(context);
@@ -175,10 +97,10 @@ fn main() {
     ";
 
   let now = Instant::now();
-  context.eval(Source::from_bytes(script)).unwrap();
+  context.eval(Source::from_bytes(script))?;
 
   // Important to run this after evaluating, since this is what triggers to run the enqueued jobs.
-  context.run_jobs();
+  context.run_jobs()?;
 
   println!("Total elapsed time: {:?}", now.elapsed());
 
@@ -197,4 +119,5 @@ fn main() {
   // Total elapsed time: 1.002628715s
 
   // The queue concurrently drove several timers to completion!
+  Ok(())
 }
