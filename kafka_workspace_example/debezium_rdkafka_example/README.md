@@ -18,9 +18,9 @@ bash scripts/smoke-test.sh
 
 默认启动五个容器：`postgres`、`redis`、`kafka`、`connect`（Debezium）和 `consumer`（Rust）。消费者属于 Compose 的默认服务，无需额外启用 profile。
 
-启动脚本会等待 PostgreSQL、Redis、Kafka 和 Kafka Connect 就绪，以 PUT 方式注册或更新 `postgres-users` 连接器，等待连接器及任务进入 RUNNING，再构建消费者并统一启动全部 Compose 服务。结束前逐一检查所需容器是否运行及健康；任何阶段失败都会以非零状态退出，并打印容器状态和最近日志。只有显式传入 `--infra-only` 时才跳过启动 Rust 消费者。重复执行不会主动清除已有数据。
+启动脚本会等待 PostgreSQL、Redis、Kafka 和 Kafka Connect 就绪，以 PUT 方式注册或更新 `postgres-users` 连接器，等待连接器及任务进入 RUNNING，再构建消费者并统一启动全部 Compose 服务。结束前逐一检查所需容器是否运行及健康；任何阶段失败都会以非零状态退出，并打印容器状态和最近日志。只有显式传入 `--infra-only` 时才跳过启动 Rust 消费者。普通启动保留已有数据；显式传入 `--reset` 会先删除本 Compose 项目的 PostgreSQL、Kafka、Redis 数据卷再重新初始化。
 
-启动脚本的回归检查可执行 `bash scripts/test-up.sh`，它使用模拟 Docker 命令验证完整启动、基础设施模式、容器缺失 / 退出 / 不健康、构建失败和连接器失败，不访问真实 Docker daemon。
+启动脚本的回归检查可执行 `bash scripts/test-up.sh`，它使用模拟 Docker 命令验证完整启动、基础设施模式、容器缺失 / 退出 / 不健康、构建失败、连接器失败、显式重置与失败处理、参数校验，不访问真实 Docker daemon。
 
 验证脚本依次检查初始快照中的 Alice、插入测试用户、修改测试用户、删除测试用户；每一步等待 Redis 中的结果。它保留 `id=900001` 用于测试，并在成功后删除该行；请在这个示例数据库内运行。
 
@@ -35,13 +35,13 @@ PASS user:900001 => (deleted)
 
 | 文件 | 作用 |
 | --- | --- |
-| `compose.yaml` | PostgreSQL 17、Redis 7.4、Kafka 3.9.1 KRaft、Debezium Connect 3.3.2.Final、Rust 消费者 |
+| `compose.yaml` | PostgreSQL 19.0、Redis 8.12.2、Kafka 4.4.0 KRaft、Debezium Connect 3.8.0.Final、Rust 消费者 |
 | `docker/postgres/init.sql` | 建表、种子数据、复制用户、publication |
 | `docker/connect/postgres.json` | PostgreSQL CDC 连接器配置 |
 | `src/event.rs` | 解析快照、增删改、tombstone；解析单元测试 |
 | `src/main.rs` | Kafka 消费、Redis 写入与重试、手动提交 offset |
 | `examples/cdc_demo.rs` | Rust 业务端示例：参数化 SQL 增删改，等待并核对 Redis 同步结果 |
-| `scripts/up.sh` | 启动服务并注册连接器，支持 `--infra-only` |
+| `scripts/up.sh` | 启动服务并注册连接器，支持 `--infra-only`、`--reset` |
 | `scripts/register-connector.sh` | 单独注册或更新连接器并等待 RUNNING |
 | `scripts/smoke-test.sh` | 验证快照、INSERT、UPDATE、DELETE 的完整链路 |
 | `scripts/test-up.sh` | 无需启动 Docker 的启动脚本回归检查 |
@@ -57,6 +57,19 @@ PASS user:900001 => (deleted)
 | Kafka Connect REST | `localhost:18083` |
 
 端口冲突时复制 `.env.example` 为 `.env` 后修改端口；Compose 会自动读取。Kafka 为容器和宿主机分别配置 advertised listener。
+
+## Docker 镜像升级
+
+PostgreSQL 18+ 官方镜像使用按主版本区分的数据目录；当前 PostgreSQL 19 镜像的 `PGDATA` 为 `/var/lib/postgresql/19/docker`。Compose 将持久卷挂载到 `/var/lib/postgresql`。沿用旧挂载点 `/var/lib/postgresql/data` 会导致新版入口脚本拒绝启动。
+
+本示例不提供 PostgreSQL 17 数据兼容或迁移。升级主版本且旧数据可丢弃时，执行一次重置启动。**这会删除本 Compose 项目的 PostgreSQL、Kafka、Redis 全部数据**，重新创建示例表、Alice / Bob 种子数据和 CDC 快照。同步清空 Kafka 的连接器位点及 Redis 缓存，避免新库沿用旧库的 WAL 位置或缓存。
+
+```bash
+bash scripts/up.sh --reset
+bash scripts/smoke-test.sh
+```
+
+后续直接运行 `bash scripts/up.sh`，保留新数据。需要在宿主机运行消费者时，可组合使用 `bash scripts/up.sh --reset --infra-only`。
 
 ## Rust 业务端使用例子
 

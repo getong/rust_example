@@ -15,6 +15,11 @@ while [[ "${1:-}" == "--project-directory" || "${1:-}" == "-f" ]]; do
 done
 printf '%s\n' "$*" >> "$CDC_TEST_CALLS"
 case "$1" in
+  down)
+    if [[ "$CDC_TEST_CASE" == reset-failed ]]; then
+      exit 18
+    fi
+    ;;
   up)
     if [[ "$CDC_TEST_CASE" == build-failed && "$*" == *--build* ]]; then
       exit 17
@@ -37,7 +42,7 @@ case "$1" in
     jq -nc --arg scenario "$CDC_TEST_CASE" '
       ["postgres", "redis", "kafka", "connect", "consumer"]
       | map({Service: ., State: "running", Health: (if . == "consumer" then "" else "healthy" end)})
-      | if $scenario == "infra-only" or $scenario == "missing-consumer" then map(select(.Service != "consumer"))
+      | if $scenario == "infra-only" or $scenario == "missing-consumer" or ($scenario | startswith("reset-infra")) then map(select(.Service != "consumer"))
         elif $scenario == "missing-connect" then map(select(.Service != "connect"))
         elif $scenario == "exited" then map(if .Service == "consumer" then .State = "exited" else . end)
         elif $scenario == "unhealthy" then map(if .Service == "connect" then .Health = "unhealthy" else . end)
@@ -63,6 +68,18 @@ run_case() {
     printf 'FAIL %s: expected exit %s, got %s\n' "$scenario" "$expected_exit" "$actual_exit" >&2
     exit 1
   fi
+  if [[ "$scenario" == invalid-* ]]; then
+    grep -q 'Usage:' "$output"
+    [[ ! -s "$calls" ]]
+    printf 'PASS %s\n' "$scenario"
+    return
+  fi
+  if [[ "$scenario" == reset* ]]; then
+    [[ "$(head -n 1 "$calls")" == 'down --volumes' ]]
+  elif grep -q '^down ' "$calls"; then
+    printf 'FAIL %s: deleted volumes without --reset\n' "$scenario" >&2
+    exit 1
+  fi
   if [[ "$expected_exit" != 0 ]]; then
     grep -q 'Startup failed' "$output"
     grep -q 'Mock diagnostic logs' "$output"
@@ -70,10 +87,16 @@ run_case() {
       printf 'FAIL %s: falsely reported successful startup\n' "$scenario" >&2
       exit 1
     fi
-  elif [[ "$scenario" == infra-only ]]; then
+    if [[ "$scenario" == reset-failed ]]; then
+      if grep -q '^up ' "$calls"; then
+        printf 'FAIL reset-failed: started services after reset failed\n' >&2
+        exit 1
+      fi
+    fi
+  elif [[ "$scenario" == infra-only || "$scenario" == reset-infra* ]]; then
     grep -q 'All 4 required services are running' "$output"
     if grep -q -- --build "$calls"; then
-      printf 'FAIL infra-only: attempted to build the consumer\n' >&2
+      printf 'FAIL %s: attempted to build the consumer\n' "$scenario" >&2
       exit 1
     fi
   else
@@ -92,3 +115,9 @@ run_case exited 1
 run_case unhealthy 1
 run_case build-failed 17
 run_case connector-failed 1
+run_case reset 0 --reset
+run_case reset-infra 0 --reset --infra-only
+run_case reset-infra-reversed 0 --infra-only --reset
+run_case reset-failed 18 --reset
+run_case invalid-option 1 --unknown
+run_case invalid-after-reset 1 --reset --unknown

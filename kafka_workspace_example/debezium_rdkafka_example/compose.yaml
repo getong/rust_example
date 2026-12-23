@@ -2,7 +2,7 @@ name: debezium-rust-cdc
 
 services:
   postgres:
-    image: postgres:17-bookworm
+    image: postgres:19.0-trixie
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
     environment:
       POSTGRES_DB: app
@@ -11,7 +11,7 @@ services:
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
@@ -20,7 +20,7 @@ services:
       retries: 30
 
   redis:
-    image: redis:7.4-bookworm
+    image: redis:8.12.2-trixie
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
     ports:
       - "127.0.0.1:${REDIS_PORT:-16379}:6379"
@@ -33,7 +33,7 @@ services:
       retries: 20
 
   kafka:
-    image: apache/kafka:3.9.1
+    image: apache/kafka:4.4.0
     ports:
       - "127.0.0.1:${KAFKA_PORT:-19092}:${KAFKA_PORT:-19092}"
     environment:
