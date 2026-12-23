@@ -1,5 +1,5 @@
 // Constants
-pub use std::f64::{consts::PI, INFINITY};
+pub use std::f64::{INFINITY, consts::PI};
 
 use rand::RngExt;
 

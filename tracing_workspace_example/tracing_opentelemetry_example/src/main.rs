@@ -4,7 +4,7 @@ use std::{error::Error, thread, time::Duration};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{self, WithExportConfig};
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use tracing::{event, info_span, span, warn, Level};
+use tracing::{Level, event, info_span, span, warn};
 // use tracing_attributes::instrument;
 use tracing_opentelemetry;
 use tracing_subscriber::prelude::*;

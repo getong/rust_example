@@ -1,0 +1,67 @@
+data_dir: /var/lib/vector
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+
+sources:
+  rust_logs:
+    type: file
+    include:
+      - /var/log/app/app.*.json
+    read_from: beginning
+
+transforms:
+  parse_tracing:
+    type: remap
+    inputs: [rust_logs]
+    drop_on_error: true
+    drop_on_abort: true
+    source: |
+      . = merge(., object!(parse_json!(.message)))
+      .timestamp = parse_timestamp!(.timestamp, format: "%+")
+      .service = "vector_tracing"
+      .environment = "local"
+      .collector = "vector"
+
+sinks:
+  console:
+    type: console
+    inputs: [parse_tracing]
+    target: stdout
+    encoding:
+      codec: json
+  archive:
+    type: file
+    inputs: [parse_tracing]
+    path: /var/log/vector/events-%Y-%m-%d.json
+    encoding:
+      codec: json
+
+tests:
+  - name: tracing_json_preserves_fields_and_spans
+    inputs:
+      - insert_at: parse_tracing
+        type: log
+        log_fields:
+          message: '{"timestamp":"2026-12-23T09:00:00Z","level":"INFO","message":"request completed","status_code":200,"target":"vector_tracing","span":{"name":"request","request_id":1},"spans":[{"name":"demo","service":"vector_tracing"},{"name":"request","request_id":1}]}'
+    outputs:
+      - extract_from: parse_tracing
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.message, "request completed")
+              assert_eq!(.level, "INFO")
+              assert_eq!(.status_code, 200)
+              assert_eq!(.span.request_id, 1)
+              assert_eq!(.spans[0].service, "vector_tracing")
+              assert_eq!(.service, "vector_tracing")
+              assert_eq!(.collector, "vector")
+              assert!(is_timestamp(.timestamp))
+  - name: malformed_json_is_dropped
+    inputs:
+      - insert_at: parse_tracing
+        type: log
+        log_fields:
+          message: not-json
+    no_outputs_from: [parse_tracing]

@@ -12,4 +12,5 @@ members = [
   "tracing_span_example",
   "dynamic_change_config_example",
   "tracing_loki_example",
+  "vector_tracing",
 ]

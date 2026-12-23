@@ -1,9 +1,9 @@
 use std::fmt::Debug;
 
 use reqwest::Client;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use tokio::time::{sleep, Duration};
-use tracing::{info, info_span, trace, Instrument};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::time::{Duration, sleep};
+use tracing::{Instrument, info, info_span, trace};
 
 #[derive(Debug)]
 pub struct HttpClient {
