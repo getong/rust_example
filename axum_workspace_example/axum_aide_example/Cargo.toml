@@ -16,4 +16,4 @@ schemars = { version = "1", features = ["uuid1"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["full"] }
-uuid = { version = "1.29.3", features = ["serde", "v4"] }
+uuid = { version = "1.30.0", features = ["serde", "v4"] }
