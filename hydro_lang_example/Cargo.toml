@@ -1,0 +1,11 @@
+[package]
+name = "hydro_lang_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hydro_lang = { version = "=0.17.0-alpha.7", features = ["sim"] }
+stageleft = "0.16.1"
+
+[build-dependencies]
+stageleft_tool = "0.16.1"

@@ -40,3 +40,4 @@ buffer_example_workspace/sample.json
 **/.claude
 **/snapshots
 **/todo*
+**/target-run
