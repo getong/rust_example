@@ -6,7 +6,7 @@ edition = "2024"
 
 [dependencies]
 dioxus = { version = "=0.8.0-alpha.3", features = ["launch", "fullstack"] }
-serde = "1.0.229"
+serde = "1.0.230"
 
 [features]
 default = ["desktop"]

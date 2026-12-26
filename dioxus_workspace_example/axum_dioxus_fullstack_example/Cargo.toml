@@ -9,7 +9,7 @@ edition = "2024"
 [dependencies]
 dioxus = { version = "=0.8.0-alpha.3", features = ["router","fullstack"] }
 axum = { version = "0.8", optional = true }
-tokio = { version = "1.53", features = ["full"], optional = true }
+tokio = { version = "1.55", features = ["full"], optional = true }
 dioxus-cli-config = { version = "=0.8.0-alpha.3", optional = true }
 
 [features]
