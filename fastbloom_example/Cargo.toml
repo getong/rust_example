@@ -1,0 +1,8 @@
+[package]
+name = "fastbloom_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fastbloom = "0.17.0"
+foldhash = "0.2.0"
