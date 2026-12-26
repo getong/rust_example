@@ -1,0 +1,13 @@
+[package]
+name = "wide_example"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+gpu = ["dep:bytemuck", "dep:pollster", "dep:wgpu"]
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
+pollster = { version = "1.0.3", optional = true }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"], optional = true }
+wide = "1.8.0"
