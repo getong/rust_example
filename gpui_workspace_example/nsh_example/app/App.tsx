@@ -1,4 +1,3 @@
-
 import { cleanup, computed, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
 import { nativeComponent, nativeModule } from "nsh";
 import { Button, Card, Stepper, TextField } from "./ui";
@@ -11,15 +10,15 @@ interface Desk { symbol: string; price: number; orders: Order[]; positions: Posi
 
 
 interface TradingApi {
-  
+
   quote(symbol: string): number;
-  
+
   select(symbol: string): void;
-  
+
   placeOrder(symbol: string, quantity: number, side: Side, extended: boolean): Order;
-  
+
   confirm(message: string): Promise<boolean>;
-  
+
   on(event: "change", listener: (desk: Desk) => void): () => void;
 }
 
@@ -55,7 +54,7 @@ function App() {
   const quantity = signal(10);
   const notional = computed(() => quantity() * desk().price);
   const error = signal("");
-  
+
   const mine = signal<number[]>([]);
 
   function edit(value: string) {
@@ -82,7 +81,7 @@ function App() {
   return (
     <Scroll style={{ flex: 1 }}>
       <View style={{ padding: 16, gap: 12 }}>
-        
+
         <Card>
           <View
             style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}

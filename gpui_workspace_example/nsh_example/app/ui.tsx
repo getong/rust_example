@@ -1,4 +1,3 @@
-
 import { type JSX, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
