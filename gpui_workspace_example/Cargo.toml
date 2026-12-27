@@ -6,7 +6,8 @@ resolver = "3"
 exclude = ["entity_view_example",
            "entity_view_fast_example",
            "embed_gpui",
-           "gpui_fast_example"]
+           "gpui_fast_example",
+           "nsh_example"]
 
 members = [
   "gpui_router_example",

@@ -1,0 +1,33 @@
+[package]
+name = "nsh_example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+env_logger = "0.11"
+gpui = { package = "gpui-fast", version = "0.1.24", default-features = false }
+gpui-kit = { version = "1.1.0", default-features = false, features = [
+  "gpui-fast",
+  "component",
+  "assets",
+  "x11",
+] }
+log = "0.4"
+nsh = { package = "nsh-platform-gpui", version = "=0.11.1", default-features = false, features = [
+  "js",
+  "runtime-shaders",
+] }
+nsh-base = { version = "=0.11.1", default-features = false }
+nsh-core = "=0.11.1"
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[build-dependencies]
+nsh-base = { version = "=0.11.1", default-features = false }
+nsh-bundler = { version = "=0.11.1", features = ["bundle"] }
+nsh-core = "=0.11.1"
+serde_json = "1"
