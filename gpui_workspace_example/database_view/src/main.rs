@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use database_view::{
-  kv_catalog::KvCatalog, rocks_catalog::RocksCatalog, sqlx_catalog::SqlxCatalog,
-  turso_catalog::TursoCatalog,
+  fjall_catalog::FjallCatalog, kv_catalog::KvCatalog, rocks_catalog::RocksCatalog,
+  sqlx_catalog::SqlxCatalog, turso_catalog::TursoCatalog,
 };
 use gpui::{App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use tokio::{runtime::Runtime, sync::OnceCell};
@@ -20,6 +20,7 @@ fn main() -> Result<()> {
   let app_rocks_store = Arc::new(OnceCell::<Arc<RocksCatalog>>::new());
   let app_turso_store = Arc::new(OnceCell::<Arc<TursoCatalog>>::new());
   let app_sqlx_store = Arc::new(OnceCell::<Arc<SqlxCatalog>>::new());
+  let app_fjall_store = Arc::new(OnceCell::<Arc<FjallCatalog>>::new());
   gpui_kit::application()
     .with_assets(gpui_kit::assets::Assets)
     .run(move |cx: &mut App| {
@@ -29,6 +30,7 @@ fn main() -> Result<()> {
       let shutdown_rocks_store = app_rocks_store.clone();
       let shutdown_turso_store = app_turso_store.clone();
       let shutdown_sqlx_store = app_sqlx_store.clone();
+      let shutdown_fjall_store = app_fjall_store.clone();
       let shutdown_runtime = handle.clone();
       cx.on_app_quit(move |_| {
         let surreal_task = shutdown_store.get().map(|store| {
@@ -47,12 +49,17 @@ fn main() -> Result<()> {
           let store = store.clone();
           shutdown_runtime.spawn(async move { store.close().await })
         });
+        let fjall_task = shutdown_fjall_store.get().map(|store| {
+          let store = store.clone();
+          shutdown_runtime.spawn_blocking(move || store.close())
+        });
         async move {
           for (name, task) in [
             ("SurrealKV", surreal_task),
             ("RocksDB", rocks_task),
             ("Turso", turso_task),
             ("SQLx / SQLite", sqlx_task),
+            ("Fjall", fjall_task),
           ] {
             if let Some(task) = task {
               match task.await {
@@ -81,7 +88,8 @@ fn main() -> Result<()> {
         ..Default::default()
       };
       gpui_kit::open_window(options, cx, move |window, cx| {
-        window.set_window_title("数据库浏览器 · Tantivy / SurrealKV / RocksDB / Turso / SQLx");
+        window
+          .set_window_title("数据库浏览器 · Tantivy / SurrealKV / RocksDB / Turso / SQLx / Fjall");
         cx.activate(true);
         cx.new(|cx| {
           ui::DatabaseView::new(
@@ -90,6 +98,7 @@ fn main() -> Result<()> {
             app_rocks_store,
             app_turso_store,
             app_sqlx_store,
+            app_fjall_store,
             window,
             cx,
           )

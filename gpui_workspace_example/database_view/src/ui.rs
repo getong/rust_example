@@ -3,6 +3,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use anyhow::Context as _;
 use database_view::{
   catalog::{Catalog, CollectionId},
+  fjall_catalog::FjallCatalog,
   kv_catalog::{KvCatalog, KvCollectionId, KvSummary},
   records::{FieldSpec, SearchResult},
   rocks_catalog::RocksCatalog,
@@ -30,20 +31,29 @@ enum Dataset {
   RocksDb(KvCollectionId),
   Turso(KvCollectionId),
   Sqlx(KvCollectionId),
+  Fjall(KvCollectionId),
 }
 
 impl Dataset {
   fn fields(self) -> &'static [FieldSpec] {
     match self {
       Self::Tantivy(id) => id.fields(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => id.fields(),
+      Self::SurrealKv(id)
+      | Self::RocksDb(id)
+      | Self::Turso(id)
+      | Self::Sqlx(id)
+      | Self::Fjall(id) => id.fields(),
     }
   }
 
   fn name(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.name(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => id.name(),
+      Self::SurrealKv(id)
+      | Self::RocksDb(id)
+      | Self::Turso(id)
+      | Self::Sqlx(id)
+      | Self::Fjall(id) => id.name(),
     }
   }
 
@@ -60,13 +70,20 @@ impl Dataset {
       Self::Sqlx(KvCollectionId::Users) => "/sqlx/users",
       Self::Sqlx(KvCollectionId::Orders) => "/sqlx/orders",
       Self::Sqlx(KvCollectionId::Settings) => "/sqlx/settings",
+      Self::Fjall(KvCollectionId::Users) => "/fjall/users",
+      Self::Fjall(KvCollectionId::Orders) => "/fjall/orders",
+      Self::Fjall(KvCollectionId::Settings) => "/fjall/settings",
     }
   }
 
   fn detail_path(self, row: &Map<String, Value>) -> Option<String> {
     let identifier = match self {
       Self::Tantivy(_) => row.get("id")?.as_u64()?.to_string(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => row
+      Self::SurrealKv(id)
+      | Self::RocksDb(id)
+      | Self::Turso(id)
+      | Self::Sqlx(id)
+      | Self::Fjall(id) => row
         .get("key")?
         .as_str()?
         .strip_prefix(id.prefix())?
@@ -89,15 +106,18 @@ impl Dataset {
       Self::RocksDb(_) => "RocksDB",
       Self::Turso(_) => "Turso",
       Self::Sqlx(_) => "SQLx / SQLite",
+      Self::Fjall(_) => "Fjall",
     }
   }
 
   fn description(self) -> &'static str {
     match self {
       Self::Tantivy(id) => id.description(),
-      Self::SurrealKv(id) | Self::RocksDb(id) | Self::Turso(id) | Self::Sqlx(id) => {
-        id.description()
-      }
+      Self::SurrealKv(id)
+      | Self::RocksDb(id)
+      | Self::Turso(id)
+      | Self::Sqlx(id)
+      | Self::Fjall(id) => id.description(),
     }
   }
 
@@ -107,15 +127,18 @@ impl Dataset {
       Self::SurrealKv(KvCollectionId::Users)
       | Self::RocksDb(KvCollectionId::Users)
       | Self::Turso(KvCollectionId::Users)
-      | Self::Sqlx(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
+      | Self::Sqlx(KvCollectionId::Users)
+      | Self::Fjall(KvCollectionId::Users) => "筛选键名或值，如 users/0001、Alice…",
       Self::SurrealKv(KvCollectionId::Orders)
       | Self::RocksDb(KvCollectionId::Orders)
       | Self::Turso(KvCollectionId::Orders)
-      | Self::Sqlx(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
+      | Self::Sqlx(KvCollectionId::Orders)
+      | Self::Fjall(KvCollectionId::Orders) => "筛选键名或值，如 orders/0001、paid…",
       Self::SurrealKv(KvCollectionId::Settings)
       | Self::RocksDb(KvCollectionId::Settings)
       | Self::Turso(KvCollectionId::Settings)
-      | Self::Sqlx(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
+      | Self::Sqlx(KvCollectionId::Settings)
+      | Self::Fjall(KvCollectionId::Settings) => "筛选键名或值，如 settings/0001、theme…",
     }
   }
 }
@@ -127,6 +150,7 @@ enum DataSource {
   RocksDb(Arc<RocksCatalog>),
   Turso(Arc<TursoCatalog>),
   Sqlx(Arc<SqlxCatalog>),
+  Fjall(Arc<FjallCatalog>),
 }
 
 impl DataSource {
@@ -162,6 +186,9 @@ impl DataSource {
       (Self::RocksDb(catalog), Dataset::RocksDb(id)) => {
         catalog.get(id, &format!("{}{identifier}", id.prefix()))
       }
+      (Self::Fjall(catalog), Dataset::Fjall(id)) => {
+        catalog.get(id, &format!("{}{identifier}", id.prefix()))
+      }
       _ => anyhow::bail!("数据集合与数据库不匹配"),
     })
     .await
@@ -185,6 +212,7 @@ impl DataSource {
       (Self::RocksDb(catalog), Dataset::RocksDb(id)) => {
         catalog.search(id, &text, offset, PAGE_SIZE)
       }
+      (Self::Fjall(catalog), Dataset::Fjall(id)) => catalog.search(id, &text, offset, PAGE_SIZE),
       _ => anyhow::bail!("数据集合与数据库不匹配"),
     })
     .await
@@ -199,6 +227,7 @@ enum BackendKind {
   RocksDb,
   Turso,
   Sqlx,
+  Fjall,
 }
 
 struct RecordsTable {
@@ -744,6 +773,11 @@ pub struct DatabaseView {
   sqlx_pages: Vec<Entity<CollectionPage>>,
   sqlx_error: Option<String>,
   sqlx_initializing: bool,
+  fjall_store: Arc<OnceCell<Arc<FjallCatalog>>>,
+  fjall: Option<Arc<FjallCatalog>>,
+  fjall_pages: Vec<Entity<CollectionPage>>,
+  fjall_error: Option<String>,
+  fjall_initializing: bool,
 }
 
 impl DatabaseView {
@@ -753,6 +787,7 @@ impl DatabaseView {
     rocks_store: Arc<OnceCell<Arc<RocksCatalog>>>,
     turso_store: Arc<OnceCell<Arc<TursoCatalog>>>,
     sqlx_store: Arc<OnceCell<Arc<SqlxCatalog>>>,
+    fjall_store: Arc<OnceCell<Arc<FjallCatalog>>>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
@@ -777,6 +812,10 @@ impl DatabaseView {
     let sqlx_pages = KvCollectionId::ALL
       .into_iter()
       .map(|id| cx.new(|cx| CollectionPage::new(Dataset::Sqlx(id), runtime.clone(), window, cx)))
+      .collect();
+    let fjall_pages = KvCollectionId::ALL
+      .into_iter()
+      .map(|id| cx.new(|cx| CollectionPage::new(Dataset::Fjall(id), runtime.clone(), window, cx)))
       .collect();
     let mut view = Self {
       runtime,
@@ -804,12 +843,18 @@ impl DatabaseView {
       sqlx_pages,
       sqlx_error: None,
       sqlx_initializing: false,
+      fjall_store,
+      fjall: None,
+      fjall_pages,
+      fjall_error: None,
+      fjall_initializing: false,
     };
     view.initialize(cx);
     view.initialize_surreal(cx);
     view.initialize_rocks(cx);
     view.initialize_turso(cx);
     view.initialize_sqlx(cx);
+    view.initialize_fjall(cx);
     view
   }
 
@@ -1087,6 +1132,68 @@ impl DatabaseView {
               });
             }
             view.sqlx_error = Some(error);
+          }
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+    cx.notify();
+  }
+
+  fn initialize_fjall(&mut self, cx: &mut Context<Self>) {
+    if self.fjall_initializing {
+      return;
+    }
+    self.fjall_initializing = true;
+    self.fjall_error = None;
+    for page in &self.fjall_pages {
+      page.update(cx, |page, cx| {
+        page.loading = true;
+        page.error = None;
+        cx.notify();
+      });
+    }
+    let store = self.fjall_store.clone();
+    let path = std::env::var_os("DATABASE_VIEW_FJALL_PATH")
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/fjall"));
+    let task = self.runtime.spawn(async move {
+      store
+        .get_or_try_init(|| async move {
+          tokio::task::spawn_blocking(move || FjallCatalog::open(path).map(Arc::new))
+            .await
+            .map_err(anyhow::Error::from)?
+        })
+        .await
+        .cloned()
+    });
+    cx.spawn(async move |view, cx| {
+      let result = match task.await {
+        Ok(result) => result.map_err(|error| format!("{error:#}")),
+        Err(error) => Err(format!("Fjall 初始化任务失败：{error}")),
+      };
+      let _ = view.update(cx, |view, cx| {
+        view.fjall_initializing = false;
+        match result {
+          Ok(catalog) => {
+            for page in &view.fjall_pages {
+              page.update(cx, |page, cx| {
+                page.source = Some(DataSource::Fjall(catalog.clone()));
+                page.search(false, cx);
+              });
+            }
+            view.fjall = Some(catalog);
+          }
+          Err(error) => {
+            for page in &view.fjall_pages {
+              page.update(cx, |page, cx| {
+                page.loading = false;
+                page.error = Some(error.clone());
+                cx.notify();
+              });
+            }
+            view.fjall_error = Some(error);
           }
         }
         cx.notify();
@@ -1460,6 +1567,36 @@ impl Render for DatabaseView {
     for page in &self.sqlx_pages {
       sqlx = sqlx.child(collection_route(page, cx));
     }
+    let fjall_catalog = self.fjall.clone();
+    let fjall_initializing = self.fjall_initializing;
+    let fjall_error = self.fjall_error.clone();
+    let view = cx.weak_entity();
+    let mut fjall = Route::new()
+      .path("fjall")
+      .element(move |_, cx| {
+        browser_layout(
+          Outlet::new(),
+          BackendKind::Fjall,
+          fjall_initializing,
+          fjall_error.clone(),
+          view.clone(),
+          cx,
+        )
+      })
+      .child(Route::new().index().element(move |_, cx| {
+        Self::kv_overview(
+          "Fjall",
+          "键空间",
+          fjall_catalog
+            .as_ref()
+            .map(|catalog| (catalog.path(), catalog.summaries())),
+          Dataset::Fjall,
+          cx,
+        )
+      }));
+    for page in &self.fjall_pages {
+      fjall = fjall.child(collection_route(page, cx));
+    }
     let mut route = Route::new()
       .path("/")
       .element(|_, cx| database_layout(Outlet::new(), cx))
@@ -1473,6 +1610,7 @@ impl Render for DatabaseView {
       .child(rocks)
       .child(turso)
       .child(sqlx)
+      .child(fjall)
       .child(Route::new().path("{*not_match}").element(|_, _| {
         div()
           .p_6()
@@ -1518,6 +1656,7 @@ fn browser_layout(
     BackendKind::RocksDb => ("RocksDB", "/rocksdb", "正在打开 RocksDB 并加载本地数据…"),
     BackendKind::Turso => ("Turso", "/turso", "正在打开 Turso 并加载本地数据…"),
     BackendKind::Sqlx => ("SQLx / SQLite", "/sqlx", "正在打开 SQLite 并加载本地数据…"),
+    BackendKind::Fjall => ("Fjall", "/fjall", "正在打开 Fjall 并加载本地数据…"),
   };
   let mut sidebar = div()
     .flex()
@@ -1555,6 +1694,11 @@ fn browser_layout(
     BackendKind::Sqlx => {
       for id in KvCollectionId::ALL {
         sidebar = sidebar.child(navigation(Dataset::Sqlx(id).path(), id.name(), cx).end(false));
+      }
+    }
+    BackendKind::Fjall => {
+      for id in KvCollectionId::ALL {
+        sidebar = sidebar.child(navigation(Dataset::Fjall(id).path(), id.name(), cx).end(false));
       }
     }
   }
@@ -1598,6 +1742,7 @@ fn browser_layout(
                       BackendKind::RocksDb => view.initialize_rocks(cx),
                       BackendKind::Turso => view.initialize_turso(cx),
                       BackendKind::Sqlx => view.initialize_sqlx(cx),
+                      BackendKind::Fjall => view.initialize_fjall(cx),
                     });
                   }),
               ),
@@ -1618,6 +1763,7 @@ fn database_layout(outlet: Outlet, cx: &App) -> AnyElement {
     .child(
       div()
         .flex()
+        .flex_wrap()
         .flex_shrink_0()
         .items_center()
         .gap_4()
@@ -1650,6 +1796,11 @@ fn database_layout(outlet: Outlet, cx: &App) -> AnyElement {
           div()
             .w(px(160.))
             .child(navigation("/sqlx", "SQLx / SQLite", cx).end(false)),
+        )
+        .child(
+          div()
+            .w(px(110.))
+            .child(navigation("/fjall", "Fjall", cx).end(false)),
         ),
     )
     .child(div().flex_1().min_h_0().child(outlet))
