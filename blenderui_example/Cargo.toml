@@ -1,0 +1,7 @@
+[package]
+name = "blenderui_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blenderui = "0.6.0"
