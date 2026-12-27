@@ -34,7 +34,7 @@ p1-compat = [
 [dependencies]
 anyhow = "1.0.105"
 arc-swap = "1"
-async-trait = "0.1.92"
+async-trait = "0.1.94"
 axum = { version = "0.8.9", default-features = false, features = [
   "http1",
   "query",
@@ -118,7 +118,7 @@ tokio = { version = "1.55", default-features = false, features = [
 ] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
-uuid = { version = "1.29.3", features = ["v7"] }
+uuid = { version = "1.30.0", features = ["v7"] }
 wasi-preview1-component-adapter-provider = { version = "52.0.1", optional = true }
 # Pre-validation of component binaries before compilation (the validator
 # wasmtime itself uses); precise diagnostics before cranelift time is spent.

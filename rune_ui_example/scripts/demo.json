@@ -1,0 +1,8 @@
+[
+  { "t": 0.2, "type": "tap", "key": "channel-0" },
+  { "t": 0.5, "type": "tap", "key": "status-1" },
+  { "t": 0.8, "type": "tap", "key": "period-0" },
+  { "t": 1.1, "type": "tap", "key": "theme-toggle" },
+  { "t": 1.4, "type": "tap", "key": "density" },
+  { "t": 1.7, "type": "tap", "key": "refresh" }
+]

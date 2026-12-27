@@ -5,7 +5,7 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 axum = "0.8.9"
 axum-auth = "0.8.1"
 http = "1.6.0"

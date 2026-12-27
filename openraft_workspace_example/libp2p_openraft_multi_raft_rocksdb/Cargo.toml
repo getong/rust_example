@@ -20,7 +20,7 @@ anyhow = "1.0.105"
 # rc.10 requires futures-timer 3.0.4, incompatible with libp2p-swarm 0.48.
 apalis = { version = "=1.0.0-rc.9", features = ["retry"] }
 apalis-core = "=1.0.0-rc.9"
-async-trait = "0.1.92"
+async-trait = "0.1.94"
 axum = { version = "0.8.9", default-features = false, features = [
   "http1",
   "query",

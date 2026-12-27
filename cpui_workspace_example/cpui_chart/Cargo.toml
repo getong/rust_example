@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cpui = "0.3.0"
+cpui = "0.4.3"
