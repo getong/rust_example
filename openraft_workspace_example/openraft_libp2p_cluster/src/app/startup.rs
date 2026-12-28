@@ -188,7 +188,7 @@ pub(crate) async fn start_openraft_groups(
   network: Libp2pNetworkFactory,
   group_ids: &[GroupId],
 ) -> anyhow::Result<GroupHandleMap> {
-  if group_ids.is_empty() {
+  if group_ids.is_empty() && opt.shard_layout.is_none() {
     return Err(anyhow!("no group ids configured"));
   }
 
@@ -237,8 +237,7 @@ async fn start_openraft_group_with_config(
   group_id: &GroupId,
 ) -> anyhow::Result<GroupHandle> {
   let group_network = MultiRaftNetworkFactory::new(network, group_id.clone());
-  let (log_store, state_machine, kv_data) =
-    store::open_store_for_group(db_dir, group_id).await?;
+  let (log_store, state_machine, kv_data) = store::open_store_for_group(db_dir, group_id).await?;
 
   let raft = Raft::new(
     node_id.clone(),
@@ -805,9 +804,9 @@ pub(crate) async fn maybe_initialize_bootstrap_openraft(
   bootstrap_self: bool,
 ) -> anyhow::Result<()> {
   if let Some(layout) = registry.layout() {
-    let groups = registry
-      .all()
-      .ok_or_else(|| anyhow!("no local shards configured"))?;
+    let Some(groups) = registry.all() else {
+      return Ok(());
+    };
     let topology = registry.shard_topology();
     for (group_id, group) in groups.iter() {
       let Some(layout_members) = layout.groups.get(group_id) else {
@@ -824,7 +823,11 @@ pub(crate) async fn maybe_initialize_bootstrap_openraft(
         {
           continue;
         }
-        if topology.migrations.iter().any(|m| m.target_group == *group_id) {
+        if topology
+          .migrations
+          .iter()
+          .any(|m| m.target_group == *group_id)
+        {
           continue;
         }
       }

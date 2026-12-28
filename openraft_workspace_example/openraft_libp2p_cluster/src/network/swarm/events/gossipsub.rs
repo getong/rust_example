@@ -92,7 +92,7 @@ fn handle_membership_announcement(
 /// to the whole cluster (O(N^2) connections in total).
 pub(crate) async fn run_node_announce_processor(
   network: Libp2pNetworkFactory,
-  mut announce_rx: mpsc::Receiver<Vec<u8>>,
+  mut announce_rx: mpsc::Receiver<(Option<libp2p::PeerId>, Vec<u8>)>,
 ) {
   let mut raw = Vec::with_capacity(NODE_ANNOUNCE_BATCH);
   let mut latest: HashMap<String, NodeAnnouncement> = HashMap::new();
@@ -100,9 +100,13 @@ pub(crate) async fn run_node_announce_processor(
     if announce_rx.recv_many(&mut raw, NODE_ANNOUNCE_BATCH).await == 0 {
       return;
     }
-    for data in raw.drain(..) {
+    for (source, data) in raw.drain(..) {
       match NodeAnnouncement::decode(data.as_slice()) {
         Ok(announcement) => {
+          if !source.is_some_and(|peer| announcement.node_id == peer.to_string()) {
+            tracing::debug!(node_id = %announcement.node_id, "node announcement source does not match identity");
+            continue;
+          }
           latest.insert(announcement.node_id.clone(), announcement);
         }
         Err(err) => {
@@ -112,11 +116,7 @@ pub(crate) async fn run_node_announce_processor(
     }
     for (_, announcement) in latest.drain() {
       if let Err(err) = network
-        .register_announced_node(
-          crate::NodeId::new(&announcement.node_id),
-          &announcement.addr,
-          announcement.announce_interval_ms,
-        )
+        .register_node_announcement(announcement.clone())
         .await
       {
         tracing::debug!(
@@ -185,7 +185,7 @@ fn handle_snapshot_available(
 pub(crate) async fn handle_gossipsub_event(
   swarm: &mut Swarm<Behaviour>,
   network: &Libp2pNetworkFactory,
-  announce_tx: &mpsc::Sender<Vec<u8>>,
+  announce_tx: &mpsc::Sender<(Option<libp2p::PeerId>, Vec<u8>)>,
   registry: &crate::GroupRegistry,
   openraft_sync: &mut OpenRaftSyncState,
   event: gossipsub::Event,
@@ -203,7 +203,10 @@ pub(crate) async fn handle_gossipsub_event(
         // try_send per announcement, and a burst must not delay raft RPC
         // event handling. Overflow is dropped — announcements are periodic
         // and idempotent, the next round re-delivers.
-        if announce_tx.try_send(message.data).is_err() {
+        if announce_tx
+          .try_send((message.source, message.data))
+          .is_err()
+        {
           tracing::debug!(
             peer = %propagation_source,
             "node announce queue full; dropping announcement"

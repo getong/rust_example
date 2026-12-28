@@ -50,6 +50,7 @@ futures = "0.3.34"
 # 3.0.4 pulls gloo-timers 0.4, whose js-sys requirement conflicts with it.
 futures-timer = "=3.0.3"
 graphviz-rust = "0.9.10"
+jumphash = "0.1.10"
 libp2p = { version = "0.57.1", features = [
   "dns",
   "ed25519",

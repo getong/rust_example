@@ -29,6 +29,7 @@ message NodeAnnouncement {
   // liveness TTL from it instead of assuming a fixed cadence. 0 means the
   // sender predates this field and uses the default interval.
   uint64 announce_interval_ms = 4;
+  string shard_layout_id = 5;
 }
 
 // Voter set of one raft group, published on its own gossipsub topic by the

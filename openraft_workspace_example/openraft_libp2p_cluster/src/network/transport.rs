@@ -14,6 +14,7 @@ use openraft::BasicNode;
 use crate::{
   GroupId, NodeId, Unreachable,
   network::{
+    discovery::{DiscoveredNode, DiscoveryStore},
     peer_guard::{PeerRpcGuard, RpcKind},
     raft_bridge::{P2PNetworkFactory, P2PRaftNetwork},
     rpc::{RaftRpcRequest, RaftRpcResponse},
@@ -77,6 +78,9 @@ pub struct Libp2pNetworkFactory {
   sqlite_sync_client: SqliteSyncClient,
   task_rpc_client: TaskRpcClient,
   wasm_sync_client: WasmSyncClient,
+  discovery_store: Option<Arc<DiscoveryStore>>,
+  discovered_nodes: Arc<ArcSwap<std::collections::BTreeMap<NodeId, DiscoveredNode>>>,
+  shard_peer_since: Arc<tokio::sync::RwLock<HashMap<NodeId, tokio::time::Instant>>>,
   /// Snapshot-read address book: read on every RPC routing decision and
   /// liveness check, mutated only on (rare) registrations. `ArcSwap` makes
   /// the reads lock-free; writers copy-on-write via `rcu`.
@@ -121,6 +125,9 @@ impl Libp2pNetworkFactory {
       sqlite_sync_client,
       task_rpc_client,
       wasm_sync_client,
+      discovery_store: None,
+      discovered_nodes: Arc::new(ArcSwap::from_pointee(std::collections::BTreeMap::new())),
+      shard_peer_since: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
       node_peers: Arc::new(ArcSwap::from_pointee(HashMap::new())),
       connected_peers: Arc::new(ArcSwap::from_pointee(HashSet::new())),
       pinned_peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -143,6 +150,9 @@ impl Libp2pNetworkFactory {
       sqlite_sync_client: self.sqlite_sync_client.clone(),
       task_rpc_client: self.task_rpc_client.clone(),
       wasm_sync_client: self.wasm_sync_client.clone(),
+      discovery_store: self.discovery_store.clone(),
+      discovered_nodes: self.discovered_nodes.clone(),
+      shard_peer_since: self.shard_peer_since.clone(),
       node_peers: self.node_peers.clone(),
       connected_peers: self.connected_peers.clone(),
       pinned_peers: self.pinned_peers.clone(),
@@ -445,6 +455,10 @@ impl Libp2pNetworkFactory {
     announce_interval_ms: u64,
   ) -> anyhow::Result<()> {
     let (peer, maddr) = parse_p2p_addr(addr)?;
+    anyhow::ensure!(
+      node_id.as_str() == peer.to_string(),
+      "announced node id must match peer id"
+    );
     if peer == self.local_peer_id {
       return Ok(());
     }
@@ -462,6 +476,126 @@ impl Libp2pNetworkFactory {
         .await;
     }
     Ok(())
+  }
+
+  pub(crate) async fn with_discovery_store(
+    mut self,
+    db_dir: &std::path::Path,
+  ) -> anyhow::Result<Self> {
+    let db_dir = db_dir.to_path_buf();
+    let (store, nodes) = tokio::task::spawn_blocking(move || {
+      let store = DiscoveryStore::open(&db_dir)?;
+      let nodes = store.load()?;
+      Ok::<_, anyhow::Error>((store, nodes))
+    })
+    .await
+    .context("open peer discovery task")??;
+    for node in nodes.values() {
+      let (peer, addr) = parse_p2p_addr(&node.addr)?;
+      if peer != self.local_peer_id {
+        self.node_peers.rcu(|current| {
+          let mut next = HashMap::clone(current);
+          next.insert(node.node_id.clone(), (peer, addr.clone()));
+          next
+        });
+      }
+    }
+    self.discovered_nodes.store(Arc::new(nodes));
+    self.discovery_store = Some(Arc::new(store));
+    Ok(self)
+  }
+
+  pub(crate) async fn register_node_announcement(
+    &self,
+    announcement: crate::proto::raft_kv::NodeAnnouncement,
+  ) -> anyhow::Result<()> {
+    let node = DiscoveredNode {
+      node_id: NodeId::new(announcement.node_id),
+      addr: announcement.addr,
+      shard_layout_id: announcement.shard_layout_id,
+    };
+    node.validate()?;
+    if node.node_id.as_str() == self.local_peer_id.to_string() {
+      return Ok(());
+    }
+    let (peer, _) = parse_p2p_addr(&node.addr)?;
+    let was_alive = self.is_peer_alive(&peer).await;
+    self
+      .register_announced_node(
+        node.node_id.clone(),
+        &node.addr,
+        announcement.announce_interval_ms,
+      )
+      .await?;
+    let changed = self.discovered_nodes.load().get(&node.node_id) != Some(&node);
+    if changed {
+      if let Some(store) = &self.discovery_store {
+        let store = store.clone();
+        let record = node.clone();
+        tokio::task::spawn_blocking(move || store.remember(&record))
+          .await
+          .context("persist peer discovery task")??;
+      }
+      self.shard_peer_since.write().await.remove(&node.node_id);
+      self.discovered_nodes.rcu(|current| {
+        let mut next = (**current).clone();
+        next.insert(node.node_id.clone(), node.clone());
+        next
+      });
+    }
+    let mut since = self.shard_peer_since.write().await;
+    if !was_alive {
+      since.remove(&node.node_id);
+    }
+    since
+      .entry(node.node_id)
+      .or_insert_with(tokio::time::Instant::now);
+    Ok(())
+  }
+
+  pub(crate) async fn discovered_shard_nodes(
+    &self,
+    layout_id: &str,
+    stability: Duration,
+  ) -> std::collections::BTreeMap<NodeId, BasicNode> {
+    let nodes = self.discovered_nodes.load_full();
+    let since = self.shard_peer_since.read().await;
+    let candidates: Vec<_> = nodes
+      .values()
+      .filter(|node| {
+        node.shard_layout_id == layout_id
+          && since
+            .get(&node.node_id)
+            .is_some_and(|seen| seen.elapsed() >= stability)
+      })
+      .cloned()
+      .collect();
+    drop(since);
+    let mut alive = std::collections::BTreeMap::new();
+    for node in candidates {
+      if let Ok((peer, addr)) = parse_p2p_addr(&node.addr)
+        && !is_undialable_discovered_addr(&addr)
+        && self.is_peer_alive(&peer).await
+      {
+        alive.insert(node.node_id, BasicNode { addr: node.addr });
+      }
+    }
+    alive
+  }
+
+  pub(crate) async fn reconnect_discovered_peers(&self) {
+    for node in self
+      .discovered_nodes
+      .load_full()
+      .values()
+      .filter(|node| node.node_id.as_str() != self.local_peer_id.to_string())
+      .take(8)
+    {
+      if let Ok((peer, addr)) = parse_p2p_addr(&node.addr) {
+        self.pin_bootstrap_peer(peer).await;
+        self.client.dial(addr).await;
+      }
+    }
   }
 
   /// Keep this peer in the proactive-reconnect set for the process lifetime.
@@ -606,6 +740,23 @@ impl Libp2pNetworkFactory {
     };
     self.pinned_peers.write().await.remove(&peer);
     self.peer_last_announce.write().await.remove(&peer);
+    self.shard_peer_since.write().await.remove(node_id);
+    self.discovered_nodes.rcu(|current| {
+      let mut next = (**current).clone();
+      next.remove(node_id);
+      next
+    });
+    if let Some(store) = &self.discovery_store {
+      let store = store.clone();
+      let node_id = node_id.clone();
+      if let Err(err) = tokio::task::spawn_blocking(move || store.forget(&node_id))
+        .await
+        .context("forget peer discovery task")
+        .and_then(|result| result)
+      {
+        tracing::warn!(%err, "failed to remove persistent discovered peer");
+      }
+    }
     true
   }
 
@@ -1032,6 +1183,117 @@ mod tests {
       wasm_sync_client,
       local_peer,
     )
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn shard_discovery_requires_matching_layout_and_stable_live_announcements() {
+    let network = test_network(peer_id());
+    let peer = peer_id();
+    let announcement = crate::proto::raft_kv::NodeAnnouncement {
+      node_id: peer.to_string(),
+      addr: format!("/ip4/127.0.0.1/tcp/4101/p2p/{peer}"),
+      shard_layout_id: "layout-1".into(),
+      ..Default::default()
+    };
+    network
+      .register_node_announcement(announcement.clone())
+      .await
+      .unwrap();
+    let stability = Duration::from_secs(5);
+    assert!(
+      network
+        .discovered_shard_nodes("layout-1", stability)
+        .await
+        .is_empty()
+    );
+    tokio::time::advance(stability).await;
+    assert_eq!(
+      network
+        .discovered_shard_nodes("layout-1", stability)
+        .await
+        .len(),
+      1
+    );
+    assert!(
+      network
+        .discovered_shard_nodes("layout-2", stability)
+        .await
+        .is_empty()
+    );
+    tokio::time::advance(PEER_ALIVE_TTL).await;
+    assert!(
+      network
+        .discovered_shard_nodes("layout-1", stability)
+        .await
+        .is_empty()
+    );
+    network
+      .register_node_announcement(announcement)
+      .await
+      .unwrap();
+    assert!(
+      network
+        .discovered_shard_nodes("layout-1", stability)
+        .await
+        .is_empty()
+    );
+    tokio::time::advance(stability).await;
+    assert_eq!(
+      network
+        .discovered_shard_nodes("layout-1", stability)
+        .await
+        .len(),
+      1
+    );
+    network.remove_known_node(&NodeId::from(peer)).await;
+    assert!(
+      network
+        .discovered_shard_nodes("layout-1", Duration::ZERO)
+        .await
+        .is_empty()
+    );
+  }
+
+  #[tokio::test]
+  async fn restored_discovery_does_not_restore_liveness_or_admit_cached_nodes() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = peer_id();
+    let peer = peer_id();
+    let node_id = NodeId::from(peer);
+    {
+      let network = test_network(local)
+        .with_discovery_store(directory.path())
+        .await
+        .unwrap();
+      network
+        .register_node_announcement(crate::proto::raft_kv::NodeAnnouncement {
+          node_id: node_id.to_string(),
+          addr: format!("/ip4/127.0.0.1/tcp/4101/p2p/{peer}"),
+          shard_layout_id: "layout-1".into(),
+          ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let network = test_network(local)
+      .with_discovery_store(directory.path())
+      .await
+      .unwrap();
+    assert!(network.peer_addr_for(&node_id).await.is_ok());
+    assert!(!network.is_peer_alive(&peer).await);
+    assert!(
+      network
+        .discovered_shard_nodes("layout-1", Duration::ZERO)
+        .await
+        .is_empty()
+    );
+    network.remove_known_node(&node_id).await;
+    drop(network);
+    let network = test_network(local)
+      .with_discovery_store(directory.path())
+      .await
+      .unwrap();
+    assert!(network.known_nodes().await.is_empty());
   }
 
   #[tokio::test]

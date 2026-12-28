@@ -25,6 +25,7 @@ pub mod libp2p {
   pub use super::{peer_guard, proto_codec, swarm, transport};
 }
 
+pub(crate) mod discovery;
 pub mod dispatcher;
 pub mod multi_raft;
 pub mod openraft_dispatcher;

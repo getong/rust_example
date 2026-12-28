@@ -256,7 +256,7 @@ pub async fn run_swarm(ctx: SwarmContext) {
   // Node announcements are decoded and registered off-loop: the volume is
   // O(cluster size) and registration takes address-book locks. The processor
   // task ends by itself when the swarm loop drops `announce_tx`.
-  let (announce_tx, announce_rx) = mpsc::channel::<Vec<u8>>(NODE_ANNOUNCE_QUEUE);
+  let (announce_tx, announce_rx) = mpsc::channel(NODE_ANNOUNCE_QUEUE);
   tokio::spawn(run_node_announce_processor(network.clone(), announce_rx));
 
   let mut cmd_batch_high: Vec<Command> = Vec::with_capacity(SWARM_CMD_BATCH);

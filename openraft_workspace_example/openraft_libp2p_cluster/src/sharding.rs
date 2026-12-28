@@ -13,6 +13,7 @@ use crate::{
 
 pub(crate) mod admin;
 pub(crate) mod controller;
+pub(crate) mod placement;
 pub(crate) mod routing;
 pub(crate) use routing::{refresh_topology_from_remote, route_kv_request};
 
@@ -60,6 +61,8 @@ pub struct ShardTopology {
   pub next_group_seq: u64,
   pub groups: BTreeMap<GroupId, TopologyGroup>,
   #[serde(default)]
+  pub placement_nodes: Vec<(NodeId, BasicNode)>,
+  #[serde(default)]
   pub migrations: Vec<MigrationTask>,
   #[serde(default)]
   pub pending_cleanup: Vec<MigrationTask>,
@@ -97,10 +100,17 @@ impl ShardTopology {
       migrations: Vec::new(),
       pending_cleanup: Vec::new(),
       last_migration_unix_ms: 0,
+      placement_nodes: layout.nodes().into_iter().collect(),
     }
   }
 
   pub fn validate(&self, layout: &ShardLayout) -> anyhow::Result<()> {
+    let nodes: BTreeMap<_, _> = self.placement_nodes.iter().cloned().collect();
+    ensure!(
+      nodes.len() == self.placement_nodes.len(),
+      "duplicate jump hash node slots"
+    );
+    validate_members("placement", &nodes)?;
     ensure!(
       self.groups.contains_key(groups::TASKS),
       "topology must include tasks"
@@ -368,6 +378,22 @@ pub struct ShardLayout {
 }
 
 impl ShardLayout {
+  pub fn discovery_id(&self) -> String {
+    let mut encoded = Vec::new();
+    for (group_id, members) in &self.groups {
+      encoded.extend_from_slice(&(group_id.len() as u64).to_le_bytes());
+      encoded.extend_from_slice(group_id.as_bytes());
+      encoded.extend_from_slice(&(members.len() as u64).to_le_bytes());
+      for (node_id, node) in members {
+        for value in [node_id.as_str(), node.addr.as_str()] {
+          encoded.extend_from_slice(&(value.len() as u64).to_le_bytes());
+          encoded.extend_from_slice(value.as_bytes());
+        }
+      }
+    }
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&encoded))
+  }
+
   pub fn load(path: &Path) -> anyhow::Result<Self> {
     let bytes =
       std::fs::read(path).with_context(|| format!("read shard layout {}", path.display()))?;

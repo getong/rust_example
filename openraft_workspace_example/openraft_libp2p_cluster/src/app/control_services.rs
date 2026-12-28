@@ -64,6 +64,7 @@ pub(crate) async fn run_control_services(
     .registry
     .all()
     .map(|groups| groups.as_ref().clone())
+    .or_else(|| runtime.registry.layout().map(|_| GroupHandleMap::new()))
     .ok_or_else(|| anyhow!("openraft groups are not initialized"))?;
   let task_frontend = if runtime.registry.get(groups::TASKS).is_none() {
     let nodes = runtime
@@ -97,13 +98,15 @@ pub(crate) async fn run_control_services(
     .then(|| MembershipGuardConfig {
       tick_interval: Duration::from_secs(MEMBERSHIP_GUARD_TICK_SECS),
     });
-  let _leader_controller_handle = spawn_openraft_leader_controller(
-    &mut shutdown,
-    leader_controller_groups,
-    runtime.libp2p.network.clone(),
-    runtime.registry.clone(),
-    membership_guard_config,
-  );
+  let _leader_controller_handle = (!leader_controller_groups.is_empty()).then(|| {
+    spawn_openraft_leader_controller(
+      &mut shutdown,
+      leader_controller_groups,
+      runtime.libp2p.network.clone(),
+      runtime.registry.clone(),
+      membership_guard_config,
+    )
+  });
 
   let _sqlite_flusher_handle = sqlite_cache.map(|_| {
     spawn_sqlite_cache_flusher(

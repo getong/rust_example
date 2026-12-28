@@ -640,6 +640,20 @@ async fn handle_topology_cas(
   let Some(layout) = registry.layout() else {
     return admin_err("missing shard layout");
   };
+  let current = match read_topology_for_tasks_group(registry, &group.kv_data).await {
+    Ok(current) => current,
+    Err(err) => return admin_err(err),
+  };
+  if !req
+    .topology
+    .placement_nodes
+    .iter()
+    .map(|(node, _)| node)
+    .take(current.placement_nodes.len())
+    .eq(current.placement_nodes.iter().map(|(node, _)| node))
+  {
+    return admin_err("jump hash node slots must be append-only");
+  }
   if let Err(err) = req.topology.validate(layout) {
     return admin_err(format!("invalid shard topology: {err}"));
   }
@@ -832,6 +846,7 @@ pub(crate) fn candidate_nodes(
     .layout()
     .map(|layout| layout.nodes())
     .unwrap_or_default();
+  candidates.extend(topology.placement_nodes.iter().cloned());
   for group in topology.groups.values() {
     for (nid, node) in &group.replicas {
       candidates
@@ -866,11 +881,17 @@ pub(crate) fn select_split_target_replicas(
     }
   }
   let mut ordered: Vec<&NodeId> = candidates.keys().collect();
+  let ranks: BTreeMap<_, _> = super::placement::replica_order(topology, source_group, candidates)
+    .into_iter()
+    .enumerate()
+    .map(|(rank, node)| (node, rank))
+    .collect();
   ordered.sort_by_key(|nid| {
     (
       collection_load.get(*nid).copied().unwrap_or(0),
       global_load.get(*nid).copied().unwrap_or(0),
       already_in_source.contains(*nid) as usize,
+      ranks.get(*nid).copied().unwrap_or(usize::MAX),
       (*nid).clone(),
     )
   });

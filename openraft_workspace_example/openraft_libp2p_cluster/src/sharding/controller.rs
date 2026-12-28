@@ -3,6 +3,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use futures::StreamExt;
 use openraft::async_runtime::WatchReceiver;
 
 use super::{
@@ -33,6 +34,13 @@ const CUTOVER_ATTEMPTS: usize = 12;
 const MIGRATE_MEMBERSHIP_DEADLINE_SECS: u64 = 90;
 const TARGET_READY_TIMEOUT_SECS: u64 = 45;
 
+#[derive(Default)]
+struct NodeHealth {
+  unavailable_since: BTreeMap<NodeId, Instant>,
+  alive: BTreeSet<NodeId>,
+  last_check: Option<Instant>,
+}
+
 pub(crate) async fn run_shard_supervisor(
   opt: Opt,
   registry: GroupRegistry,
@@ -50,7 +58,7 @@ pub(crate) async fn run_shard_supervisor(
     .unwrap_or(0);
   let mut removal_since: HashMap<GroupId, Instant> = HashMap::new();
   let mut last_init_attempt: HashMap<GroupId, Instant> = HashMap::new();
-  let migration_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+  let migration_lock = std::sync::Arc::new(tokio::sync::Mutex::new(NodeHealth::default()));
   let mut tick = tokio::time::interval(Duration::from_millis(SUPERVISOR_TICK_MS));
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut tick_count: u64 = 0;
@@ -109,9 +117,11 @@ pub(crate) async fn run_shard_supervisor(
       let registry_c = registry.clone();
       let network_c = network.clone();
       tokio::spawn(async move {
-        let _guard = guard;
-        run_tasks_leader_shard_work(&opt_c, &registry_c, &network_c).await;
+        let mut health = guard;
+        run_tasks_leader_shard_work(&opt_c, &registry_c, &network_c, &mut health).await;
       });
+    } else if let Ok(mut health) = migration_lock.try_lock() {
+      *health = NodeHealth::default();
     }
   }
 }
@@ -221,6 +231,7 @@ async fn run_tasks_leader_shard_work(
   opt: &Opt,
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
+  health: &mut NodeHealth,
 ) {
   let Some(tasks_handle) = registry.get(groups::TASKS) else {
     return;
@@ -256,13 +267,95 @@ async fn run_tasks_leader_shard_work(
     return;
   }
 
+  let mut eligible_nodes = registry
+    .layout()
+    .map(|layout| layout.nodes())
+    .unwrap_or_default();
+  if let Some(layout) = registry.layout() {
+    let discovered = network
+      .discovered_shard_nodes(
+        &layout.discovery_id(),
+        Duration::from_millis(opt.shard_node_stability_ms),
+      )
+      .await;
+    eligible_nodes.extend(discovered.clone());
+    let mut nodes = candidate_nodes(registry, &topology);
+    nodes.extend(discovered);
+    let mut next = topology.clone();
+    if super::placement::append_nodes(&mut next, &nodes) {
+      if let Err(err) = cas_topology(registry, network, 4, move |current| {
+        let mut next = current.clone();
+        super::placement::append_nodes(&mut next, &nodes);
+        Ok(next)
+      })
+      .await
+      {
+        tracing::debug!(%err, "discovered shard nodes will be registered again");
+      }
+      return;
+    }
+  }
+
   let now_ms = now_unix_ms();
   if now_ms.saturating_sub(topology.last_migration_unix_ms) < opt.shard_migration_cooldown_ms {
     return;
   }
 
+  if !opt.disable_shard_auto_balance {
+    let all_nodes = candidate_nodes(registry, &topology);
+    if health
+      .last_check
+      .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+    {
+      let checks = futures::stream::iter(all_nodes.keys().cloned().map(|node_id| async move {
+        let alive = is_node_alive(network, &node_id, &opt.id).await;
+        (node_id, alive)
+      }))
+      .buffer_unordered(16)
+      .collect::<Vec<_>>()
+      .await;
+      health.alive.clear();
+      for (node_id, alive) in checks {
+        if alive {
+          health.unavailable_since.remove(&node_id);
+          health.alive.insert(node_id);
+        } else {
+          health
+            .unavailable_since
+            .entry(node_id)
+            .or_insert_with(Instant::now);
+        }
+      }
+      health.last_check = Some(Instant::now());
+    }
+    let unavailable: BTreeSet<_> = health
+      .unavailable_since
+      .iter()
+      .filter(|(_, since)| since.elapsed() >= Duration::from_millis(opt.shard_failure_grace_ms))
+      .map(|(node, _)| node.clone())
+      .collect();
+    let available = eligible_nodes
+      .iter()
+      .filter(|(node, _)| health.alive.contains(*node))
+      .map(|(node, address)| (node.clone(), address.clone()))
+      .collect();
+    if let Some((group_id, targets)) = repair_candidates(&topology, &available, &unavailable)
+      .into_iter()
+      .next()
+    {
+      if let Err(err) = commit_proposed_migration(registry, network, move |current| {
+        build_move_task(registry, current, &group_id, &targets)
+      })
+      .await
+      {
+        tracing::debug!(%err, "shard replica repair will retry");
+      }
+      return;
+    }
+  }
+
   if let Some((group_id, mid_key)) = propose_auto_split(opt, registry, network, &topology).await {
-    let candidates = candidate_nodes(registry, &topology);
+    let candidates = eligible_nodes.clone();
     let checks = candidates.into_iter().map(|(node_id, node)| async move {
       is_node_alive(network, &node_id, &opt.id)
         .await
@@ -295,8 +388,15 @@ async fn run_tasks_leader_shard_work(
   }
 
   if !opt.disable_shard_auto_balance
-    && let Some((group_id, target_nodes)) =
-      propose_auto_balance(registry, network, &topology, &opt.id).await
+    && let Some((group_id, target_nodes)) = propose_auto_balance(
+      registry,
+      network,
+      &topology,
+      &opt.id,
+      &eligible_nodes,
+      &health.alive,
+    )
+    .await
   {
     let result = commit_proposed_migration(registry, network, move |cur| {
       build_move_task(registry, cur, &group_id, &target_nodes)
@@ -398,17 +498,25 @@ async fn propose_auto_balance(
   network: &Libp2pNetworkFactory,
   topology: &ShardTopology,
   local_node_id: &NodeId,
+  all_nodes: &BTreeMap<NodeId, openraft::BasicNode>,
+  alive: &BTreeSet<NodeId>,
 ) -> Option<(GroupId, Vec<NodeId>)> {
   if !topology.migrations.is_empty() {
     return None;
   }
-  let all_nodes = candidate_nodes(registry, topology);
   if all_nodes.len() < 2 {
     return None;
   }
 
   let mut alive_nodes = BTreeMap::new();
-  for (group_id, target_nodes) in balance_candidates(topology, &all_nodes) {
+  for (group_id, target_nodes) in balance_candidates(topology, all_nodes) {
+    if topology.groups[&group_id]
+      .replicas
+      .keys()
+      .any(|node| !alive.contains(node))
+    {
+      continue;
+    }
     let target = target_nodes
       .iter()
       .find(|node| !topology.groups[&group_id].replicas.contains_key(*node))?;
@@ -438,30 +546,42 @@ pub(super) fn balance_candidates(
       continue;
     }
     for nid in tg.replicas.keys() {
-      if let Some(entry) = load.get_mut(nid) {
-        *entry += 1;
-      }
+      *load.entry(nid.clone()).or_default() += 1;
       *collection_load.entry((&tg.collection, nid)).or_default() += 1;
     }
   }
   let mut candidates = Vec::new();
+  let mut ranked_nodes = all_nodes.clone();
+  ranked_nodes.extend(topology.placement_nodes.iter().cloned());
+  for group in topology.groups.values() {
+    ranked_nodes.extend(group.replicas.clone());
+  }
   for (group_id, tg) in &topology.groups {
     if tg.collection == groups::TASKS {
       continue;
     }
+    let ranks: BTreeMap<_, _> = super::placement::replica_order(topology, group_id, &ranked_nodes)
+      .into_iter()
+      .enumerate()
+      .map(|(rank, node)| (node, rank as i128))
+      .collect();
     for source_nid in tg.replicas.keys() {
       for target_nid in all_nodes
         .keys()
         .filter(|node| !tg.replicas.contains_key(*node))
       {
         let global_delta = load[target_nid] - load[source_nid] + 1;
+        let hash_delta = ranks[target_nid] - ranks[source_nid];
         let collection_delta = collection_load
           .get(&(tg.collection.as_str(), target_nid))
           .copied()
           .unwrap_or(0)
           - collection_load[&(tg.collection.as_str(), source_nid)]
           + 1;
-        if collection_delta > 0 || (collection_delta == 0 && global_delta >= 0) {
+        if collection_delta > 0
+          || (collection_delta == 0 && global_delta > 0)
+          || (collection_delta == 0 && global_delta == 0 && hash_delta >= 0)
+        {
           continue;
         }
         let mut target_nodes: Vec<NodeId> = tg
@@ -474,6 +594,7 @@ pub(super) fn balance_candidates(
         candidates.push((
           collection_delta,
           global_delta,
+          hash_delta,
           group_id.clone(),
           target_nodes,
         ));
@@ -483,8 +604,59 @@ pub(super) fn balance_candidates(
   candidates.sort();
   candidates
     .into_iter()
-    .map(|(_, _, group, nodes)| (group, nodes))
+    .map(|(_, _, _, group, nodes)| (group, nodes))
     .collect()
+}
+
+pub(super) fn repair_candidates(
+  topology: &ShardTopology,
+  available: &BTreeMap<NodeId, openraft::BasicNode>,
+  unavailable: &BTreeSet<NodeId>,
+) -> Vec<(GroupId, Vec<NodeId>)> {
+  let mut repairs = Vec::new();
+  for (group_id, group) in &topology.groups {
+    if group.collection == groups::TASKS {
+      continue;
+    }
+    let healthy = group
+      .replicas
+      .keys()
+      .filter(|node| available.contains_key(*node))
+      .count();
+    if healthy < group.replicas.len() / 2 + 1 {
+      continue;
+    }
+    let Some(failed) = group
+      .replicas
+      .keys()
+      .find(|node| unavailable.contains(*node))
+    else {
+      continue;
+    };
+    let targets = available
+      .iter()
+      .filter(|(node, _)| !group.replicas.contains_key(*node))
+      .map(|(node, address)| (node.clone(), address.clone()))
+      .collect();
+    let selected = super::admin::select_split_target_replicas(
+      &targets,
+      topology,
+      &group.collection,
+      group_id,
+      1,
+    );
+    if let Some(target) = selected.into_keys().next() {
+      let mut replicas: Vec<_> = group
+        .replicas
+        .keys()
+        .filter(|node| *node != failed)
+        .cloned()
+        .collect();
+      replicas.push(target);
+      repairs.push((group_id.clone(), replicas));
+    }
+  }
+  repairs
 }
 
 async fn is_node_alive(

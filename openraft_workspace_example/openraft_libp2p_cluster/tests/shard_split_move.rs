@@ -986,6 +986,133 @@ async fn wait_migrations_quiet(http: &reqwest::Client, nodes: &[Node], timeout_s
 }
 
 #[tokio::test]
+async fn gossip_discovers_unassigned_nodes_and_repairs_failed_replicas() {
+  let extra = vec![
+    "--shard-split-keys".into(),
+    "4".into(),
+    "--shard-max-groups-per-collection".into(),
+    "2".into(),
+    "--shard-migration-cooldown-ms".into(),
+    "200".into(),
+    "--shard-node-stability-ms".into(),
+    "2000".into(),
+    "--shard-failure-grace-ms".into(),
+    "2000".into(),
+  ];
+  let (mut cluster, layout_path, _) =
+    spawn_cluster(&[("tasks", &[0, 1, 2]), ("users", &[0, 1, 2])], &extra).await;
+  let http = client();
+  write_kv(
+    &http,
+    &cluster[0],
+    "users",
+    "before-expansion",
+    "durable-value",
+  )
+  .await;
+  wait_topology(
+    &http,
+    &cluster,
+    "all shard nodes admitted",
+    90,
+    |topology| {
+      topology["placement_nodes"]
+        .as_array()
+        .is_some_and(|nodes| nodes.len() == 6)
+    },
+  )
+  .await;
+  for index in 0 .. 12 {
+    write_kv(
+      &http,
+      &cluster[0],
+      "users",
+      &format!("key-{index:02}"),
+      "value",
+    )
+    .await;
+  }
+  let new_nodes: BTreeSet<_> = cluster[3 ..]
+    .iter()
+    .map(|node| node.id.to_string())
+    .collect();
+  let topology = wait_topology(
+    &http,
+    &cluster,
+    "unassigned nodes discovered and assigned",
+    90,
+    |topology| {
+      topology["groups"].as_object().is_some_and(|groups| {
+        groups.values().any(|group| {
+          group["collection"] == "users"
+            && group["replicas"]
+              .as_object()
+              .is_some_and(|replicas| replicas.keys().any(|node| new_nodes.contains(node)))
+        })
+      })
+    },
+  )
+  .await;
+  assert_eq!(topology["placement_nodes"].as_array().unwrap().len(), 6);
+  wait_migrations_quiet(&http, &cluster, 90).await;
+  let topology = wait_topology(&http, &cluster, "settled topology", 10, |topology| {
+    topology["migrations"].as_array().is_some_and(Vec::is_empty)
+  })
+  .await;
+  let (group_id, group) = topology["groups"]
+    .as_object()
+    .unwrap()
+    .iter()
+    .find(|(_, group)| {
+      group["collection"] == "users"
+        && group["replicas"]
+          .as_object()
+          .is_some_and(|replicas| replicas.keys().any(|node| new_nodes.contains(node)))
+    })
+    .unwrap();
+  let group_id = group_id.clone();
+  let replicas = group["replicas"].as_object().unwrap();
+  let failed_index = cluster
+    .iter()
+    .enumerate()
+    .find(|(_, node)| {
+      replicas.contains_key(node.id.as_str()) && new_nodes.contains(node.id.as_str())
+    })
+    .map(|(index, _)| index)
+    .unwrap();
+  let failed_id = cluster[failed_index].id.to_string();
+  cluster[failed_index].stop();
+  let repaired = wait_topology(&http, &cluster, "failed replica replaced", 90, |topology| {
+    topology["groups"][&group_id]["replicas"]
+      .as_object()
+      .is_some_and(|replicas| replicas.len() == 3 && !replicas.contains_key(&failed_id))
+  })
+  .await;
+  assert_eq!(
+    repaired["groups"]["tasks"]["replicas"]
+      .as_object()
+      .unwrap()
+      .len(),
+    3
+  );
+  assert_eq!(
+    read_kv(&http, &cluster[0], "users", "before-expansion").await["value"],
+    "durable-value"
+  );
+  cluster[failed_index].start(&layout_path, &extra);
+  assert!(
+    cluster[failed_index]
+      .directory
+      .join("db/discovery/CURRENT")
+      .exists()
+  );
+  assert_eq!(
+    read_kv(&http, &cluster[failed_index], "users", "before-expansion").await["value"],
+    "durable-value"
+  );
+}
+
+#[tokio::test]
 async fn auto_balance_moves_overloaded_replicas_and_preserves_data() {
   let extra = vec!["--shard-split-keys".to_string(), "0".to_string()];
   let (cluster, _, layout) = spawn_cluster(

@@ -376,3 +376,131 @@ fn balancing_spreads_collections_and_converges_without_oscillation() {
   }
   topology.validate(&layout).unwrap();
 }
+
+#[test]
+fn jump_hash_preserves_primary_slots_when_a_node_is_appended() {
+  let layout = layout();
+  let mut topology = ShardTopology::from_layout(&layout);
+  let nodes = layout.nodes();
+  let newcomer = replica(4103);
+  let mut expanded = nodes.clone();
+  expanded.insert(newcomer.0.clone(), newcomer.1.clone());
+  let original = topology.placement_nodes.clone();
+  assert!(placement::append_nodes(&mut topology, &expanded));
+  assert_eq!(
+    &topology.placement_nodes[.. original.len()],
+    original.as_slice()
+  );
+  assert!(!placement::append_nodes(&mut topology, &expanded));
+  let mut moved = 0;
+  for index in 0 .. 2048 {
+    let group = format!("users-s{index}");
+    let before = placement::replica_order(&ShardTopology::from_layout(&layout), &group, &nodes);
+    let after = placement::replica_order(&topology, &group, &expanded);
+    assert_eq!(after.len(), expanded.len());
+    assert_eq!(after.iter().collect::<BTreeSet<_>>().len(), expanded.len());
+    if before[0] != after[0] {
+      assert_eq!(after[0], newcomer.0);
+      moved += 1;
+    }
+  }
+  assert!(
+    moved > 400 && moved < 1000,
+    "unexpected remapping count: {moved}"
+  );
+  topology.validate(&layout).unwrap();
+}
+
+#[test]
+fn jump_hash_keeps_offline_slots_and_selects_distinct_live_replicas() {
+  let layout = layout();
+  let topology = ShardTopology::from_layout(&layout);
+  let mut nodes = layout.nodes();
+  let offline = nodes.pop_first().unwrap().0;
+  let order = placement::replica_order(&topology, "users", &nodes);
+  assert_eq!(order.len(), nodes.len());
+  assert!(!order.contains(&offline));
+  assert!(placement::replica_order(&topology, "users", &BTreeMap::new()).is_empty());
+  assert_eq!(topology.placement_nodes.len(), 2);
+}
+
+#[test]
+fn topology_supports_old_snapshots_and_rejects_duplicate_slots() {
+  let layout = layout();
+  let mut topology = ShardTopology::from_layout(&layout);
+  let mut encoded = serde_json::to_value(&topology).unwrap();
+  encoded.as_object_mut().unwrap().remove("placement_nodes");
+  let restored: ShardTopology = serde_json::from_value(encoded).unwrap();
+  restored.validate(&layout).unwrap();
+  assert!(restored.placement_nodes.is_empty());
+  topology
+    .placement_nodes
+    .push(topology.placement_nodes[0].clone());
+  assert!(topology.validate(&layout).is_err());
+}
+
+#[test]
+fn replica_repair_preserves_quorum_and_replica_count() {
+  let mut layout = layout();
+  let mut nodes = layout.nodes();
+  let third = replica(4103);
+  let spare = replica(4104);
+  nodes.insert(third.0.clone(), third.1.clone());
+  layout.groups.insert("users".into(), nodes.clone());
+  let mut topology = ShardTopology::from_layout(&layout);
+  nodes.insert(spare.0.clone(), spare.1.clone());
+  placement::append_nodes(&mut topology, &nodes);
+  let failed = topology.groups["users"]
+    .replicas
+    .keys()
+    .next()
+    .unwrap()
+    .clone();
+  let available = nodes
+    .iter()
+    .filter(|(node, _)| *node != &failed)
+    .map(|(node, address)| (node.clone(), address.clone()))
+    .collect();
+  let repairs =
+    controller::repair_candidates(&topology, &available, &BTreeSet::from([failed.clone()]));
+  let targets = &repairs
+    .iter()
+    .find(|(group, _)| group == "users")
+    .unwrap()
+    .1;
+  assert_eq!(targets.len(), 3);
+  assert_eq!(targets.iter().collect::<BTreeSet<_>>().len(), 3);
+  assert!(!targets.contains(&failed));
+  assert!(targets.contains(&spare.0));
+  assert!(repairs.iter().all(|(group, _)| group != groups::TASKS));
+  let unavailable: BTreeSet<_> = topology.groups["users"]
+    .replicas
+    .keys()
+    .take(2)
+    .cloned()
+    .collect();
+  let available = nodes
+    .into_iter()
+    .filter(|(node, _)| !unavailable.contains(node))
+    .collect();
+  assert!(
+    controller::repair_candidates(&topology, &available, &unavailable)
+      .iter()
+      .all(|(group, _)| group != "users")
+  );
+}
+
+#[test]
+fn discovered_nodes_become_valid_migration_targets() {
+  let layout = layout();
+  let registry = crate::GroupRegistry::with_layout(layout.clone());
+  let mut topology = ShardTopology::from_layout(&layout);
+  let newcomer = replica(4103);
+  placement::append_nodes(&mut topology, &BTreeMap::from([newcomer.clone()]));
+  let task = admin::build_move_task(&registry, &topology, "users", &[newcomer.0.clone()]).unwrap();
+  assert_eq!(task.target_replicas, BTreeMap::from([newcomer]));
+  assert_eq!(layout.discovery_id(), layout.clone().discovery_id());
+  let mut other = layout.clone();
+  other.groups.remove("orders");
+  assert_ne!(layout.discovery_id(), other.discovery_id());
+}

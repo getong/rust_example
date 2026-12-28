@@ -302,6 +302,20 @@ pub struct Opt {
   #[arg(long)]
   pub disable_shard_auto_balance: bool,
 
+  #[arg(
+    long,
+    default_value_t = 5_000,
+    help = "Stable announcement time before a discovered node can host shards"
+  )]
+  pub shard_node_stability_ms: u64,
+
+  #[arg(
+    long,
+    default_value_t = 30_000,
+    help = "Continuous unavailability before replacing a shard replica"
+  )]
+  pub shard_failure_grace_ms: u64,
+
   /// Address advertised in OpenRaft membership. Defaults to --listen with /p2p/<id> appended.
   #[arg(long)]
   pub advertise: Option<String>,
@@ -797,14 +811,6 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
       .filter(|t| t.validate(layout).is_ok())
   });
   if let Some(layout) = &layout {
-    let local_in_topology = cached_topology.as_ref().is_some_and(|t| {
-      !t.local_group_specs(&opt.id).is_empty()
-    });
-    anyhow::ensure!(
-      !layout.local_groups(&opt.id).is_empty() || local_in_topology,
-      "node {} has no replicas assigned in shard layout",
-      opt.id
-    );
     layout.persist(&opt.db)?;
     layout.check_membership_with_topology(&opt.db, &opt.id, cached_topology.as_ref())?;
   } else {
@@ -818,16 +824,15 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
   let listen_addr = parse_listen_addr(&opt)?;
 
   let timeout = Duration::from_secs(5);
-  let (libp2p, cmd_rx_high, cmd_rx_low) =
+  let (mut libp2p, cmd_rx_high, cmd_rx_low) =
     build_libp2p_handles(timeout, identity.local_peer_id.clone());
+  libp2p.network = libp2p.network.with_discovery_store(&opt.db).await?;
 
   let group_ids = layout
     .as_ref()
-    .map_or_else(groups::all, |layout| {
-      match &cached_topology {
-        Some(topology) => topology.local_group_specs(&opt.id).into_keys().collect(),
-        None => layout.local_groups(&opt.id),
-      }
+    .map_or_else(groups::all, |layout| match &cached_topology {
+      Some(topology) => topology.local_group_specs(&opt.id).into_keys().collect(),
+      None => layout.local_groups(&opt.id),
     });
   let advertise_addr = local_advertise_addr(&opt)?;
   let mut configured_nodes = configured_nodes(&opt)?;
@@ -886,6 +891,7 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
   );
 
   let members = register_members(&libp2p.network, &configured_nodes).await?;
+  libp2p.network.reconnect_discovered_peers().await;
   maybe_bootstrap(&libp2p.client, &configured_bootstrap_nodes, &opt.id).await;
 
   // Dials issued by register_members are fire-and-forget; wait a short window
@@ -924,11 +930,8 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
   registry.set(group_handles);
   register_wasm_kv_reader(&registry);
   if let Some(tasks_handle) = registry.get(groups::TASKS)
-    && let Ok(topology) = crate::sharding::admin::read_topology_for_tasks_group(
-      &registry,
-      &tasks_handle.kv_data,
-    )
-    .await
+    && let Ok(topology) =
+      crate::sharding::admin::read_topology_for_tasks_group(&registry, &tasks_handle.kv_data).await
   {
     registry.set_shard_topology(topology);
   }
@@ -978,6 +981,10 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
     advertise_addr.clone(),
     libp2p.network.clone(),
     libp2p.kv_client.clone(),
+    registry
+      .layout()
+      .map(|layout| layout.discovery_id())
+      .unwrap_or_default(),
     signal_shutdown.shutdown_rx(),
   ));
 

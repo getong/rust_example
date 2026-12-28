@@ -25,7 +25,7 @@ pub(crate) async fn handle_swarm_event(
   dispatcher: Arc<dyn SwarmRequestDispatcher>,
   registry: &crate::GroupRegistry,
   cmd_tx: &CommandSenders,
-  announce_tx: &mpsc::Sender<Vec<u8>>,
+  announce_tx: &mpsc::Sender<(Option<libp2p::PeerId>, Vec<u8>)>,
   state: &mut SwarmState,
 ) {
   match event {

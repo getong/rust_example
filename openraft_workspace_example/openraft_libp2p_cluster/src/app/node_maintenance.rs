@@ -156,6 +156,7 @@ pub(crate) async fn run_node_announcer(
   advertise_addr: String,
   network: Libp2pNetworkFactory,
   kv_client: KvClient,
+  shard_layout_id: String,
   mut shutdown_rx: crate::signal::ShutdownRx,
 ) {
   use prost::Message as _;
@@ -173,6 +174,7 @@ pub(crate) async fn run_node_announcer(
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default(),
       announce_interval_ms: interval.as_millis() as u64,
+      shard_layout_id: shard_layout_id.clone(),
     };
     kv_client
       .publish_gossipsub(NODE_ANNOUNCE_TOPIC, announcement.encode_to_vec())

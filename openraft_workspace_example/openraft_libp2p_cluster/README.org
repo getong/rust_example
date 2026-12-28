@@ -83,7 +83,8 @@ cargo test -p openraft_libp2p_cluster --test sharding -- --nocapture
 启动参数为 =--shard-layout layout.json --disable-sqlite-cache=，不要求
 =--bootstrap-node=；每个 group 用布局中相同的完整副本表初始化。
 group 名只允许 ASCII 字母、数字、下划线和连字符。布局必须包含 =tasks=，
-每个启动的节点至少负责一个 group。不负责 =tasks= 的节点通过 RPC 访问任务 API。
+节点可以暂不负责任何 group，作为等待分片分配的容量节点运行 HTTP 和 libp2p 服务。
+不负责 =tasks= 的节点通过 RPC 访问任务 API。
 =GET /rocksdb/entries= 仍只查看本机磁盘，可用于核实集合并未落在非副本节点。
 非副本节点忽略其他集合的 gossip 快照公告和分块，不在内存中累积整份远程集合快照。
 未指定 =group_id= 时优先使用全局 =users= 集合。
@@ -106,6 +107,39 @@ group 名只允许 ASCII 字母、数字、下划线和连字符。布局必须�
 自动副本均衡优先分散同一集合的分片，再减少节点的总副本数差异；每次只替换一个副本，
 保持副本数不变，并检查目标节点可达。=--disable-shard-auto-balance= 可关闭自动均衡。
 当前均衡指标是分片副本数，尚未按字节容量、QPS 或磁盘利用率加权。
+
+副本放置使用固定种子的 =jumphash= 确定优先顺序，在集合负载和总负载相同时选择更优的
+哈希位置。业务 key 仍通过已提交拓扑中的范围路由，哈希结果不会直接改变读写归属；
+实际副本变化必须经过原有的 learner 追平与 membership 迁移流程。
+=tasks= 保存追加式 =placement_nodes= 槽位表，节点离线不删除槽位，也不重排已有槽位。
+对完整候选表的主槽位而言，追加一个节点只会把部分映射移到新槽位；副本去重、离线回退
+和负载均衡可能产生额外迁移。旧拓扑缺少该字段时仍可读取，leader 会自动补齐。
+
+节点通过签名的 gossipsub 自公告传播地址和布局标识。接收方校验公告发送者、节点 ID
+与地址中的 peer ID 一致；只有使用相同布局、近期仍在线且持续稳定至少
+=--shard-node-stability-ms 5000= 毫秒的动态节点，才进入自动调度候选集合。
+布局标识由完整初始布局确定，用于区分配置和分片能力，不代替网络接入授权。
+发现的地址与布局标识保存在 =db/discovery/= RocksDB 中；重启最多主动连接八个缓存节点，
+但缓存不会恢复在线状态或稳定期，动态节点需要新的公告才能再次参与自动调度。
+
+扩容容量节点无需修改初始布局里的副本表。将同一个布局文件复制到新机器，使用新的身份、
+监听地址和空数据目录启动；新节点连接布局中的种子节点后发布公告，控制组 leader 自动
+登记槽位，并按负载和 JumpHash 优先级串行迁移副本。所有实例应使用相同版本的程序。
+
+#+begin_src shell
+cargo run -p openraft_libp2p_cluster --bin openraft_libp2p_cluster -- \
+  --id <new-peer-id> \
+  --listen /ip4/0.0.0.0/tcp/4401 \
+  --advertise /ip4/10.0.0.7/tcp/4401/p2p/<new-peer-id> \
+  --http 0.0.0.0:3401 --db /data/node7 --key /data/node7.key \
+  --shard-layout layout.json --disable-sqlite-cache
+#+end_src
+
+leader 定期探测已知节点。副本持续不可达超过 =--shard-failure-grace-ms 30000= 毫秒后，
+若源分片仍有可达多数派，优先在稳定且可达的节点上补齐一个副本，再继续拆分和均衡。
+短暂失联不会触发这项故障替换；leader 更换会重新观察故障宽限期。任务控制组本身不自动
+搬迁，源分片已经失去多数派时也不会创建替代的空分片。
+=--disable-shard-auto-balance= 同时关闭自动故障替换，手工迁移仍可使用。
 
 拆分先在源副本组提交增量跟踪记录，后台分页预拷贝，期间源分片继续处理读写。
 用户写入和删除的 key 与增量标记在同一个 Raft 状态机批次持久化。
@@ -134,6 +168,9 @@ curl -X POST http://127.0.0.1:3401/shards/move \
   -d '{"group_id":"users-s1","target_nodes":["<peer-id-4>","<peer-id-5>","<peer-id-6>"],"wait":true}'
 
 cargo test -p openraft_libp2p_cluster --test shard_split_move -- --test-threads=1
+
+cargo test -p openraft_libp2p_cluster --test shard_split_move \
+  gossip_discovers_unassigned_nodes_and_repairs_failed_replicas -- --nocapture
 #+end_src
 
 =wait=true= 等待到完成或超时，尚未完成时返回 HTTP 202，任务会继续执行；
