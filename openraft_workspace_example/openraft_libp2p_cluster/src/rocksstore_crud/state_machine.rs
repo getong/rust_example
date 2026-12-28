@@ -226,6 +226,521 @@ mod tests {
     }
   }
 
+  fn req_entry(index: u64, req: types_kv::Request) -> <TypeConfig as RaftTypeConfig>::Entry {
+    <TypeConfig as RaftTypeConfig>::Entry::new(log_id(index), EntryPayload::Normal(req))
+  }
+
+  async fn apply_reqs(sm: &mut RocksStateMachine, base: u64, reqs: Vec<types_kv::Request>) {
+    let entries: Vec<_> = reqs
+      .into_iter()
+      .enumerate()
+      .map(|(i, r)| req_entry(base + i as u64, r))
+      .collect();
+    apply_entries(sm, entries).await;
+  }
+
+  async fn assert_both_views(sm: &RocksStateMachine, key: &str, expected: Option<&str>) {
+    let cf = sm.db.cf_handle(SM_DATA_CF).unwrap();
+    let in_db = sm
+      .db
+      .get_cf(&cf, key.as_bytes())
+      .unwrap()
+      .map(|v| String::from_utf8(v.to_vec()).unwrap());
+    assert_eq!(
+      in_db.as_deref(),
+      expected,
+      "rocksdb value mismatch for key {key:?}"
+    );
+    let in_mem = sm.data.read().await.get(key).cloned();
+    assert_eq!(
+      in_mem.as_deref(),
+      expected,
+      "memory map mismatch for key {key:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn shard_fence_cas_and_range_ops_are_atomic() {
+    use types_kv::KvPair;
+
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let (_log_store, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+      .await
+      .expect("open store");
+
+    apply_reqs(
+      &mut sm,
+      1,
+      vec![
+        types_kv::Request::Set {
+          key: "a".into(),
+          value: "1".into(),
+        },
+        types_kv::Request::Set {
+          key: "b".into(),
+          value: "2".into(),
+        },
+        types_kv::Request::Set {
+          key: "c".into(),
+          value: "3".into(),
+        },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, "b", Some("2")).await;
+
+    apply_reqs(
+      &mut sm,
+      10,
+      vec![types_kv::Request::FenceRange {
+        id: "f1".into(),
+        start: Some("b".into()),
+        end: None,
+      }],
+    )
+    .await;
+    assert!(
+      sm.data
+        .read()
+        .await
+        .get(types_kv::RANGE_FENCE_STATE_KEY)
+        .is_some()
+    );
+
+    apply_reqs(
+      &mut sm,
+      20,
+      vec![
+        types_kv::Request::Set {
+          key: "b".into(),
+          value: "changed".into(),
+        },
+        types_kv::Request::Set {
+          key: "d".into(),
+          value: "blocked".into(),
+        },
+        types_kv::Request::Delete { key: "c".into() },
+        types_kv::Request::Set {
+          key: "a".into(),
+          value: "10".into(),
+        },
+        types_kv::Request::ApplyRange {
+          start: None,
+          end: None,
+          clear_range: true,
+          entries: Vec::new(),
+        },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, "b", Some("2")).await;
+    assert_both_views(&sm, "d", None).await;
+    assert_both_views(&sm, "c", Some("3")).await;
+    assert_both_views(&sm, "a", Some("10")).await;
+
+    apply_reqs(
+      &mut sm,
+      30,
+      vec![
+        types_kv::Request::ShardTopologyCas {
+          expected_version: 5,
+          data: "{\"v\":99}".into(),
+        },
+        types_kv::Request::ShardTopologyCas {
+          expected_version: 0,
+          data: "{\"v\":1}".into(),
+        },
+        types_kv::Request::ShardTopologyCas {
+          expected_version: 0,
+          data: "{\"v\":2}".into(),
+        },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, types_kv::SHARD_TOPOLOGY_VERSION_KEY, Some("1")).await;
+    assert_both_views(&sm, types_kv::SHARD_TOPOLOGY_KEY, Some("{\"v\":1}")).await;
+
+    let target_temp = tempfile::tempdir().expect("target temp dir");
+    let (_ls2, mut target_sm) = rocksstore_crud::new::<TypeConfig, _>(target_temp.path())
+      .await
+      .expect("open target store");
+    apply_reqs(
+      &mut target_sm,
+      1,
+      vec![
+        types_kv::Request::Set {
+          key: "b".into(),
+          value: "stale".into(),
+        },
+        types_kv::Request::Set {
+          key: "e".into(),
+          value: "stale-e".into(),
+        },
+        types_kv::Request::Set {
+          key: "stale-only".into(),
+          value: "x".into(),
+        },
+        types_kv::Request::Set {
+          key: "\0keep-internal".into(),
+          value: "internal".into(),
+        },
+      ],
+    )
+    .await;
+    apply_reqs(
+      &mut target_sm,
+      10,
+      vec![
+        types_kv::Request::Set {
+          key: "e".into(),
+          value: "same-batch".into(),
+        },
+        types_kv::Request::ApplyRange {
+          start: Some("b".into()),
+          end: Some("f".into()),
+          clear_range: true,
+          entries: vec![
+            KvPair {
+              key: "b".into(),
+              value: "20".into(),
+            },
+            KvPair {
+              key: "c".into(),
+              value: "30".into(),
+            },
+          ],
+        },
+        types_kv::Request::DeleteRange {
+          start: Some("c".into()),
+          end: None,
+        },
+      ],
+    )
+    .await;
+    assert_both_views(&target_sm, "b", Some("20")).await;
+    assert_both_views(&target_sm, "c", None).await;
+    assert_both_views(&target_sm, "e", None).await;
+    assert_both_views(&target_sm, "stale-only", None).await;
+    assert_both_views(&target_sm, "\0keep-internal", Some("internal")).await;
+  }
+
+  #[tokio::test]
+  async fn range_migration_tracks_live_writes_and_deletes_across_restart() {
+    use types_kv::{KvPair, MigrationEntry, RangeFence, Request};
+
+    let temp = tempfile::tempdir().unwrap();
+    let range = RangeFence {
+      id: "mig-live".into(),
+      start: None,
+      end: Some("z".into()),
+    };
+    {
+      let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+        .await
+        .unwrap();
+      apply_reqs(
+        &mut sm,
+        1,
+        vec![
+          Request::Set {
+            key: "".into(),
+            value: "empty".into(),
+          },
+          Request::Set {
+            key: "b".into(),
+            value: "old".into(),
+          },
+        ],
+      )
+      .await;
+      let reader = crate::store::KvData::open(sm.db(), temp.path()).unwrap();
+      let (page, done) = reader
+        .entries_in_range(None, None, None, 1, 1024)
+        .await
+        .unwrap();
+      assert!(!done);
+      assert_eq!(page, vec![(String::new(), "empty".into())]);
+      assert_eq!(
+        reader.user_range_stats(&None, &None).await.unwrap(),
+        (2, Some("b".into()))
+      );
+      apply_reqs(
+        &mut sm,
+        3,
+        vec![
+          Request::BeginRangeMigration {
+            range: range.clone(),
+          },
+          Request::Set {
+            key: "a".into(),
+            value: "new".into(),
+          },
+          Request::BatchSet {
+            entries: vec![KvPair {
+              key: "b".into(),
+              value: "updated".into(),
+            }],
+          },
+          Request::Delete { key: "".into() },
+          Request::Delete {
+            key: "missing".into(),
+          },
+          Request::Set {
+            key: "zz".into(),
+            value: "outside".into(),
+          },
+        ],
+      )
+      .await;
+      assert_both_views(&sm, "a", Some("new")).await;
+      assert_both_views(&sm, "b", Some("updated")).await;
+      assert_both_views(&sm, "", None).await;
+    }
+    let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+      .await
+      .unwrap();
+    let reader = crate::store::KvData::open(sm.db(), temp.path()).unwrap();
+    let (first, done) = reader
+      .migration_changes(range.id.clone(), None, 2, 1024)
+      .await
+      .unwrap();
+    assert!(!done);
+    assert_eq!(
+      first,
+      vec![
+        MigrationEntry {
+          key: "".into(),
+          value: None
+        },
+        MigrationEntry {
+          key: "a".into(),
+          value: Some("new".into())
+        },
+      ]
+    );
+    let (last, done) = reader
+      .migration_changes(range.id.clone(), Some("a".into()), 2, 1024)
+      .await
+      .unwrap();
+    assert!(done);
+    assert_eq!(
+      last,
+      vec![
+        MigrationEntry {
+          key: "b".into(),
+          value: Some("updated".into())
+        },
+        MigrationEntry {
+          key: "missing".into(),
+          value: None
+        },
+      ]
+    );
+    apply_reqs(
+      &mut sm,
+      20,
+      vec![
+        Request::FenceRange {
+          id: range.id.clone(),
+          start: range.start.clone(),
+          end: range.end.clone(),
+        },
+        Request::Set {
+          key: "a".into(),
+          value: "blocked".into(),
+        },
+        Request::CompleteRangeMigration {
+          id: range.id.clone(),
+        },
+        Request::CompleteRangeMigration {
+          id: range.id.clone(),
+        },
+        Request::BeginRangeMigration {
+          range: range.clone(),
+        },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, "a", None).await;
+    assert_both_views(&sm, "zz", Some("outside")).await;
+    assert_both_views(&sm, types_kv::RANGE_MIGRATION_STATE_KEY, None).await;
+    assert!(
+      reader
+        .migration_changes(range.id, None, 10, 1024)
+        .await
+        .unwrap()
+        .0
+        .is_empty()
+    );
+  }
+
+  #[tokio::test]
+  async fn import_attempts_reject_delayed_batches_and_preserve_sealed_data() {
+    use types_kv::{MigrationEntry, RangeFence, RangeImport, Request};
+
+    let temp = tempfile::tempdir().unwrap();
+    let range = RangeFence {
+      id: "mig-import".into(),
+      start: None,
+      end: None,
+    };
+    {
+      let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+        .await
+        .unwrap();
+      apply_reqs(
+        &mut sm,
+        1,
+        vec![
+          Request::PrepareRangeImport {
+            range: range.clone(),
+            attempt: 10,
+          },
+          Request::ImportMigrationBatch {
+            id: range.id.clone(),
+            attempt: 10,
+            batch_seq: 0,
+            entries: vec![
+              MigrationEntry {
+                key: "".into(),
+                value: Some("empty".into()),
+              },
+              MigrationEntry {
+                key: "a".into(),
+                value: Some("old".into()),
+              },
+            ],
+          },
+          Request::PrepareRangeImport {
+            range: range.clone(),
+            attempt: 20,
+          },
+          Request::ImportMigrationBatch {
+            id: range.id.clone(),
+            attempt: 20,
+            batch_seq: 0,
+            entries: vec![
+              MigrationEntry {
+                key: "a".into(),
+                value: Some("current".into()),
+              },
+              MigrationEntry {
+                key: "gone".into(),
+                value: Some("delete-me".into()),
+              },
+            ],
+          },
+          Request::ImportMigrationBatch {
+            id: range.id.clone(),
+            attempt: 20,
+            batch_seq: 1,
+            entries: vec![
+              MigrationEntry {
+                key: "gone".into(),
+                value: None,
+              },
+              MigrationEntry {
+                key: "a".into(),
+                value: Some("latest".into()),
+              },
+            ],
+          },
+          Request::ImportMigrationBatch {
+            id: range.id.clone(),
+            attempt: 20,
+            batch_seq: 0,
+            entries: vec![MigrationEntry {
+              key: "a".into(),
+              value: Some("delayed-same-attempt".into()),
+            }],
+          },
+          Request::ImportMigrationBatch {
+            id: range.id.clone(),
+            attempt: 20,
+            batch_seq: 3,
+            entries: vec![MigrationEntry {
+              key: "a".into(),
+              value: Some("out-of-order".into()),
+            }],
+          },
+          Request::SealRangeImport {
+            id: range.id.clone(),
+            attempt: 20,
+            batches: 4,
+          },
+          Request::PrepareRangeImport {
+            range: range.clone(),
+            attempt: 10,
+          },
+          Request::ImportMigrationBatch {
+            id: range.id.clone(),
+            attempt: 10,
+            batch_seq: 0,
+            entries: vec![MigrationEntry {
+              key: "a".into(),
+              value: Some("delayed".into()),
+            }],
+          },
+          Request::SealRangeImport {
+            id: range.id.clone(),
+            attempt: 10,
+            batches: 1,
+          },
+        ],
+      )
+      .await;
+      let state: RangeImport =
+        sonic_rs::from_str(&sm.data.read().await[types_kv::RANGE_IMPORT_STATE_KEY]).unwrap();
+      assert!(!state.sealed);
+      assert_eq!(state.attempt, 20);
+      assert_both_views(&sm, "a", Some("latest")).await;
+      assert_both_views(&sm, "", None).await;
+      assert_both_views(&sm, "gone", None).await;
+      apply_reqs(
+        &mut sm,
+        30,
+        vec![Request::SealRangeImport {
+          id: range.id.clone(),
+          attempt: 20,
+          batches: 2,
+        }],
+      )
+      .await;
+    }
+    let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+      .await
+      .unwrap();
+    apply_reqs(
+      &mut sm,
+      40,
+      vec![
+        Request::Set {
+          key: "a".into(),
+          value: "after-cutover".into(),
+        },
+        Request::PrepareRangeImport {
+          range: range.clone(),
+          attempt: 50,
+        },
+        Request::ImportMigrationBatch {
+          id: range.id.clone(),
+          attempt: 20,
+          batch_seq: 2,
+          entries: vec![MigrationEntry {
+            key: "a".into(),
+            value: Some("delayed-after-seal".into()),
+          }],
+        },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, "a", Some("after-cutover")).await;
+    let state: RangeImport =
+      sonic_rs::from_str(&sm.data.read().await[types_kv::RANGE_IMPORT_STATE_KEY]).unwrap();
+    assert!(state.sealed);
+    assert_eq!(state.attempt, 20);
+  }
+
   #[tokio::test]
   async fn rocks_state_machine_reopens_rocksdb_data_and_meta() {
     let temp = tempfile::tempdir().expect("create temp dir");
@@ -397,6 +912,544 @@ fn apply_memory_changes(map: &mut BTreeMap<String, String>, changes: Vec<DataCha
         map.remove(&key);
       }
     }
+  }
+}
+
+fn read_sm_value(
+  db: &DB,
+  cf_data: &impl rocksdb::AsColumnFamilyRef,
+  overlay: &HashMap<String, Option<String>>,
+  key: &str,
+) -> io::Result<Option<String>> {
+  if let Some(pending) = overlay.get(key) {
+    return Ok(pending.clone());
+  }
+  db.get_cf(cf_data, key.as_bytes())
+    .map_err(|err| io::Error::other(err.to_string()))?
+    .map(|bytes| String::from_utf8(bytes).map_err(io::Error::other))
+    .transpose()
+}
+
+fn read_range_fences(
+  db: &DB,
+  cf_data: &impl rocksdb::AsColumnFamilyRef,
+  overlay: &HashMap<String, Option<String>>,
+) -> io::Result<Vec<types_kv::RangeFence>> {
+  match read_sm_value(db, cf_data, overlay, types_kv::RANGE_FENCE_STATE_KEY)? {
+    Some(raw) if !raw.is_empty() => sonic_rs::from_str(&raw)
+      .map_err(|err| io::Error::other(format!("decode range fences: {err}"))),
+    _ => Ok(Vec::new()),
+  }
+}
+
+fn range_upper_bytes(end: &Option<String>) -> Vec<u8> {
+  end
+    .as_deref()
+    .map(|s| s.as_bytes().to_vec())
+    .unwrap_or_else(|| vec![0xFF; 8])
+}
+
+fn range_lower_user_bytes(start: &Option<String>) -> Vec<u8> {
+  start
+    .as_deref()
+    .map(|s| s.as_bytes().to_vec())
+    .filter(|bytes| bytes.as_slice() >= b"\x01".as_slice())
+    .unwrap_or_else(|| b"\x01".to_vec())
+}
+
+fn record_kv_write(
+  batch: &mut rocksdb::WriteBatch,
+  cf_data: &impl rocksdb::AsColumnFamilyRef,
+  overlay: &mut HashMap<String, Option<String>>,
+  data_changes: &mut Vec<DataChange>,
+  key: String,
+  value: Option<String>,
+) {
+  match &value {
+    Some(value) => batch.put_cf(cf_data, key.as_bytes(), value.as_bytes()),
+    None => batch.delete_cf(cf_data, key.as_bytes()),
+  }
+  overlay.insert(key.clone(), value.clone());
+  match value {
+    Some(value) => data_changes.push(DataChange::Set { key, value }),
+    None => data_changes.push(DataChange::Delete { key }),
+  }
+}
+
+fn apply_range_delete(
+  db: &DB,
+  cf_data: &impl rocksdb::AsColumnFamilyRef,
+  batch: &mut rocksdb::WriteBatch,
+  overlay: &mut HashMap<String, Option<String>>,
+  data_changes: &mut Vec<DataChange>,
+  start: &Option<String>,
+  end: &Option<String>,
+) -> io::Result<()> {
+  let mut keys_to_delete = std::collections::BTreeSet::new();
+  let lower = range_lower_user_bytes(start);
+  let upper = range_upper_bytes(end);
+  if lower < upper {
+    let iter = db.iterator_cf(
+      cf_data,
+      rocksdb::IteratorMode::From(lower.as_slice(), rocksdb::Direction::Forward),
+    );
+    for item in iter {
+      let (key, _) = item.map_err(|err| io::Error::other(err.to_string()))?;
+      if key.as_ref() >= upper.as_slice() {
+        break;
+      }
+      if key.starts_with(types_kv::INTERNAL_KEY_PREFIX.as_bytes()) {
+        continue;
+      }
+      let key = String::from_utf8(key.into_vec()).map_err(io::Error::other)?;
+      if types_kv::key_in_bounds(&key, start, end) {
+        keys_to_delete.insert(key);
+      }
+    }
+  }
+  for key in overlay.keys() {
+    if !key.starts_with(types_kv::INTERNAL_KEY_PREFIX) && types_kv::key_in_bounds(key, start, end) {
+      keys_to_delete.insert(key.clone());
+    }
+  }
+  if types_kv::key_in_bounds("", start, end) {
+    let empty_exists = match overlay.get("") {
+      Some(value) => value.is_some(),
+      None => db
+        .get_cf(cf_data, b"")
+        .map_err(|err| io::Error::other(err.to_string()))?
+        .is_some(),
+    };
+    if empty_exists {
+      keys_to_delete.insert(String::new());
+    }
+  }
+  for key in keys_to_delete {
+    record_kv_write(batch, cf_data, overlay, data_changes, key, None);
+  }
+  Ok(())
+}
+
+fn apply_kv_write_request(
+  db: &DB,
+  cf_data: &impl rocksdb::AsColumnFamilyRef,
+  batch: &mut rocksdb::WriteBatch,
+  overlay: &mut HashMap<String, Option<String>>,
+  data_changes: &mut Vec<DataChange>,
+  req: types_kv::Request,
+  responder_present: bool,
+) -> io::Result<types_kv::Response> {
+  let changes_start = data_changes.len();
+  let response = apply_kv_write_request_inner(
+    db,
+    cf_data,
+    batch,
+    overlay,
+    data_changes,
+    req,
+    responder_present,
+  )?;
+  if let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_MIGRATION_STATE_KEY)? {
+    let range: types_kv::RangeFence = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+    let prefix = types_kv::migration_dirty_prefix(&range.id);
+    let dirty_keys: std::collections::BTreeSet<String> = data_changes[changes_start ..]
+      .iter()
+      .filter_map(|change| {
+        let key = match change {
+          DataChange::Set { key, .. } | DataChange::Delete { key } => key,
+        };
+        (!key.starts_with(types_kv::INTERNAL_KEY_PREFIX) && range.contains(key))
+          .then(|| format!("{prefix}{key}"))
+      })
+      .collect();
+    for key in dirty_keys {
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        key,
+        Some(String::new()),
+      );
+    }
+  }
+  Ok(response)
+}
+
+fn apply_kv_write_request_inner(
+  db: &DB,
+  cf_data: &impl rocksdb::AsColumnFamilyRef,
+  batch: &mut rocksdb::WriteBatch,
+  overlay: &mut HashMap<String, Option<String>>,
+  data_changes: &mut Vec<DataChange>,
+  req: types_kv::Request,
+  responder_present: bool,
+) -> io::Result<types_kv::Response> {
+  use types_kv::Request;
+  match req {
+    Request::Set { key, value } => {
+      if !key.starts_with(types_kv::INTERNAL_KEY_PREFIX)
+        && read_range_fences(db, cf_data, overlay)?
+          .iter()
+          .any(|fence| fence.contains(&key))
+      {
+        return Ok(types_kv::Response::new(types_kv::RANGE_FENCED_RESPONSE));
+      }
+      let response = if responder_present {
+        types_kv::Response::new(value.clone())
+      } else {
+        types_kv::Response::none()
+      };
+      record_kv_write(batch, cf_data, overlay, data_changes, key, Some(value));
+      Ok(response)
+    }
+    Request::Delete { key } => {
+      if !key.starts_with(types_kv::INTERNAL_KEY_PREFIX)
+        && read_range_fences(db, cf_data, overlay)?
+          .iter()
+          .any(|fence| fence.contains(&key))
+      {
+        return Ok(types_kv::Response::new(types_kv::RANGE_FENCED_RESPONSE));
+      }
+      record_kv_write(batch, cf_data, overlay, data_changes, key, None);
+      Ok(types_kv::Response::none())
+    }
+    Request::BatchSet { entries } => {
+      let fences = read_range_fences(db, cf_data, overlay)?;
+      if entries.iter().any(|entry| {
+        !entry.key.starts_with(types_kv::INTERNAL_KEY_PREFIX)
+          && fences.iter().any(|fence| fence.contains(&entry.key))
+      }) {
+        return Ok(types_kv::Response::new(types_kv::RANGE_FENCED_RESPONSE));
+      }
+      for entry in entries {
+        if !entry.key.starts_with(types_kv::INTERNAL_KEY_PREFIX) {
+          record_kv_write(
+            batch,
+            cf_data,
+            overlay,
+            data_changes,
+            entry.key,
+            Some(entry.value),
+          );
+        }
+      }
+      Ok(types_kv::Response::none())
+    }
+    Request::ApplyRange {
+      start,
+      end,
+      clear_range,
+      entries,
+    } => {
+      let fences = read_range_fences(db, cf_data, overlay)?;
+      let blocked = entries.iter().any(|entry| {
+        !entry.key.starts_with(types_kv::INTERNAL_KEY_PREFIX)
+          && fences.iter().any(|fence| fence.contains(&entry.key))
+      }) || (clear_range
+        && fences
+          .iter()
+          .any(|fence| types_kv::bounds_overlap(&fence.start, &fence.end, &start, &end)));
+      if blocked {
+        return Ok(types_kv::Response::new(types_kv::RANGE_FENCED_RESPONSE));
+      }
+      if clear_range {
+        apply_range_delete(db, cf_data, batch, overlay, data_changes, &start, &end)?;
+      }
+      for entry in entries {
+        if !entry.key.starts_with(types_kv::INTERNAL_KEY_PREFIX)
+          && types_kv::key_in_bounds(&entry.key, &start, &end)
+        {
+          record_kv_write(
+            batch,
+            cf_data,
+            overlay,
+            data_changes,
+            entry.key,
+            Some(entry.value),
+          );
+        }
+      }
+      Ok(types_kv::Response::none())
+    }
+    Request::DeleteRange { start, end } => {
+      apply_range_delete(db, cf_data, batch, overlay, data_changes, &start, &end)?;
+      Ok(types_kv::Response::none())
+    }
+    Request::FenceRange { id, start, end } => {
+      let mut fences = read_range_fences(db, cf_data, overlay)?;
+      if !fences.iter().any(|fence| fence.id == id) {
+        fences.push(types_kv::RangeFence { id, start, end });
+        let encoded = sonic_rs::to_string(&fences)
+          .map_err(|err| io::Error::other(format!("encode range fences: {err}")))?;
+        record_kv_write(
+          batch,
+          cf_data,
+          overlay,
+          data_changes,
+          types_kv::RANGE_FENCE_STATE_KEY.to_string(),
+          Some(encoded),
+        );
+      }
+      Ok(types_kv::Response::none())
+    }
+    Request::BeginRangeMigration { range } => {
+      if read_sm_value(
+        db,
+        cf_data,
+        overlay,
+        &format!("\0__migration_completed/{}", range.id),
+      )?
+      .is_some()
+      {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      }
+      if let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_MIGRATION_STATE_KEY)? {
+        let current: types_kv::RangeFence = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+        if current != range {
+          return Ok(types_kv::Response::new(
+            types_kv::MIGRATION_REJECTED_RESPONSE,
+          ));
+        }
+      } else {
+        let encoded = sonic_rs::to_string(&range).map_err(io::Error::other)?;
+        record_kv_write(
+          batch,
+          cf_data,
+          overlay,
+          data_changes,
+          types_kv::RANGE_MIGRATION_STATE_KEY.into(),
+          Some(encoded),
+        );
+      }
+      Ok(types_kv::Response::none())
+    }
+    Request::CompleteRangeMigration { id } => {
+      if let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_MIGRATION_STATE_KEY)? {
+        let range: types_kv::RangeFence = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+        if range.id != id {
+          return Ok(types_kv::Response::new(
+            types_kv::MIGRATION_REJECTED_RESPONSE,
+          ));
+        }
+        apply_range_delete(
+          db,
+          cf_data,
+          batch,
+          overlay,
+          data_changes,
+          &range.start,
+          &range.end,
+        )?;
+        record_kv_write(
+          batch,
+          cf_data,
+          overlay,
+          data_changes,
+          types_kv::RANGE_MIGRATION_STATE_KEY.into(),
+          None,
+        );
+      }
+      let prefix = types_kv::migration_dirty_prefix(&id);
+      let mut dirty_keys = std::collections::BTreeSet::new();
+      for item in db.iterator_cf(
+        cf_data,
+        rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+      ) {
+        let (key, _) = item.map_err(io::Error::other)?;
+        if !key.starts_with(prefix.as_bytes()) {
+          break;
+        }
+        dirty_keys.insert(String::from_utf8(key.into_vec()).map_err(io::Error::other)?);
+      }
+      dirty_keys.extend(
+        overlay
+          .keys()
+          .filter(|key| key.starts_with(&prefix))
+          .cloned(),
+      );
+      for key in dirty_keys {
+        record_kv_write(batch, cf_data, overlay, data_changes, key, None);
+      }
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        format!("\0__migration_completed/{id}"),
+        Some(String::new()),
+      );
+      Ok(types_kv::Response::none())
+    }
+    Request::PrepareRangeImport { range, attempt } => {
+      if let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_IMPORT_STATE_KEY)? {
+        let current: types_kv::RangeImport = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+        if current.range != range || attempt < current.attempt {
+          return Ok(types_kv::Response::new(
+            types_kv::MIGRATION_REJECTED_RESPONSE,
+          ));
+        }
+        if current.sealed || attempt == current.attempt {
+          return Ok(types_kv::Response::new(if current.sealed {
+            "sealed"
+          } else {
+            "copying"
+          }));
+        }
+      }
+      if read_range_fences(db, cf_data, overlay)?
+        .iter()
+        .any(|fence| types_kv::bounds_overlap(&fence.start, &fence.end, &range.start, &range.end))
+      {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      }
+      apply_range_delete(
+        db,
+        cf_data,
+        batch,
+        overlay,
+        data_changes,
+        &range.start,
+        &range.end,
+      )?;
+      let state = types_kv::RangeImport {
+        range,
+        attempt,
+        next_batch: 0,
+        sealed: false,
+      };
+      let encoded = sonic_rs::to_string(&state).map_err(io::Error::other)?;
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::RANGE_IMPORT_STATE_KEY.into(),
+        Some(encoded),
+      );
+      Ok(types_kv::Response::new("copying"))
+    }
+    Request::ImportMigrationBatch {
+      id,
+      attempt,
+      batch_seq,
+      entries,
+    } => {
+      let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_IMPORT_STATE_KEY)? else {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      };
+      let mut state: types_kv::RangeImport = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+      if state.range.id != id
+        || state.attempt != attempt
+        || state.sealed
+        || entries.iter().any(|entry| {
+          entry.key.starts_with(types_kv::INTERNAL_KEY_PREFIX) || !state.range.contains(&entry.key)
+        })
+      {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      }
+      if batch_seq < state.next_batch {
+        return Ok(types_kv::Response::none());
+      }
+      if batch_seq != state.next_batch {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      }
+      for entry in entries {
+        record_kv_write(
+          batch,
+          cf_data,
+          overlay,
+          data_changes,
+          entry.key,
+          entry.value,
+        );
+      }
+      state.next_batch += 1;
+      let encoded = sonic_rs::to_string(&state).map_err(io::Error::other)?;
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::RANGE_IMPORT_STATE_KEY.into(),
+        Some(encoded),
+      );
+      Ok(types_kv::Response::none())
+    }
+    Request::SealRangeImport {
+      id,
+      attempt,
+      batches,
+    } => {
+      let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_IMPORT_STATE_KEY)? else {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      };
+      let mut state: types_kv::RangeImport = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+      if state.range.id != id || state.attempt != attempt || state.next_batch != batches {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      }
+      state.sealed = true;
+      let encoded = sonic_rs::to_string(&state).map_err(io::Error::other)?;
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::RANGE_IMPORT_STATE_KEY.into(),
+        Some(encoded),
+      );
+      Ok(types_kv::Response::none())
+    }
+    Request::ShardTopologyCas {
+      expected_version,
+      data,
+    } => {
+      let current_version =
+        read_sm_value(db, cf_data, overlay, types_kv::SHARD_TOPOLOGY_VERSION_KEY)?
+          .map(|raw| {
+            raw
+              .parse::<u64>()
+              .map_err(|err| io::Error::other(format!("invalid topology version {raw}: {err}")))
+          })
+          .transpose()?
+          .unwrap_or(0);
+      if current_version != expected_version {
+        return Ok(types_kv::Response::none());
+      }
+      let next_version = current_version.saturating_add(1);
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::SHARD_TOPOLOGY_KEY.to_string(),
+        Some(data),
+      );
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::SHARD_TOPOLOGY_VERSION_KEY.to_string(),
+        Some(next_version.to_string()),
+      );
+      Ok(types_kv::Response::new(next_version.to_string()))
+    }
+    Request::Task(_) => Err(io::Error::other("task command must go through task branch")),
   }
 }
 
@@ -813,25 +1866,6 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
       let response = match entry.payload {
         EntryPayload::Blank => types_kv::Response::none(),
         EntryPayload::Normal(req) => match req {
-          types_kv::Request::Set { key, value } => {
-            batch.put_cf(cf_data, key.as_bytes(), value.as_bytes());
-            // Only clone the value when someone is waiting for the response;
-            // followers apply entries without responders.
-            let response = if responder.is_some() {
-              types_kv::Response::new(value.clone())
-            } else {
-              types_kv::Response::none()
-            };
-            overlay.insert(key.clone(), Some(value.clone()));
-            data_changes.push(DataChange::Set { key, value });
-            response
-          }
-          types_kv::Request::Delete { key } => {
-            batch.delete_cf(cf_data, key.as_bytes());
-            overlay.insert(key.clone(), None);
-            data_changes.push(DataChange::Delete { key });
-            types_kv::Response::none()
-          }
           types_kv::Request::Task(task_cmd) => {
             schedule_event |= tasks::is_schedule_event(&task_cmd);
             let mut read = |key: &str| -> Result<Option<String>, String> {
@@ -864,6 +1898,15 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
             }
             response
           }
+          other => apply_kv_write_request(
+            &db,
+            cf_data,
+            &mut batch,
+            &mut overlay,
+            &mut data_changes,
+            other,
+            responder.is_some(),
+          )?,
         },
         EntryPayload::Membership(ref mem) => {
           last_membership = Some(StoredMembershipOf::<TypeConfig>::new(

@@ -120,6 +120,25 @@ where
     }
   }
 
+  async fn pre_vote(
+    &mut self,
+    req: VoteRequest,
+    _option: RPCOption,
+  ) -> Result<VoteResponse, RPCError> {
+    let response = self
+      .send_op(RaftRpcOp::PreVote(req))
+      .await
+      .map_err(RPCError::Unreachable)?;
+    match response {
+      RaftRpcResponse::Vote(result) => {
+        result.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
+      }
+      other => Err(RPCError::Unreachable(Unreachable::new(
+        &ClusterError::bridge(format!("unexpected response: {other:?}")),
+      ))),
+    }
+  }
+
   async fn full_snapshot(
     &mut self,
     vote: Vote,

@@ -44,7 +44,9 @@ fn raft_rpc_timeout(op: &crate::network::rpc::RaftRpcOp, default: Duration) -> D
   match op {
     // `.min(default)` so an operator who configured an even tighter global
     // timeout is not silently overridden.
-    RaftRpcOp::AppendEntries(_) | RaftRpcOp::Vote(_) => RAFT_CORE_RPC_TIMEOUT.min(default),
+    RaftRpcOp::AppendEntries(_) | RaftRpcOp::Vote(_) | RaftRpcOp::PreVote(_) => {
+      RAFT_CORE_RPC_TIMEOUT.min(default)
+    }
     RaftRpcOp::FullSnapshot { .. } => RAFT_SNAPSHOT_RPC_TIMEOUT.max(default),
     _ => default,
   }

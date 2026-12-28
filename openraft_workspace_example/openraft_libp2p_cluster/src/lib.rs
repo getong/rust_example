@@ -17,6 +17,7 @@ pub mod network;
 pub mod proto;
 pub mod rocksstore_crud;
 pub mod runtime_config;
+pub mod sharding;
 pub mod signal;
 pub mod sqlite_cache;
 pub mod sqlite_sync_rpc;
@@ -47,6 +48,7 @@ pub struct GroupHandle {
   /// "membership change in progress" instead of queueing, so a slow catch-up
   /// window never piles up blocked changes behind it.
   pub membership_fence: Arc<tokio::sync::Mutex<()>>,
+  pub migration_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GroupHandle {
@@ -55,6 +57,7 @@ impl GroupHandle {
       raft,
       kv_data,
       membership_fence: Arc::new(tokio::sync::Mutex::new(())),
+      migration_fence: Arc::new(tokio::sync::Mutex::new(())),
     }
   }
 }
@@ -70,11 +73,75 @@ pub type GroupHandleMap = BTreeMap<GroupId, GroupHandle>;
 #[derive(Clone, Default)]
 pub struct GroupRegistry {
   groups: Arc<ArcSwap<GroupHandleMap>>,
+  layout: Option<Arc<sharding::ShardLayout>>,
+  shard_topology: Arc<arc_swap::ArcSwapOption<sharding::ShardTopology>>,
 }
 
 impl GroupRegistry {
   pub fn new() -> Self {
     Self::default()
+  }
+
+  pub fn with_layout(layout: sharding::ShardLayout) -> Self {
+    let topology = sharding::ShardTopology::from_layout(&layout);
+    Self {
+      layout: Some(Arc::new(layout)),
+      shard_topology: Arc::new(arc_swap::ArcSwapOption::from_pointee(topology)),
+      ..Self::default()
+    }
+  }
+
+  pub fn layout(&self) -> Option<&sharding::ShardLayout> {
+    self.layout.as_deref()
+  }
+
+  pub fn shard_topology(&self) -> Option<Arc<sharding::ShardTopology>> {
+    self.shard_topology.load_full()
+  }
+
+  pub fn set_shard_topology(&self, topology: sharding::ShardTopology) {
+    let next = Arc::new(topology);
+    self.shard_topology.rcu(|current| {
+      if current
+        .as_ref()
+        .is_some_and(|cur| cur.version > next.version)
+      {
+        current.clone()
+      } else {
+        Some(next.clone())
+      }
+    });
+  }
+
+  pub fn upsert_group(&self, group_id: GroupId, handle: GroupHandle) {
+    self.groups.rcu(|current| {
+      let mut next = (**current).clone();
+      next.insert(group_id.clone(), handle.clone());
+      next
+    });
+  }
+
+  pub fn remove_group(&self, group_id: &str) {
+    self.groups.rcu(|current| {
+      let mut next = (**current).clone();
+      next.remove(group_id);
+      next
+    });
+  }
+
+  pub fn contains_group(&self, group_id: &str) -> bool {
+    if self.groups.load().contains_key(group_id) {
+      return true;
+    }
+    self.layout().is_some_and(|layout| {
+      if layout.groups.contains_key(group_id) {
+        return true;
+      }
+      self.shard_topology().is_some_and(|topology| {
+        topology.groups.contains_key(group_id)
+          || topology.groups.values().any(|g| g.collection == group_id)
+      })
+    })
   }
 
   /// Install or atomically replace the group map.

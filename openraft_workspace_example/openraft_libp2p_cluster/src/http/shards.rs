@@ -1,0 +1,287 @@
+use std::{
+  collections::{BTreeSet, HashMap},
+  sync::Arc,
+  time::Duration,
+};
+
+use axum::{
+  extract::{Query, State},
+  http::StatusCode,
+  response::{IntoResponse, Response},
+};
+
+use super::{AppState, Json};
+use crate::{
+  GroupId, NodeId, groups,
+  sharding::{
+    ShardTopology,
+    admin::{
+      RequestMoveRequest, RequestMoveResponse, RequestSplitRequest, RequestSplitResponse,
+      call_group_admin,
+    },
+  },
+};
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SplitHttpRequest {
+  #[serde(alias = "group")]
+  pub group_id: GroupId,
+  #[serde(default)]
+  pub key: Option<String>,
+  #[serde(default)]
+  pub target_replicas: Option<Vec<NodeId>>,
+  #[serde(default)]
+  pub wait: Option<bool>,
+  #[serde(default)]
+  pub wait_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct MoveHttpRequest {
+  #[serde(alias = "group")]
+  pub group_id: GroupId,
+  pub target_nodes: Vec<NodeId>,
+  #[serde(default)]
+  pub wait: Option<bool>,
+  #[serde(default)]
+  pub wait_timeout_ms: Option<u64>,
+}
+
+fn admin_failure_status(message: &str) -> StatusCode {
+  if message.contains("in progress") || message.contains("already match") {
+    StatusCode::CONFLICT
+  } else if crate::sharding::admin::is_transient_admin_error(message) {
+    StatusCode::SERVICE_UNAVAILABLE
+  } else {
+    StatusCode::BAD_REQUEST
+  }
+}
+
+async fn fetch_fresh_topology(state: &AppState) -> Result<ShardTopology, String> {
+  call_group_admin::<ShardTopology>(
+    &state.registry,
+    &state.network,
+    groups::TASKS,
+    "get_topology",
+    &serde_json::json!({}),
+  )
+  .await
+}
+
+fn wants_wait(body_wait: Option<bool>, query: &HashMap<String, String>) -> bool {
+  body_wait.unwrap_or(false) || query.get("wait").is_some_and(|v| v == "true" || v == "1")
+}
+
+fn wait_timeout(body_timeout_ms: Option<u64>, query: &HashMap<String, String>) -> Duration {
+  let ms = body_timeout_ms
+    .or_else(|| {
+      query
+        .get("wait_timeout_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+    })
+    .unwrap_or(25_000)
+    .min(90_000);
+  Duration::from_millis(ms)
+}
+
+pub async fn get_topology(State(state): State<Arc<AppState>>) -> Response {
+  if state.registry.layout().is_none() {
+    return (
+      StatusCode::CONFLICT,
+      Json(serde_json::json!({
+        "ok": false,
+        "error": "node is not running in --shard-layout mode"
+      })),
+    )
+      .into_response();
+  }
+  let topology = tokio::time::timeout(
+    Duration::from_millis(2_500),
+    crate::sharding::refresh_topology_from_remote(&state.registry, &state.network),
+  )
+  .await
+  .ok()
+  .flatten()
+  .or_else(|| state.registry.shard_topology().map(|t| (*t).clone()));
+  let local_groups: Vec<GroupId> = state
+    .registry
+    .all()
+    .map(|groups| groups.keys().cloned().collect())
+    .unwrap_or_default();
+  Json(serde_json::json!({
+    "ok": true,
+    "node_id": state.node_id,
+    "local_groups": local_groups,
+    "topology": topology,
+  }))
+  .into_response()
+}
+
+pub async fn request_split(
+  State(state): State<Arc<AppState>>,
+  Query(query): Query<HashMap<String, String>>,
+  Json(body): Json<SplitHttpRequest>,
+) -> Response {
+  if state.registry.layout().is_none() {
+    return (
+      StatusCode::CONFLICT,
+      Json(
+        serde_json::json!({ "ok": false, "error": "node is not running in --shard-layout mode" }),
+      ),
+    )
+      .into_response();
+  }
+  let payload = RequestSplitRequest {
+    group_id: body.group_id.clone(),
+    key: body.key.clone(),
+    target_replicas: body.target_replicas.clone(),
+  };
+  let requested: RequestSplitResponse = match call_group_admin(
+    &state.registry,
+    &state.network,
+    groups::TASKS,
+    "request_split",
+    &payload,
+  )
+  .await
+  {
+    Ok(resp) => resp,
+    Err(err) => {
+      return (
+        admin_failure_status(&err),
+        Json(serde_json::json!({ "ok": false, "error": err })),
+      )
+        .into_response();
+    }
+  };
+
+  let mut completed = false;
+  let mut final_topology = state.registry.shard_topology().map(|t| (*t).clone());
+  if wants_wait(body.wait, &query) {
+    let deadline = tokio::time::Instant::now() + wait_timeout(body.wait_timeout_ms, &query);
+    while tokio::time::Instant::now() < deadline {
+      tokio::time::sleep(Duration::from_millis(150)).await;
+      if let Ok(topology) = fetch_fresh_topology(&state).await {
+        let still_pending = topology
+          .migrations
+          .iter()
+          .chain(topology.pending_cleanup.iter())
+          .any(|m| m.id == requested.migration_id);
+        if !still_pending {
+          completed = topology.groups.contains_key(&requested.target_group);
+          final_topology = Some(topology);
+          break;
+        }
+        final_topology = Some(topology);
+      }
+    }
+  } else if let Ok(topology) = fetch_fresh_topology(&state).await {
+    final_topology = Some(topology);
+  }
+
+  let status = if body.wait.unwrap_or(false) || wants_wait(body.wait, &query) {
+    if completed {
+      StatusCode::OK
+    } else {
+      StatusCode::ACCEPTED
+    }
+  } else {
+    StatusCode::OK
+  };
+  (
+    status,
+    Json(serde_json::json!({
+      "ok": true,
+      "completed": completed,
+      "migration_id": requested.migration_id,
+      "source_group": requested.source_group,
+      "target_group": requested.target_group,
+      "mid_key": requested.mid_key,
+      "topology": final_topology,
+    })),
+  )
+    .into_response()
+}
+
+pub async fn request_move(
+  State(state): State<Arc<AppState>>,
+  Query(query): Query<HashMap<String, String>>,
+  Json(body): Json<MoveHttpRequest>,
+) -> Response {
+  if state.registry.layout().is_none() {
+    return (
+      StatusCode::CONFLICT,
+      Json(
+        serde_json::json!({ "ok": false, "error": "node is not running in --shard-layout mode" }),
+      ),
+    )
+      .into_response();
+  }
+  let target_set: BTreeSet<NodeId> = body.target_nodes.iter().cloned().collect();
+  let payload = RequestMoveRequest {
+    group_id: body.group_id.clone(),
+    target_nodes: body.target_nodes.clone(),
+  };
+  let requested: RequestMoveResponse = match call_group_admin(
+    &state.registry,
+    &state.network,
+    groups::TASKS,
+    "request_move",
+    &payload,
+  )
+  .await
+  {
+    Ok(resp) => resp,
+    Err(err) => {
+      return (
+        admin_failure_status(&err),
+        Json(serde_json::json!({ "ok": false, "error": err })),
+      )
+        .into_response();
+    }
+  };
+
+  let should_wait = wants_wait(body.wait, &query);
+  let mut completed = false;
+  let mut final_topology = state.registry.shard_topology().map(|t| (*t).clone());
+  if should_wait {
+    let deadline = tokio::time::Instant::now() + wait_timeout(body.wait_timeout_ms, &query);
+    while tokio::time::Instant::now() < deadline {
+      tokio::time::sleep(Duration::from_millis(150)).await;
+      if let Ok(topology) = fetch_fresh_topology(&state).await {
+        let still_pending = topology
+          .migrations
+          .iter()
+          .any(|m| m.id == requested.migration_id);
+        let replicas_match = topology.groups.get(&body.group_id).is_some_and(|g| {
+          g.replicas.keys().collect::<BTreeSet<_>>() == target_set.iter().collect()
+        });
+        if !still_pending && replicas_match {
+          completed = true;
+          final_topology = Some(topology);
+          break;
+        }
+        final_topology = Some(topology);
+      }
+    }
+  } else if let Ok(topology) = fetch_fresh_topology(&state).await {
+    final_topology = Some(topology);
+  }
+
+  let status = if should_wait && !completed {
+    StatusCode::ACCEPTED
+  } else {
+    StatusCode::OK
+  };
+  (
+    status,
+    Json(serde_json::json!({
+      "ok": true,
+      "completed": completed,
+      "migration_id": requested.migration_id,
+      "group_id": requested.group_id,
+      "topology": final_topology,
+    })),
+  )
+    .into_response()
+}

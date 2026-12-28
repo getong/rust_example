@@ -13,7 +13,7 @@ use crate::{
   NodeId,
   network::openraft_dispatcher::process_kv_request,
   proto::raft_kv::{
-    DeleteValueRequest, RaftKvRequest, RaftKvResponse, SetValueRequest,
+    DeleteValueRequest, GetValueRequest, RaftKvRequest, RaftKvResponse, SetValueRequest,
     UpdateValueRequest as ProtoUpdateValueRequest, raft_kv_request::Op as KvRequestOp,
     raft_kv_response::Op as KvResponseOp,
   },
@@ -27,6 +27,56 @@ pub(super) struct WriteValueRequest {
   value: String,
   group_id: Option<String>,
   target_node_id: Option<NodeId>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReadValueRequest {
+  key: String,
+  group_id: Option<String>,
+  target_node_id: Option<NodeId>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ReadValueResponse {
+  ok: bool,
+  found: bool,
+  value: Option<String>,
+  error: Option<String>,
+}
+
+pub(super) async fn get_value(
+  State(state): State<Arc<AppState>>,
+  Json(req): Json<ReadValueRequest>,
+) -> Json<ReadValueResponse> {
+  let result = async {
+    let group_id = resolve_group_id(&state, req.group_id)?;
+    let request = RaftKvRequest {
+      group_id: group_id.clone(),
+      local_physical: false,
+      op: Some(KvRequestOp::Get(GetValueRequest { key: req.key })),
+    };
+    let (_, response) = send_kv_request(&state, &group_id, req.target_node_id, request).await?;
+    match response.op {
+      Some(KvResponseOp::Get(response)) => Ok((response.found, response.value)),
+      Some(KvResponseOp::Error(error)) => Err(error.message),
+      other => Err(format!("unexpected response: {other:?}")),
+    }
+  }
+  .await;
+  Json(match result {
+    Ok((found, value)) => ReadValueResponse {
+      ok: true,
+      found,
+      value: found.then_some(value),
+      error: None,
+    },
+    Err(error) => ReadValueResponse {
+      ok: false,
+      found: false,
+      value: None,
+      error: Some(error),
+    },
+  })
 }
 
 #[derive(Serialize)]
@@ -123,6 +173,7 @@ pub(super) async fn set_value(
 
   let request = RaftKvRequest {
     group_id: group_id.clone(),
+      local_physical: false,
     op: Some(KvRequestOp::Set(SetValueRequest {
       key: req.key,
       value: req.value,
@@ -181,6 +232,7 @@ pub(super) async fn update_value(
 
   let request = RaftKvRequest {
     group_id: group_id.clone(),
+      local_physical: false,
     op: Some(KvRequestOp::Update(ProtoUpdateValueRequest {
       key: req.key,
       value: req.value,
@@ -238,6 +290,7 @@ pub(super) async fn delete_value(
 
   let request = RaftKvRequest {
     group_id: group_id.clone(),
+      local_physical: false,
     op: Some(KvRequestOp::Delete(DeleteValueRequest { key: req.key })),
   };
   let (target_node_id, response) =
@@ -321,6 +374,7 @@ pub(super) async fn write_cached_value(
   if req.target_node_id.is_some() {
     let request = RaftKvRequest {
       group_id: group_id.clone(),
+      local_physical: false,
       op: Some(KvRequestOp::Set(SetValueRequest {
         key: openraft_key.clone(),
         value: "1".to_string(),
@@ -443,6 +497,15 @@ async fn send_kv_request(
   target_node_id: Option<NodeId>,
   request: RaftKvRequest,
 ) -> Result<(NodeId, RaftKvResponse), String> {
+  if state.registry.layout().is_some() {
+    return crate::sharding::route_kv_request(
+      &state.registry,
+      &state.network,
+      target_node_id,
+      request,
+    )
+    .await;
+  }
   match resolve_kv_target(state, group_id, target_node_id).await? {
     KvTarget::Local { node_id } => {
       let group = state

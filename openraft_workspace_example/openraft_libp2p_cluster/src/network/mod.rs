@@ -26,6 +26,7 @@ pub mod libp2p {
 }
 
 pub mod dispatcher;
+pub mod multi_raft;
 pub mod openraft_dispatcher;
 pub mod openraft_sync;
 pub mod peer_guard;

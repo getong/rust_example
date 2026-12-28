@@ -222,7 +222,11 @@ async fn run_group_leader_controller(
       changed = metrics_rx.changed() => {
         if changed.is_err() {
           stop_running_works(running).await?;
-          return Err(anyhow!("openraft metrics stream closed for group={group_id}"));
+          tracing::info!(
+            group = %group_id,
+            "raft metrics stream closed; stopping leader controller for removed group"
+          );
+          return Ok(());
         }
 
         let metrics = metrics_rx.borrow_watched().clone();

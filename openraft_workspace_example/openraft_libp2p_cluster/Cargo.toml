@@ -76,6 +76,7 @@ openraft = { version = "0.10.2", features = [
   "type-alias",
   "tokio-rt",
 ] }
+openraft-multi = "0.10.2"
 petgraph = "0.8.3"
 prost = "0.14.6"
 rayon = "1.12.0"

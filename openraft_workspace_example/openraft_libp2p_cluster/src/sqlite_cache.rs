@@ -423,6 +423,7 @@ pub async fn record_pending_key(
     kv_client,
     RaftKvRequest {
       group_id: String::new(),
+      local_physical: false,
       op: Some(KvRequestOp::Set(SetValueRequest {
         key: openraft_key.clone(),
         value: "1".to_string(),
@@ -545,6 +546,7 @@ async fn submit_local_pending_key_request(
 pub fn pending_delete_request(group_id: String, openraft_key: String) -> RaftKvRequest {
   RaftKvRequest {
     group_id,
+    local_physical: false,
     op: Some(KvRequestOp::Delete(DeleteValueRequest {
       key: openraft_key,
     })),

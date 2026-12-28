@@ -57,14 +57,25 @@ message ErrorResponse {
   string leader_id = 2;
 }
 
+message ShardAdminRequest {
+  string method = 1;
+  string payload = 2;
+}
+
+message ShardAdminResponse {
+  string payload = 1;
+}
+
 message RaftKvRequest {
   string group_id = 100;
+  bool local_physical = 101;
   oneof op {
     GetValueRequest get = 1;
     SetValueRequest set = 2;
     UpdateValueRequest update = 3;
     DeleteValueRequest delete = 4;
     ListPrefixRequest list_prefix = 5;
+    ShardAdminRequest shard_admin = 6;
   }
 }
 
@@ -75,6 +86,7 @@ message RaftKvResponse {
     UpdateValueResponse update = 3;
     DeleteValueResponse delete = 4;
     ListPrefixResponse list_prefix = 5;
+    ShardAdminResponse shard_admin = 6;
     ErrorResponse error = 10;
   }
 }

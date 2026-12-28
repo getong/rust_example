@@ -45,6 +45,7 @@ pub struct RaftRpcRequest {
 pub enum RaftRpcOp {
   AppendEntries(AppendEntriesRequest),
   Vote(VoteRequest),
+  PreVote(VoteRequest),
   ClientWrite(RocksRequest),
   GetMetrics,
   JoinCluster(JoinClusterRequest),

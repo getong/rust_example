@@ -13,6 +13,137 @@ cargo run --manifest-path ../rocksdb-viewer/Cargo.toml -- --url http://127.0.0.1
 先用更新后的代码启动节点，服务端提供 =GET /rocksdb/entries=。客户端不访问数据库文件，支持 URL/group 切换、列族切换、key 前缀过滤、分页和刷新。
 工具通过独立 Cargo 工作区隔离 GPUI 与 libp2p 的依赖约束；完整说明见 [[file:../rocksdb-viewer/README.md][RocksDB viewer]]。
 
+*** 按数据集合分片（openraft-multi）
+
+默认模式仍将所有 group 复制到控制节点。增加 =--shard-layout layout.json=
+后，每个数据集合初始对应一个独立 Raft group，并由布局中指定的节点复制；
+同一集合可继续按 key 范围拆成多个独立副本组。
+节点只打开自己负责的 group 的 RocksDB；集合之间独立选举、提交和生成快照。
+网络通过 =openraft-multi 0.10.2= 的 =GroupRouter=、=GroupNetworkFactory= 和
+=GroupNetworkAdapter= 在同一套 libp2p 连接上按 =(node_id, group_id)= 路由。
+
+六节点示例将 =users/tasks= 放在节点 1–3，=orders/products= 放在节点 4–6，
+每个集合三副本。两组节点分别承载不同的数据集合，不再各自存储全部业务数据。
+每个集合仍必须有多数副本在线才能读写。
+
+#+begin_src shell
+cargo build -p openraft_libp2p_cluster --bins
+bash ./script/run-sharded.sh
+
+# 本机节点负责的集合、全局集合列表，以及副本放置表
+curl http://127.0.0.1:3401/groups
+curl http://127.0.0.1:3404/groups
+
+# 从不存储 orders 的节点写入 orders；服务端转发到该集合的 leader
+curl -X POST http://127.0.0.1:3401/write \
+  -H 'content-type: application/json' \
+  -d '{"group_id":"orders","key":"order:1001","value":"pending"}'
+
+# 任意节点通过 leader 执行线性一致读取；不存在时 found=false
+curl -X POST http://127.0.0.1:3402/read \
+  -H 'content-type: application/json' \
+  -d '{"group_id":"orders","key":"order:1001"}'
+
+# 六进程测试：集合隔离、跨节点 CRUD、leader 故障、原目录重启恢复
+cargo test -p openraft_libp2p_cluster --test sharding -- --nocapture
+#+end_src
+
+脚本将数据和身份文件保存在 =/tmp/openraft-sharded-demo=，退出时只停止本次启动的节点，
+再次运行会复用数据。可设置 =SHARD_DB_ROOT=、=BINARY_DIR=、=P2P_BASE_PORT= 和
+=HTTP_BASE_PORT=。脚本使用 =python3= 生成 JSON 布局。
+原 =olpc-kv= 客户端也可连接不承载目标集合的节点，由该节点转发到集合副本并跟随 leader 提示。
+
+自定义部署时，所有节点使用同一份布局；节点 ID 必须为身份文件的 libp2p PeerId，
+且与地址末尾的 =/p2p/<PeerId>= 相同。JSON 格式如下，替换其中的 PeerId 和地址：
+
+#+begin_src json
+{
+  "groups": {
+    "tasks": {
+      "<peer-a>": {"addr": "/ip4/10.0.0.1/tcp/4401/p2p/<peer-a>"},
+      "<peer-b>": {"addr": "/ip4/10.0.0.2/tcp/4401/p2p/<peer-b>"},
+      "<peer-c>": {"addr": "/ip4/10.0.0.3/tcp/4401/p2p/<peer-c>"}
+    },
+    "users": {
+      "<peer-a>": {"addr": "/ip4/10.0.0.1/tcp/4401/p2p/<peer-a>"},
+      "<peer-b>": {"addr": "/ip4/10.0.0.2/tcp/4401/p2p/<peer-b>"},
+      "<peer-c>": {"addr": "/ip4/10.0.0.3/tcp/4401/p2p/<peer-c>"}
+    },
+    "orders": {
+      "<peer-d>": {"addr": "/ip4/10.0.0.4/tcp/4401/p2p/<peer-d>"},
+      "<peer-e>": {"addr": "/ip4/10.0.0.5/tcp/4401/p2p/<peer-e>"},
+      "<peer-f>": {"addr": "/ip4/10.0.0.6/tcp/4401/p2p/<peer-f>"}
+    }
+  }
+}
+#+end_src
+
+启动参数为 =--shard-layout layout.json --disable-sqlite-cache=，不要求
+=--bootstrap-node=；每个 group 用布局中相同的完整副本表初始化。
+group 名只允许 ASCII 字母、数字、下划线和连字符。布局必须包含 =tasks=，
+每个启动的节点至少负责一个 group。不负责 =tasks= 的节点通过 RPC 访问任务 API。
+=GET /rocksdb/entries= 仍只查看本机磁盘，可用于核实集合并未落在非副本节点。
+非副本节点忽略其他集合的 gossip 快照公告和分块，不在内存中累积整份远程集合快照。
+未指定 =group_id= 时优先使用全局 =users= 集合。
+
+扩容新集合时，在布局中添加新的 group 和副本节点，将更新后的布局分发到所有节点并重启。
+原 group 的副本表必须保持一致；新节点可直接承载新 group。
+本机 =db/shard-layout.json= 允许追加集合，但拒绝删除集合、移动原集合或更改其地址，
+以免重启时创建新的空副本组。旧模式数据必须在新的 =--db= 目录建立分片集群后迁移；
+直接使用旧 RocksDB 目录会报错。分片数据库重启时必须继续传入布局。
+
+集合内的物理分片使用左闭右开区间 =[start, end)=，按 UTF-8 key 的字节顺序路由。
+业务请求继续使用逻辑集合名，例如 =group_id=users=；跨分片的前缀查询会合并结果。
+物理副本组有各自的 RocksDB、Raft 日志和选举，=tasks= 负责持久化全局拓扑和迁移任务，
+自身不参与拆分和均衡。所有拓扑变更串行执行，=tasks= leader 更换后继续处理未完成任务。
+
+默认当一个分片的用户 key 数超过 =--shard-split-keys 100000= 时，自动选择该范围内的
+中位 key 拆分；每个集合最多自动拆成 =--shard-max-groups-per-collection 64= 个分片。
+设 =--shard-split-keys 0= 可关闭自动拆分。自动迁移之间默认间隔
+=--shard-migration-cooldown-ms 15000= 毫秒，手工操作不受这个冷却时间限制。
+自动副本均衡优先分散同一集合的分片，再减少节点的总副本数差异；每次只替换一个副本，
+保持副本数不变，并检查目标节点可达。=--disable-shard-auto-balance= 可关闭自动均衡。
+当前均衡指标是分片副本数，尚未按字节容量、QPS 或磁盘利用率加权。
+
+拆分先在源副本组提交增量跟踪记录，后台分页预拷贝，期间源分片继续处理读写。
+用户写入和删除的 key 与增量标记在同一个 Raft 状态机批次持久化。
+切换时才为迁移范围提交写栅栏，重放增量中的最终值和删除记录，封存目标导入会话，
+然后通过 =tasks= 的拓扑 CAS 切换路由。客户端在切换窗口内自动刷新拓扑并重试；
+若迁移范围或目标多数副本不可用，请求仍可能超时，需要客户端重试。
+导入会话携带源 Raft 日志序号，批次按持久化序号幂等应用；旧 leader 的迟到批次和
+已确认批次的重传都不能覆盖较新的增量或切换后的业务数据。
+源数据和增量标记的清理由拓扑中的 =pending_cleanup= 持久化调度，失败或重启后继续重试；
+清理完成前不开始下一次迁移。源范围的写栅栏保留，阻止旧路由写回已迁出的范围。
+副本迁移通过添加 learner、追平日志、再切换 membership 完成。
+迁出节点停止承载旧副本，但保留旧副本目录；当前不自动回收这些目录占用的磁盘空间。
+
+#+begin_src shell
+# 查看实际范围、副本、迁移任务和待清理任务
+curl http://127.0.0.1:3401/shards/topology
+
+# 手工拆分；省略 key 时选择中位数，省略 target_replicas 时自动选副本
+curl -X POST http://127.0.0.1:3401/shards/split \
+  -H 'content-type: application/json' \
+  -d '{"group_id":"users","key":"user:5000","wait":true,"wait_timeout_ms":60000}'
+
+# 手工移动物理分片；target_nodes 为布局中已知节点的完整 peer id
+curl -X POST http://127.0.0.1:3401/shards/move \
+  -H 'content-type: application/json' \
+  -d '{"group_id":"users-s1","target_nodes":["<peer-id-4>","<peer-id-5>","<peer-id-6>"],"wait":true}'
+
+cargo test -p openraft_libp2p_cluster --test shard_split_move -- --test-threads=1
+#+end_src
+
+=wait=true= 等待到完成或超时，尚未完成时返回 HTTP 202，任务会继续执行；
+应通过 =/shards/topology= 查询 =migration_id= 的进度。自动调度不会选择离线节点创建新分片。
+拓扑缓存保存在各节点的 =shard-topology.json=；重启仍使用原始布局文件和原数据目录，
+不要通过修改原始布局里的副本表来移动数据。迁移协议增加了 Raft 命令，部署时需要所有节点
+使用同一版本的二进制。
+
+分片模式关闭通用自动补员与成员变更接口，避免重新形成全量复制。
+原 SQLite/Redis 缓存没有集合命名空间，因此分片模式要求关闭该缓存。
+容量取决于数据在各 group 的分布及其副本数；任务队列自身仍属于 =tasks= group。
+
 *** 集群操作
 
 Raft groups: `users`, `orders`, `products`, `tasks`. Default group is `users`.

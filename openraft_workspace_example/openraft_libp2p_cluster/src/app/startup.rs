@@ -23,10 +23,10 @@ use crate::{
   GroupHandle, GroupHandleMap, GroupId, NodeId,
   constants::SERVICE_LIBP2P_SWARM,
   network::{
+    multi_raft::MultiRaftNetworkFactory,
     openraft_dispatcher::OpenRaftDispatcher,
     openraft_sync::{OPENRAFT_SYNC_AVAILABLE_TOPIC, OPENRAFT_SYNC_TOPIC},
     proto_codec::UnifiedCodec,
-    raft_bridge::P2PNetworkFactoryWrapper,
     rpc::{RaftRpcOp, RaftRpcRequest, RaftRpcResponse},
     swarm::{
       Behaviour, Command, CommandSenders, GOSSIP_TOPIC, KvClient, Libp2pClient, MEMBERSHIP_TOPIC,
@@ -146,21 +146,7 @@ pub(crate) fn build_libp2p_handles(
   )
 }
 
-pub(crate) async fn start_openraft_groups(
-  opt: &Opt,
-  node_id: NodeId,
-  db_dir: &Path,
-  network: Libp2pNetworkFactory,
-  group_ids: &[GroupId],
-) -> anyhow::Result<GroupHandleMap> {
-  if group_ids.is_empty() {
-    return Err(anyhow!("no group ids configured"));
-  }
-
-  // openraft's own validate() only enforces heartbeat < min < max, which
-  // still admits degenerate settings such as a 1ms randomization window or
-  // an election timeout barely above the heartbeat interval. Both defeat
-  // Raft's split-vote avoidance, so warn loudly when overridden that way.
+pub(crate) fn build_raft_config(opt: &Opt) -> anyhow::Result<Arc<openraft::Config>> {
   let randomization_window = opt
     .raft_election_timeout_max_ms
     .saturating_sub(opt.raft_election_timeout_min_ms);
@@ -186,40 +172,86 @@ pub(crate) async fn start_openraft_groups(
     election_timeout_min: opt.raft_election_timeout_min_ms,
     election_timeout_max: opt.raft_election_timeout_max_ms,
     enable_heartbeat: opt.raft_enable_heartbeat,
-    // Elections start disabled and are switched on after a per-node random
-    // pre-election delay (see below), so a cluster-wide restart or partition
-    // recovery does not have every node campaigning at the same instant.
     enable_elect: false,
     snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(1000),
     max_payload_entries: 200,
     purge_batch_size: 200,
     ..Default::default()
   };
-  let config = Arc::new(config.validate().context("validate raft config")?);
+  Ok(Arc::new(config.validate().context("validate raft config")?))
+}
 
-  let mut groups = BTreeMap::new();
-
-  for group_id in group_ids {
-    let group_network = network.with_group(group_id.clone());
-    let group_network = P2PNetworkFactoryWrapper::new(group_network);
-    let (log_store, state_machine, kv_data) = store::open_store_for_group(db_dir, group_id).await?;
-
-    let raft = Raft::new(
-      node_id.clone(),
-      config.clone(),
-      group_network,
-      log_store,
-      state_machine,
-    )
-    .await
-    .context("create raft")?;
-
-    spawn_enable_elect_after_delay(&raft, &node_id, group_id, opt.raft_election_timeout_max_ms);
-
-    groups.insert(group_id.clone(), GroupHandle::new(raft, kv_data));
+pub(crate) async fn start_openraft_groups(
+  opt: &Opt,
+  node_id: NodeId,
+  db_dir: &Path,
+  network: Libp2pNetworkFactory,
+  group_ids: &[GroupId],
+) -> anyhow::Result<GroupHandleMap> {
+  if group_ids.is_empty() {
+    return Err(anyhow!("no group ids configured"));
   }
 
+  let config = build_raft_config(opt)?;
+  let mut groups = BTreeMap::new();
+  for group_id in group_ids {
+    let handle = start_openraft_group_with_config(
+      &opt.raft_election_timeout_max_ms,
+      &config,
+      node_id.clone(),
+      db_dir,
+      network.clone(),
+      group_id,
+    )
+    .await?;
+    groups.insert(group_id.clone(), handle);
+  }
   Ok(groups)
+}
+
+pub(crate) async fn start_single_openraft_group(
+  opt: &Opt,
+  node_id: NodeId,
+  db_dir: &Path,
+  network: Libp2pNetworkFactory,
+  group_id: &GroupId,
+) -> anyhow::Result<GroupHandle> {
+  let config = build_raft_config(opt)?;
+  start_openraft_group_with_config(
+    &opt.raft_election_timeout_max_ms,
+    &config,
+    node_id,
+    db_dir,
+    network,
+    group_id,
+  )
+  .await
+}
+
+async fn start_openraft_group_with_config(
+  election_timeout_max_ms: &u64,
+  config: &Arc<openraft::Config>,
+  node_id: NodeId,
+  db_dir: &Path,
+  network: Libp2pNetworkFactory,
+  group_id: &GroupId,
+) -> anyhow::Result<GroupHandle> {
+  let group_network = MultiRaftNetworkFactory::new(network, group_id.clone());
+  let (log_store, state_machine, kv_data) =
+    store::open_store_for_group(db_dir, group_id).await?;
+
+  let raft = Raft::new(
+    node_id.clone(),
+    config.clone(),
+    group_network,
+    log_store,
+    state_machine,
+  )
+  .await
+  .context("create raft")?;
+
+  spawn_enable_elect_after_delay(&raft, &node_id, group_id, *election_timeout_max_ms);
+  Ok(GroupHandle::new(raft, kv_data))
 }
 
 /// Enable elections for `raft` after a pre-election delay unique to this
@@ -231,7 +263,7 @@ pub(crate) async fn start_openraft_groups(
 /// large cluster. The delay is hash-derived — deterministic per node, no
 /// randomness dependency — and spans `0..2 * election_timeout_max`, i.e. a
 /// few hundred ms to seconds, so it never meaningfully delays recovery.
-fn spawn_enable_elect_after_delay(
+pub(crate) fn spawn_enable_elect_after_delay(
   raft: &Raft,
   node_id: &NodeId,
   group_id: &GroupId,
@@ -416,7 +448,9 @@ pub(crate) fn spawn_libp2p_swarm(
     cmd_rx_low,
     cmd_tx: libp2p.cmd_tx.clone(),
     network: libp2p.network.clone(),
-    dispatcher: Arc::new(OpenRaftDispatcher::with_registry(registry.clone())),
+    dispatcher: Arc::new(
+      OpenRaftDispatcher::with_registry(registry.clone()).with_network(libp2p.network.clone()),
+    ),
     registry,
     shutdown_rx: shutdown.shutdown_rx(),
     max_peer_connections,
@@ -770,6 +804,49 @@ pub(crate) async fn maybe_initialize_bootstrap_openraft(
   self_addr: String,
   bootstrap_self: bool,
 ) -> anyhow::Result<()> {
+  if let Some(layout) = registry.layout() {
+    let groups = registry
+      .all()
+      .ok_or_else(|| anyhow!("no local shards configured"))?;
+    let topology = registry.shard_topology();
+    for (group_id, group) in groups.iter() {
+      let Some(layout_members) = layout.groups.get(group_id) else {
+        continue;
+      };
+      if !layout_members.contains_key(&self_id) {
+        continue;
+      }
+      if let Some(topology) = &topology {
+        if topology
+          .groups
+          .get(group_id)
+          .is_some_and(|tg| &tg.replicas != layout_members)
+        {
+          continue;
+        }
+        if topology.migrations.iter().any(|m| m.target_group == *group_id) {
+          continue;
+        }
+      }
+      if group
+        .raft
+        .is_initialized()
+        .await
+        .context("check shard initialization")?
+      {
+        continue;
+      }
+      if let Err(error) = group.raft.initialize(layout_members.clone()).await
+        && !matches!(
+          error.api_error(),
+          Some(openraft::error::InitializeError::NotAllowed(_))
+        )
+      {
+        return Err(error).with_context(|| format!("initialize shard {group_id}"));
+      }
+    }
+    return Ok(());
+  }
   if !bootstrap_self {
     return Ok(());
   }

@@ -13,6 +13,72 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub const INTERNAL_KEY_PREFIX: &str = "\0";
+pub const RANGE_FENCE_STATE_KEY: &str = "\0__range_fences";
+pub const RANGE_FENCED_RESPONSE: &str = "\0__range_fenced";
+pub const SHARD_TOPOLOGY_KEY: &str = "\0__shard_topology";
+pub const SHARD_TOPOLOGY_VERSION_KEY: &str = "\0__shard_topology_version";
+pub const MOVED_PREFIX: &str = "MOVED:";
+pub const RANGE_MIGRATION_STATE_KEY: &str = "\0__range_migration";
+pub const RANGE_IMPORT_STATE_KEY: &str = "\0__range_import";
+pub const MIGRATION_REJECTED_RESPONSE: &str = "\0__migration_rejected";
+
+pub fn migration_dirty_prefix(id: &str) -> String {
+  format!("\0__migration_dirty/{id}/")
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KvPair {
+  pub key: String,
+  pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RangeFence {
+  pub id: String,
+  pub start: Option<String>,
+  pub end: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RangeImport {
+  pub range: RangeFence,
+  pub attempt: u64,
+  pub next_batch: u64,
+  pub sealed: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct MigrationEntry {
+  pub key: String,
+  pub value: Option<String>,
+}
+
+impl RangeFence {
+  pub fn contains(&self, key: &str) -> bool {
+    key_in_bounds(key, &self.start, &self.end)
+  }
+}
+
+pub fn key_in_bounds(key: &str, start: &Option<String>, end: &Option<String>) -> bool {
+  start.as_deref().is_none_or(|s| key >= s) && end.as_deref().is_none_or(|e| key < e)
+}
+
+pub fn bounds_overlap(
+  a_start: &Option<String>,
+  a_end: &Option<String>,
+  b_start: &Option<String>,
+  b_end: &Option<String>,
+) -> bool {
+  let a_below_b = b_end
+    .as_deref()
+    .is_none_or(|be| a_start.as_deref().is_none_or(|as_| as_ < be));
+  let b_below_a = a_end
+    .as_deref()
+    .is_none_or(|ae| b_start.as_deref().is_none_or(|bs| bs < ae));
+  a_below_b && b_below_a
+}
+
 /// A request to the replicated state machine: the generic KV commands plus
 /// the task domain, kept as a SEPARATE enum ([`TaskRequest`]) so only the
 /// task subsystem deals with task commands.
@@ -29,6 +95,49 @@ pub enum Request {
   },
   Delete {
     key: String,
+  },
+  BatchSet {
+    entries: Vec<KvPair>,
+  },
+  ApplyRange {
+    start: Option<String>,
+    end: Option<String>,
+    clear_range: bool,
+    entries: Vec<KvPair>,
+  },
+  DeleteRange {
+    start: Option<String>,
+    end: Option<String>,
+  },
+  FenceRange {
+    id: String,
+    start: Option<String>,
+    end: Option<String>,
+  },
+  BeginRangeMigration {
+    range: RangeFence,
+  },
+  CompleteRangeMigration {
+    id: String,
+  },
+  PrepareRangeImport {
+    range: RangeFence,
+    attempt: u64,
+  },
+  ImportMigrationBatch {
+    id: String,
+    attempt: u64,
+    batch_seq: u64,
+    entries: Vec<MigrationEntry>,
+  },
+  SealRangeImport {
+    id: String,
+    attempt: u64,
+    batches: u64,
+  },
+  ShardTopologyCas {
+    expected_version: u64,
+    data: String,
   },
   #[serde(untagged)]
   Task(TaskRequest),
@@ -189,6 +298,39 @@ impl fmt::Display for Request {
     match self {
       Request::Set { key, value } => write!(f, "Set {{ key: {}, value: {} }}", key, value),
       Request::Delete { key } => write!(f, "Delete {{ key: {} }}", key),
+      Request::BatchSet { entries } => write!(f, "BatchSet {{ entries: {} }}", entries.len()),
+      Request::ApplyRange {
+        clear_range,
+        entries,
+        ..
+      } => write!(
+        f,
+        "ApplyRange {{ clear_range: {clear_range}, entries: {} }}",
+        entries.len()
+      ),
+      Request::DeleteRange { .. } => write!(f, "DeleteRange"),
+      Request::FenceRange { id, .. } => write!(f, "FenceRange {{ id: {id} }}"),
+      Request::BeginRangeMigration { range } => {
+        write!(f, "BeginRangeMigration {{ id: {} }}", range.id)
+      }
+      Request::CompleteRangeMigration { id } => write!(f, "CompleteRangeMigration {{ id: {id} }}"),
+      Request::PrepareRangeImport { range, .. } => {
+        write!(f, "PrepareRangeImport {{ id: {} }}", range.id)
+      }
+      Request::ImportMigrationBatch { id, entries, .. } => write!(
+        f,
+        "ImportMigrationBatch {{ id: {id}, entries: {} }}",
+        entries.len()
+      ),
+      Request::SealRangeImport { id, .. } => write!(f, "SealRangeImport {{ id: {id} }}"),
+      Request::ShardTopologyCas {
+        expected_version, ..
+      } => {
+        write!(
+          f,
+          "ShardTopologyCas {{ expected_version: {expected_version} }}"
+        )
+      }
       Request::Task(task) => fmt::Display::fmt(task, f),
     }
   }

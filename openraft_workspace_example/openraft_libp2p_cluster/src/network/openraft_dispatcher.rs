@@ -28,17 +28,38 @@ pub struct OpenRaftDispatcher {
   /// Injected group registry: production wiring passes the composition-root
   /// instance, tests can pass an isolated instance.
   registry: crate::GroupRegistry,
+  network: Option<crate::network::transport::Libp2pNetworkFactory>,
 }
 
 impl OpenRaftDispatcher {
   pub fn with_registry(registry: crate::GroupRegistry) -> Self {
-    Self { registry }
+    Self {
+      registry,
+      network: None,
+    }
+  }
+
+  pub fn with_network(mut self, network: crate::network::transport::Libp2pNetworkFactory) -> Self {
+    self.network = Some(network);
+    self
   }
 }
 
 #[async_trait]
 impl SwarmRequestDispatcher for OpenRaftDispatcher {
   async fn handle_raft(&self, request: RaftRpcRequest) -> RaftRpcResponse {
+    if self.registry.layout().is_some()
+      && matches!(
+        request.op,
+        RaftRpcOp::JoinCluster(_) | RaftRpcOp::AddLearner(_)
+      )
+    {
+      return RaftRpcResponse::Error(
+        "shard membership is fixed by --shard-layout; data migration is required to change \
+         placement"
+          .into(),
+      );
+    }
     let group_id = request.group_id.clone();
     let Some(group) = self.registry.get(&group_id) else {
       return RaftRpcResponse::Error(format!("unknown group_id={group_id}"));
@@ -67,9 +88,48 @@ impl SwarmRequestDispatcher for OpenRaftDispatcher {
       return kv_error_response("missing group_id");
     }
 
+    if self.registry.layout().is_some()
+      && !request.local_physical
+      && !matches!(request.op, Some(KvRequestOp::ShardAdmin(_)))
+      && let Some(network) = &self.network
+    {
+      return match crate::sharding::route_kv_request(&self.registry, network, None, request).await {
+        Ok((_, response)) => response,
+        Err(error) => kv_error_response(error),
+      };
+    }
+
     let Some(group) = self.registry.get(&group_id) else {
+      if !request.local_physical
+        && self.registry.layout().is_some()
+        && let Some(network) = &self.network
+      {
+        return match crate::sharding::route_kv_request(&self.registry, network, None, request).await
+        {
+          Ok((_, response)) => response,
+          Err(error) => kv_error_response(error),
+        };
+      }
+      if request.local_physical {
+        return kv_error_response(format!("shard {group_id} not hosted locally on this node"));
+      }
       return kv_error_response(format!("unknown group_id={group_id}"));
     };
+
+    if let Some(KvRequestOp::ShardAdmin(admin)) = &request.op {
+      return crate::sharding::admin::handle_shard_admin(
+        &self.registry,
+        self.network.as_ref(),
+        &group_id,
+        group,
+        admin.clone(),
+      )
+      .await;
+    }
+
+    if self.registry.layout().is_some() {
+      return process_sharded_kv_request(&self.registry, group.raft, group.kv_data, request).await;
+    }
 
     process_kv_request(group.raft, group.kv_data, request).await
   }
@@ -244,6 +304,264 @@ pub async fn process_kv_request(
         )),
       }
     }
+    KvRequestOp::ShardAdmin(_) => {
+      kv_error_response("shard admin requests require --shard-layout mode")
+    }
+  }
+}
+
+pub(crate) async fn process_sharded_kv_request(
+  registry: &crate::GroupRegistry,
+  raft: Raft,
+  kv_data: KvData,
+  request: RaftKvRequest,
+) -> RaftKvResponse {
+  use crate::types_kv::{
+    INTERNAL_KEY_PREFIX, MOVED_PREFIX, RANGE_FENCE_STATE_KEY, RANGE_FENCED_RESPONSE,
+    bounds_overlap, key_in_bounds,
+  };
+
+  if request.group_id.is_empty() {
+    return kv_error_response("missing group_id");
+  }
+  let group_id = request.group_id.clone();
+
+  if matches!(request.op, Some(KvRequestOp::ShardAdmin(_))) {
+    return kv_error_response("shard admin requests must go through shard admin dispatch");
+  }
+
+  let metrics = raft.metrics().borrow_watched().clone();
+  let membership = MembershipView::from_metrics(&metrics);
+  if !membership.is_local_leader() {
+    let Some(leader_id) = membership.current_leader().cloned() else {
+      return kv_error_response("no leader available");
+    };
+    return kv_error_response_with_leader("forward_to_leader", leader_id.to_string());
+  }
+
+  let Some(op) = request.op else {
+    return kv_error_response("missing request op");
+  };
+
+  let moved_error = |reason: &str| -> RaftKvResponse {
+    kv_error_response(format!("{MOVED_PREFIX}{reason} (group {group_id})"))
+  };
+
+  let Some(owned_bounds) = registry.shard_topology().and_then(|topology| {
+    topology
+      .groups
+      .get(&group_id)
+      .map(|g| (g.start.clone(), g.end.clone()))
+  }) else {
+    return moved_error("shard topology range not found");
+  };
+
+  let local_fences = || {
+    let kv_data = kv_data.clone();
+    async move {
+      kv_data
+        .read_applied_value(RANGE_FENCE_STATE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| sonic_rs::from_str::<Vec<crate::types_kv::RangeFence>>(&raw).ok())
+        .unwrap_or_default()
+    }
+  };
+
+  let check_point_key =
+    |key: &str, fences: &[crate::types_kv::RangeFence]| -> Option<RaftKvResponse> {
+      if key.starts_with(INTERNAL_KEY_PREFIX) {
+        return Some(kv_error_response(
+          "keys starting with '\\0' are reserved for internal shard state",
+        ));
+      }
+      if fences.iter().any(|fence| fence.contains(key)) {
+        return Some(moved_error("key covered by local range fence"));
+      }
+      if !key_in_bounds(key, &owned_bounds.0, &owned_bounds.1) {
+        return Some(moved_error("key outside owned range"));
+      }
+      None
+    };
+
+  match op {
+    KvRequestOp::Get(req) => {
+      if let Err(err) = ensure_linearizable_read(&raft).await {
+        return kv_error_response(format!("{err:?}"));
+      }
+      let fences = local_fences().await;
+      if let Some(resp) = check_point_key(&req.key, &fences) {
+        return resp;
+      }
+      match kv_data.get(&req.key).await {
+        Ok(Some(value)) => RaftKvResponse {
+          op: Some(KvResponseOp::Get(crate::proto::raft_kv::GetValueResponse {
+            found: true,
+            value,
+          })),
+        },
+        Ok(None) => RaftKvResponse {
+          op: Some(KvResponseOp::Get(crate::proto::raft_kv::GetValueResponse {
+            found: false,
+            value: String::new(),
+          })),
+        },
+        Err(err) => kv_error_response(format!("read rocksdb kv failed: {err}")),
+      }
+    }
+    KvRequestOp::Set(req) => {
+      if req.key.starts_with(INTERNAL_KEY_PREFIX) {
+        return kv_error_response("keys starting with '\\0' are reserved for internal shard state");
+      }
+      if let Err(err) = ensure_linearizable_read(&raft).await {
+        return kv_error_response(format!("{err:?}"));
+      }
+      let fences = local_fences().await;
+      if let Some(resp) = check_point_key(&req.key, &fences) {
+        return resp;
+      }
+      let value = req.value;
+      match raft
+        .client_write(KvWriteRequest::Set {
+          key: req.key,
+          value: value.clone(),
+        })
+        .await
+      {
+        Ok(resp) => {
+          if resp.data.value.as_deref() == Some(RANGE_FENCED_RESPONSE) {
+            return moved_error("write rejected by range fence");
+          }
+          let value = resp.data.value.unwrap_or(value);
+          RaftKvResponse {
+            op: Some(KvResponseOp::Set(crate::proto::raft_kv::SetValueResponse {
+              ok: true,
+              value,
+            })),
+          }
+        }
+        Err(err) => kv_error_response(format!("{err:?}")),
+      }
+    }
+    KvRequestOp::Update(req) => {
+      let key = req.key;
+      let value = req.value;
+      if let Err(err) = ensure_linearizable_read(&raft).await {
+        return kv_error_response(format!("{err:?}"));
+      }
+      let fences = local_fences().await;
+      if let Some(resp) = check_point_key(&key, &fences) {
+        return resp;
+      }
+      let exists = match kv_data.contains_key(&key).await {
+        Ok(exists) => exists,
+        Err(err) => return kv_error_response(format!("read rocksdb kv failed: {err}")),
+      };
+      if !exists {
+        RaftKvResponse {
+          op: Some(KvResponseOp::Update(
+            crate::proto::raft_kv::UpdateValueResponse {
+              ok: false,
+              value: String::new(),
+            },
+          )),
+        }
+      } else {
+        match raft
+          .client_write(KvWriteRequest::Set {
+            key,
+            value: value.clone(),
+          })
+          .await
+        {
+          Ok(resp) => {
+            if resp.data.value.as_deref() == Some(RANGE_FENCED_RESPONSE) {
+              return moved_error("write rejected by range fence");
+            }
+            let value = resp.data.value.unwrap_or(value);
+            RaftKvResponse {
+              op: Some(KvResponseOp::Update(
+                crate::proto::raft_kv::UpdateValueResponse { ok: true, value },
+              )),
+            }
+          }
+          Err(err) => kv_error_response(format!("{err:?}")),
+        }
+      }
+    }
+    KvRequestOp::Delete(req) => {
+      let key = req.key;
+      if let Err(err) = ensure_linearizable_read(&raft).await {
+        return kv_error_response(format!("{err:?}"));
+      }
+      let fences = local_fences().await;
+      if let Some(resp) = check_point_key(&key, &fences) {
+        return resp;
+      }
+      let exists = match kv_data.contains_key(&key).await {
+        Ok(exists) => exists,
+        Err(err) => return kv_error_response(format!("read rocksdb kv failed: {err}")),
+      };
+      if !exists {
+        RaftKvResponse {
+          op: Some(KvResponseOp::Delete(
+            crate::proto::raft_kv::DeleteValueResponse { ok: false },
+          )),
+        }
+      } else {
+        match raft.client_write(KvWriteRequest::Delete { key }).await {
+          Ok(resp) => {
+            if resp.data.value.as_deref() == Some(RANGE_FENCED_RESPONSE) {
+              return moved_error("write rejected by range fence");
+            }
+            RaftKvResponse {
+              op: Some(KvResponseOp::Delete(
+                crate::proto::raft_kv::DeleteValueResponse { ok: true },
+              )),
+            }
+          }
+          Err(err) => kv_error_response(format!("{err:?}")),
+        }
+      }
+    }
+    KvRequestOp::ListPrefix(req) => {
+      if req.prefix.starts_with(INTERNAL_KEY_PREFIX) {
+        return kv_error_response(
+          "prefix starting with '\\0' is reserved for internal shard state",
+        );
+      }
+      if let Err(err) = ensure_linearizable_read(&raft).await {
+        return kv_error_response(format!("{err:?}"));
+      }
+      let fences = local_fences().await;
+      if fences
+        .iter()
+        .any(|fence| bounds_overlap(&fence.start, &fence.end, &owned_bounds.0, &owned_bounds.1))
+      {
+        return moved_error("local range fence overlaps owned range");
+      }
+      let entries = match kv_data.entries_with_prefix(req.prefix).await {
+        Ok(entries) => entries,
+        Err(err) => return kv_error_response(format!("read rocksdb kv failed: {err}")),
+      };
+      let entries = entries
+        .into_iter()
+        .filter(|(key, _)| {
+          !key.starts_with(INTERNAL_KEY_PREFIX)
+            && key_in_bounds(key, &owned_bounds.0, &owned_bounds.1)
+        })
+        .map(|(key, value)| crate::proto::raft_kv::KeyValue { key, value })
+        .collect();
+      RaftKvResponse {
+        op: Some(KvResponseOp::ListPrefix(
+          crate::proto::raft_kv::ListPrefixResponse { entries },
+        )),
+      }
+    }
+    KvRequestOp::ShardAdmin(_) => {
+      kv_error_response("unexpected shard admin op in sharded kv handler")
+    }
   }
 }
 
@@ -273,6 +591,7 @@ fn raft_op_name(op: &RaftRpcOp) -> &'static str {
   match op {
     RaftRpcOp::AppendEntries(_) => "append_entries",
     RaftRpcOp::Vote(_) => "vote",
+    RaftRpcOp::PreVote(_) => "pre_vote",
     RaftRpcOp::ClientWrite(_) => "client_write",
     RaftRpcOp::GetMetrics => "get_metrics",
     RaftRpcOp::JoinCluster(_) => "join_cluster",
@@ -292,6 +611,7 @@ async fn handle_inbound_rpc(group: crate::GroupHandle, request: RaftRpcOp) -> Ra
       let res = raft.vote(req).await;
       RaftRpcResponse::Vote(res)
     }
+    RaftRpcOp::PreVote(req) => RaftRpcResponse::Vote(raft.pre_vote(req).await),
     RaftRpcOp::ClientWrite(req) => {
       let request = match req {
         RocksRequest::Set { key, value } | RocksRequest::Update { key, value } => {
@@ -507,7 +827,7 @@ async fn handle_join_cluster(raft: Raft, req: JoinClusterRequest) -> JoinCluster
   }
 }
 
-async fn wait_for_join_member_rpc(
+pub(crate) async fn wait_for_join_member_rpc(
   raft: Raft,
   target_node_id: &NodeId,
   min_matched_index: u64,

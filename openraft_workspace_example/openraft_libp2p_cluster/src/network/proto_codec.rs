@@ -433,6 +433,7 @@ mod tests {
   async fn kv_request_roundtrips_as_protobuf() {
     let req = UnifiedRpcRequest::Kv(RaftKvRequest {
       group_id: "users".to_string(),
+      local_physical: false,
       op: Some(KvRequestOp::Get(GetValueRequest {
         key: "alpha".to_string(),
       })),

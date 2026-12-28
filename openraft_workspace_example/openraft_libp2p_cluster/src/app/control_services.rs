@@ -65,13 +65,28 @@ pub(crate) async fn run_control_services(
     .all()
     .map(|groups| groups.as_ref().clone())
     .ok_or_else(|| anyhow!("openraft groups are not initialized"))?;
+  let task_frontend = if runtime.registry.get(groups::TASKS).is_none() {
+    let nodes = runtime
+      .registry
+      .layout()
+      .and_then(|layout| layout.groups.get(groups::TASKS))
+      .map(|members| members.keys().cloned().collect())
+      .unwrap_or_default();
+    TaskFrontend::Worker {
+      control_nodes: std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::tasks::rpc::ControlNodes::new(nodes),
+      )),
+    }
+  } else {
+    TaskFrontend::Control
+  };
   let http_state = build_http_state(
     &runtime.opt,
     &runtime.identity,
     &runtime.libp2p,
     runtime.registry.clone(),
     sqlite_cache.clone(),
-    TaskFrontend::Control,
+    task_frontend,
   );
 
   let mut shutdown = linked_shutdown(shutdown_rx_for_ordering.clone());

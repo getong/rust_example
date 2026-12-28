@@ -32,6 +32,7 @@ pub mod cluster;
 pub mod graph;
 pub mod kv;
 pub mod membership;
+pub mod shards;
 pub mod task;
 
 const HTTP_JSON_BODY_LIMIT: usize = 1024 * 1024;
@@ -138,6 +139,7 @@ pub async fn serve(
   state: AppState,
   mut shutdown_rx: ShutdownRx,
 ) -> anyhow::Result<()> {
+  let sharded = state.registry.layout().is_some();
   let app = Router::new()
     .route("/cluster", get(cluster::cluster_info))
     .route("/rocksdb/entries", get(browser::entries))
@@ -174,6 +176,7 @@ pub async fn serve(
     .route("/tasks/metrics", get(task::task_metrics))
     .route("/tasks/{id}/replay", post(task::replay_task))
     .route("/write", post(kv::set_value))
+    .route("/read", post(kv::get_value))
     .route("/update", post(kv::update_value))
     .route("/delete", post(kv::delete_value))
     .route("/cache/write", post(kv::write_cached_value))
@@ -185,6 +188,22 @@ pub async fn serve(
       get(cluster::get_runtime_config).post(cluster::update_runtime_config),
     )
     .route("/groups", get(cluster::list_groups))
+    .route("/shards/topology", get(shards::get_topology))
+    .route("/shards/split", post(shards::request_split))
+    .route("/shards/move", post(shards::request_move))
+    .layer(axum::middleware::from_fn(
+      move |request: Request, next: axum::middleware::Next| async move {
+        if sharded && request.uri().path().starts_with("/openraft/membership/") {
+          return (
+            StatusCode::CONFLICT,
+            "shard membership is fixed by --shard-layout; data migration is required to change \
+             placement",
+          )
+            .into_response();
+        }
+        next.run(request).await
+      },
+    ))
     .with_state(Arc::new(state));
 
   let listener = tokio::net::TcpListener::bind(addr)
@@ -279,11 +298,7 @@ fn openraft_group_ids(registry: &crate::GroupRegistry) -> Vec<String> {
 fn resolve_group_id(state: &AppState, group_id: Option<String>) -> Result<GroupId, String> {
   match group_id {
     Some(group_id) => {
-      if state
-        .registry
-        .all()
-        .is_some_and(|groups| groups.contains_key(&group_id))
-      {
+      if state.registry.contains_group(&group_id) {
         Ok(group_id)
       } else {
         Err(format!("unknown group_id={group_id}"))

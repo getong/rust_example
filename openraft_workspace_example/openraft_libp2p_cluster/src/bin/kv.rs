@@ -151,22 +151,27 @@ async fn main() -> anyhow::Result<()> {
   let req = match opt.cmd {
     Command::Get { key } => RaftKvRequest {
       group_id: opt.group.clone(),
+      local_physical: false,
       op: Some(KvRequestOp::Get(GetValueRequest { key })),
     },
     Command::Set { key, value } => RaftKvRequest {
       group_id: opt.group.clone(),
+      local_physical: false,
       op: Some(KvRequestOp::Set(SetValueRequest { key, value })),
     },
     Command::Update { key, value } => RaftKvRequest {
       group_id: opt.group.clone(),
+      local_physical: false,
       op: Some(KvRequestOp::Update(UpdateValueRequest { key, value })),
     },
     Command::Delete { key } => RaftKvRequest {
       group_id: opt.group.clone(),
+      local_physical: false,
       op: Some(KvRequestOp::Delete(DeleteValueRequest { key })),
     },
     Command::ListPrefix { prefix } => RaftKvRequest {
       group_id: opt.group.clone(),
+      local_physical: false,
       op: Some(KvRequestOp::ListPrefix(ListPrefixRequest { prefix })),
     },
   };
@@ -190,6 +195,9 @@ async fn main() -> anyhow::Result<()> {
       for entry in resp.entries {
         println!("{}={}", entry.key, entry.value);
       }
+    }
+    Some(KvResponseOp::ShardAdmin(resp)) => {
+      println!("{}", resp.payload);
     }
     Some(KvResponseOp::Error(resp)) => {
       println!("error: {}", resp.message);

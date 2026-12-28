@@ -280,6 +280,28 @@ pub struct Opt {
   #[arg(long = "bootstrap-node")]
   pub bootstrap_nodes: Vec<String>,
 
+  #[arg(
+    long,
+    help = "JSON collection placement for sharded Raft groups (requires --disable-sqlite-cache)"
+  )]
+  pub shard_layout: Option<PathBuf>,
+
+  /// Key count threshold above which a shard is automatically split (0 disables auto-split).
+  #[arg(long, default_value_t = 100_000)]
+  pub shard_split_keys: u64,
+
+  /// Maximum number of sub-shards per collection created by automatic splitting.
+  #[arg(long, default_value_t = 64)]
+  pub shard_max_groups_per_collection: usize,
+
+  /// Minimum milliseconds between automatic topology migrations (cooldown).
+  #[arg(long, default_value_t = 15_000)]
+  pub shard_migration_cooldown_ms: u64,
+
+  /// Disable automatic replica balancing across nodes.
+  #[arg(long)]
+  pub disable_shard_auto_balance: bool,
+
   /// Address advertised in OpenRaft membership. Defaults to --listen with /p2p/<id> appended.
   #[arg(long)]
   pub advertise: Option<String>,
@@ -512,6 +534,18 @@ pub(crate) fn linked_shutdown(
 }
 
 pub(crate) fn default_openraft_group_id(registry: &crate::GroupRegistry) -> GroupId {
+  if let Some(layout) = registry.layout() {
+    return if layout.groups.contains_key(groups::USERS) {
+      groups::USERS.to_string()
+    } else {
+      layout
+        .groups
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| groups::TASKS.to_string())
+    };
+  }
   if registry
     .all()
     .is_some_and(|raft_groups| raft_groups.contains_key(groups::USERS))
@@ -727,8 +761,20 @@ fn register_wasm_kv_reader(registry: &crate::GroupRegistry) {
   }));
 }
 
-pub async fn run(opt: Opt) -> anyhow::Result<()> {
+pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
   load_env_file();
+  let layout = opt
+    .shard_layout
+    .as_deref()
+    .map(crate::sharding::ShardLayout::load)
+    .transpose()?;
+  if layout.is_some() {
+    anyhow::ensure!(
+      opt.disable_sqlite_cache,
+      "--shard-layout requires --disable-sqlite-cache; the legacy cache is not collection scoped"
+    );
+    opt.auto_heal_membership = false;
+  }
   // Seed the hot-reloadable runtime config from the CLI; POST /config can
   // change these values later without a restart.
   crate::runtime_config::install(crate::runtime_config::RuntimeConfig {
@@ -744,6 +790,30 @@ pub async fn run(opt: Opt) -> anyhow::Result<()> {
 
   std::fs::create_dir_all(&opt.db).context("create db dir")?;
 
+  let cached_topology = layout.as_ref().and_then(|layout| {
+    crate::sharding::ShardTopology::load_cached(&opt.db)
+      .ok()
+      .flatten()
+      .filter(|t| t.validate(layout).is_ok())
+  });
+  if let Some(layout) = &layout {
+    let local_in_topology = cached_topology.as_ref().is_some_and(|t| {
+      !t.local_group_specs(&opt.id).is_empty()
+    });
+    anyhow::ensure!(
+      !layout.local_groups(&opt.id).is_empty() || local_in_topology,
+      "node {} has no replicas assigned in shard layout",
+      opt.id
+    );
+    layout.persist(&opt.db)?;
+    layout.check_membership_with_topology(&opt.db, &opt.id, cached_topology.as_ref())?;
+  } else {
+    anyhow::ensure!(
+      !opt.db.join("shard-layout.json").exists(),
+      "this database requires --shard-layout"
+    );
+  }
+
   let (local_key, identity) = init_node_identity(&opt)?;
   let listen_addr = parse_listen_addr(&opt)?;
 
@@ -751,15 +821,34 @@ pub async fn run(opt: Opt) -> anyhow::Result<()> {
   let (libp2p, cmd_rx_high, cmd_rx_low) =
     build_libp2p_handles(timeout, identity.local_peer_id.clone());
 
-  let group_ids = groups::all();
+  let group_ids = layout
+    .as_ref()
+    .map_or_else(groups::all, |layout| {
+      match &cached_topology {
+        Some(topology) => topology.local_group_specs(&opt.id).into_keys().collect(),
+        None => layout.local_groups(&opt.id),
+      }
+    });
   let advertise_addr = local_advertise_addr(&opt)?;
-  let configured_nodes = configured_nodes(&opt)?;
+  let mut configured_nodes = configured_nodes(&opt)?;
+  if let Some(layout) = &layout {
+    for (node_id, node) in layout.nodes() {
+      if let Some((_, addr, _)) = configured_nodes.iter().find(|(id, _, _)| id == &node_id) {
+        anyhow::ensure!(
+          addr == &node.addr,
+          "configured address for {node_id} differs from shard layout"
+        );
+      } else {
+        configured_nodes.push((node_id, node.addr, false));
+      }
+    }
+  }
   let configured_bootstrap_nodes = opt
     .bootstrap_nodes
     .iter()
     .map(|node| parse_node_kv(node))
     .collect::<anyhow::Result<Vec<_>>>()?;
-  if configured_bootstrap_nodes.is_empty() {
+  if configured_bootstrap_nodes.is_empty() && layout.is_none() {
     return Err(anyhow!(
       "--bootstrap-node is required; set it to the bootstrap node's <id>=<multiaddr>"
     ));
@@ -781,7 +870,10 @@ pub async fn run(opt: Opt) -> anyhow::Result<()> {
   // Composition root: the one registry instance for this process. Created
   // before the swarm so the inbound-RPC dispatcher can hold it; filled with
   // the group handles once the raft groups are started below.
-  let registry = crate::GroupRegistry::new();
+  let registry = layout.map_or_else(crate::GroupRegistry::new, crate::GroupRegistry::with_layout);
+  if let Some(topology) = &cached_topology {
+    registry.set_shard_topology(topology.clone());
+  }
 
   let swarm_handle = spawn_libp2p_swarm(
     swarm,
@@ -811,11 +903,15 @@ pub async fn run(opt: Opt) -> anyhow::Result<()> {
   }
 
   let mut evicted_from_cluster = false;
-  if !bootstrap_self {
+  if !bootstrap_self && registry.layout().is_none() {
     evicted_from_cluster =
       cleanup_removed_local_groups(&opt.db, &opt.id, &group_ids, &libp2p.network).await?;
   }
-  let startup_mode = decide_startup_mode(&opt, &members, &configured_bootstrap_nodes, &group_ids)?;
+  let startup_mode = if registry.layout().is_some() {
+    StartupMode::Control
+  } else {
+    decide_startup_mode(&opt, &members, &configured_bootstrap_nodes, &group_ids)?
+  };
 
   let group_handles = start_openraft_groups(
     &opt,
@@ -827,6 +923,15 @@ pub async fn run(opt: Opt) -> anyhow::Result<()> {
   .await?;
   registry.set(group_handles);
   register_wasm_kv_reader(&registry);
+  if let Some(tasks_handle) = registry.get(groups::TASKS)
+    && let Ok(topology) = crate::sharding::admin::read_topology_for_tasks_group(
+      &registry,
+      &tasks_handle.kv_data,
+    )
+    .await
+  {
+    registry.set_shard_topology(topology);
+  }
   maybe_initialize_bootstrap_openraft(
     &registry,
     opt.id.clone(),
@@ -834,18 +939,28 @@ pub async fn run(opt: Opt) -> anyhow::Result<()> {
     bootstrap_self,
   )
   .await?;
+  if registry.layout().is_some() {
+    tokio::spawn(crate::sharding::controller::run_shard_supervisor(
+      opt.clone(),
+      registry.clone(),
+      libp2p.network.clone(),
+      signal_shutdown.shutdown_rx(),
+    ));
+  }
 
   // Verify that every openraft group actually becomes operational after this
   // (possibly out-of-order) startup, and self-correct evicted control nodes.
-  tokio::spawn(run_openraft_startup_verifier(
-    registry.clone(),
-    opt.id.clone(),
-    group_ids.clone(),
-    libp2p.network.clone(),
-    matches!(startup_mode, StartupMode::Control),
-    signal_shutdown.shutdown_tx(),
-    signal_shutdown.shutdown_rx(),
-  ));
+  if registry.layout().is_none() {
+    tokio::spawn(run_openraft_startup_verifier(
+      registry.clone(),
+      opt.id.clone(),
+      group_ids.clone(),
+      libp2p.network.clone(),
+      matches!(startup_mode, StartupMode::Control),
+      signal_shutdown.shutdown_tx(),
+      signal_shutdown.shutdown_rx(),
+    ));
+  }
 
   // Prune long-dead non-member nodes from the libp2p address book.
   if opt.auto_heal_membership {

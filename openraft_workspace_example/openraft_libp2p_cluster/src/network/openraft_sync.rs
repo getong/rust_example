@@ -66,6 +66,16 @@ pub struct OpenRaftSnapshotPartial {
 }
 
 impl OpenRaftSnapshotPartial {
+  pub(crate) fn should_receive(metadata: &[u8], registry: &crate::GroupRegistry) -> bool {
+    if registry.layout().is_none() {
+      return true;
+    }
+    match Self::parse_metadata(metadata) {
+      Ok(metadata) => registry.get(&metadata.group_id).is_some(),
+      Err(_) => true,
+    }
+  }
+
   pub async fn from_raft_group(
     group_id: &str,
     registry: &crate::GroupRegistry,
@@ -710,4 +720,43 @@ pub fn sync_topic_hash() -> TopicHash {
 
 pub fn available_topic_hash() -> TopicHash {
   libp2p::gossipsub::IdentTopic::new(OPENRAFT_SYNC_AVAILABLE_TOPIC).hash()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn sharded_nodes_skip_unhosted_snapshot_metadata() {
+    let peer = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
+    let layout = crate::sharding::ShardLayout {
+      groups: std::collections::BTreeMap::from([(
+        "tasks".into(),
+        std::collections::BTreeMap::from([(
+          crate::NodeId::from(peer),
+          openraft::BasicNode {
+            addr: format!("/ip4/127.0.0.1/tcp/4401/p2p/{peer}"),
+          },
+        )]),
+      )]),
+    };
+    layout.validate().unwrap();
+    let registry = crate::GroupRegistry::with_layout(layout);
+    let partial = OpenRaftSnapshotPartial {
+      group_id: vec![0; 16],
+      raft_group_id: "orders".into(),
+      snapshot_id: "snapshot-1".into(),
+      snapshot_size: 1,
+      parts: vec![Some(vec![1])],
+    };
+    let metadata = partial.metadata();
+    assert!(!OpenRaftSnapshotPartial::should_receive(
+      metadata.as_slice(),
+      &registry
+    ));
+    assert!(OpenRaftSnapshotPartial::should_receive(
+      metadata.as_slice(),
+      &crate::GroupRegistry::new()
+    ));
+  }
 }

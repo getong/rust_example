@@ -246,11 +246,30 @@ pub async fn call_read(
 
   for target in targets {
     match network
-      .request_task_rpc(target, task_rpc_request(build_request()))
+      .request_task_rpc(target.clone(), task_rpc_request(build_request()))
       .await
     {
       Ok(response) => match task_rpc_response(response) {
-        Ok(message) => return Ok(message),
+        Ok(message) => {
+          let rejection = match &message {
+            TaskRpcResponse::ListTasks(reply) if !reply.ok => {
+              Some(reply.error.clone().unwrap_or_default())
+            }
+            TaskRpcResponse::ListWorkers(reply) if !reply.ok => {
+              Some(reply.error.clone().unwrap_or_default())
+            }
+            TaskRpcResponse::Metrics(reply) if !reply.ok => {
+              Some(reply.error.clone().unwrap_or_default())
+            }
+            _ => None,
+          };
+          if let Some(error) = rejection {
+            last_error = Some(error);
+            continue;
+          }
+          control_nodes.lock().await.report_leader(target);
+          return Ok(message);
+        }
         Err(err) => last_error = Some(err.to_string()),
       },
       Err(err) => last_error = Some(format!("{err}")),

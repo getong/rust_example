@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use crate::{
   network::{
     openraft_sync::{
-      OpenRaftSyncState, SnapshotAvailableAnnouncement, available_topic_hash, group_id_string,
-      sync_topic_hash,
+      OpenRaftSnapshotPartial, OpenRaftSyncState, SnapshotAvailableAnnouncement,
+      available_topic_hash, group_id_string, sync_topic_hash,
     },
     swarm::{Behaviour, MEMBERSHIP_TOPIC, NODE_ANNOUNCE_TOPIC, WASM_MODULES_TOPIC},
     transport::{GossipMembership, Libp2pNetworkFactory},
@@ -138,6 +138,7 @@ pub(crate) async fn run_node_announce_processor(
 fn handle_snapshot_available(
   swarm: &mut Swarm<Behaviour>,
   openraft_sync: &mut OpenRaftSyncState,
+  registry: &crate::GroupRegistry,
   peer_id: libp2p::PeerId,
   data: &[u8],
 ) {
@@ -149,6 +150,9 @@ fn handle_snapshot_available(
     }
   };
 
+  if !OpenRaftSnapshotPartial::should_receive(&announcement.metadata, registry) {
+    return;
+  }
   match openraft_sync.handle_available_announcement(&announcement) {
     Ok(Some(partial)) => {
       tracing::debug!(
@@ -209,7 +213,13 @@ pub(crate) async fn handle_gossipsub_event(
       }
 
       if message.topic == available_topic_hash() {
-        handle_snapshot_available(swarm, openraft_sync, propagation_source, &message.data);
+        handle_snapshot_available(
+          swarm,
+          openraft_sync,
+          registry,
+          propagation_source,
+          &message.data,
+        );
         return;
       }
 
@@ -278,6 +288,9 @@ pub(crate) async fn handle_gossipsub_event(
         return;
       };
 
+      if !OpenRaftSnapshotPartial::should_receive(&metadata, registry) {
+        return;
+      }
       let update =
         match openraft_sync.handle_partial(group_id.clone(), &metadata, message.as_deref()) {
           Ok(update) => update,

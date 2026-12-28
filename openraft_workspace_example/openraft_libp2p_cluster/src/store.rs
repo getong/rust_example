@@ -68,6 +68,7 @@ pub struct KvData {
   /// means the write volume outruns `SECONDARY_REBUILD_GAP` and the constant
   /// (or the write batching) needs a second look.
   last_rebuild_at: Arc<std::sync::Mutex<Option<Instant>>>,
+  memory_kvs: Option<Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, String>>>>,
 }
 
 impl KvData {
@@ -90,9 +91,245 @@ impl KvData {
       catch_up_lock: Arc::new(std::sync::Mutex::new(())),
       rebuild_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
       last_rebuild_at: Arc::new(std::sync::Mutex::new(None)),
+      memory_kvs: None,
     };
     catch_up(&kv_data.db.load())?;
     Ok(kv_data)
+  }
+
+  pub(crate) fn with_memory_kvs(
+    mut self,
+    memory_kvs: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, String>>>,
+  ) -> Self {
+    self.memory_kvs = Some(memory_kvs);
+    self
+  }
+
+  pub async fn user_range_stats(
+    &self,
+    start: &Option<String>,
+    end: &Option<String>,
+  ) -> anyhow::Result<(u64, Option<String>)> {
+    if let Some(memory) = &self.memory_kvs {
+      let map = memory.read().await;
+      let mut keys = map
+        .range((
+          std::ops::Bound::Included(start.clone().unwrap_or_default()),
+          match end {
+            Some(end) => std::ops::Bound::Excluded(end.clone()),
+            None => std::ops::Bound::Unbounded,
+          },
+        ))
+        .filter(|(key, _)| {
+          !key.starts_with('\0') && crate::types_kv::key_in_bounds(key, start, end)
+        });
+      let count = keys.clone().count();
+      let median = if count >= 2 {
+        keys.nth(count / 2).map(|(key, _)| key.clone())
+      } else {
+        None
+      };
+      return Ok((count as u64, median));
+    }
+    let db = self.primary.clone();
+    let start = start.clone();
+    let end = end.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, Option<String>)> {
+      let cf = sm_data_cf(&db)?;
+      let snapshot = db.snapshot();
+      let lower = start.as_deref().unwrap_or_default().as_bytes();
+      let scan = || {
+        snapshot.iterator_cf(
+          &cf,
+          rocksdb::IteratorMode::From(lower, rocksdb::Direction::Forward),
+        )
+      };
+      let mut count = 0u64;
+      for item in scan() {
+        let (key, _) = item.context("count shard keys")?;
+        if end
+          .as_ref()
+          .is_some_and(|end| key.as_ref() >= end.as_bytes())
+        {
+          break;
+        }
+        if !key.starts_with(b"\0") {
+          count += 1;
+        }
+      }
+      if count < 2 {
+        return Ok((count, None));
+      }
+      let mut position = 0;
+      for item in scan() {
+        let (key, _) = item.context("find shard median")?;
+        if key.starts_with(b"\0") {
+          continue;
+        }
+        if position == count / 2 {
+          return Ok((count, Some(decode_utf8(&key, "split key")?)));
+        }
+        position += 1;
+      }
+      anyhow::bail!("shard snapshot changed while finding median")
+    })
+    .await
+    .context("join shard stats scan")?
+  }
+
+  pub async fn user_key_count(&self) -> anyhow::Result<u64> {
+    if let Some(memory) = &self.memory_kvs {
+      let map = memory.read().await;
+      return Ok(map.keys().filter(|k| !k.starts_with('\0')).count() as u64);
+    }
+    let entries = self.entries().await?;
+    Ok(
+      entries
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with('\0'))
+        .count() as u64,
+    )
+  }
+
+  pub async fn median_split_key(
+    &self,
+    start: &Option<String>,
+    end: &Option<String>,
+  ) -> anyhow::Result<Option<String>> {
+    let mut keys: Vec<String> = if let Some(memory) = &self.memory_kvs {
+      let map = memory.read().await;
+      map
+        .range((
+          std::ops::Bound::Included(start.clone().unwrap_or_default()),
+          match end {
+            Some(end) => std::ops::Bound::Excluded(end.clone()),
+            None => std::ops::Bound::Unbounded,
+          },
+        ))
+        .map(|(k, _)| k.clone())
+        .filter(|k| !k.starts_with('\0') && crate::types_kv::key_in_bounds(k, start, end))
+        .collect()
+    } else {
+      self
+        .entries()
+        .await?
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| !k.starts_with('\0') && crate::types_kv::key_in_bounds(k, start, end))
+        .collect()
+    };
+    keys.sort();
+    if keys.len() < 2 {
+      return Ok(None);
+    }
+    Ok(keys.get(keys.len() / 2).cloned())
+  }
+
+  /// Point-in-time scan of the primary DB snapshot in `[start, end)`, excluding
+  /// internal `\0`-prefixed keys and anything `<= after`. Returns `(entries, done)`.
+  pub async fn entries_in_range(
+    &self,
+    start: Option<String>,
+    end: Option<String>,
+    after: Option<String>,
+    max_entries: usize,
+    max_bytes: usize,
+  ) -> anyhow::Result<(Vec<(String, String)>, bool)> {
+    let db = self.primary.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<(String, String)>, bool)> {
+      let cf = sm_data_cf(&db)?;
+      let snapshot = db.snapshot();
+      let from = after
+        .as_deref()
+        .or(start.as_deref())
+        .map(str::as_bytes)
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+      let iter = snapshot.iterator_cf(
+        &cf,
+        rocksdb::IteratorMode::From(from.as_slice(), rocksdb::Direction::Forward),
+      );
+      let mut out = Vec::new();
+      let mut bytes_used = 0usize;
+      let mut done = true;
+      for item in iter {
+        let (key, value) = item.context("iterate rocksdb range")?;
+        if let Some(end) = &end
+          && key.as_ref() >= end.as_bytes()
+        {
+          break;
+        }
+        if key.starts_with(b"\0") {
+          continue;
+        }
+        if let Some(after) = &after
+          && key.as_ref() <= after.as_bytes()
+        {
+          continue;
+        }
+        let key = decode_utf8(&key, "range key")?;
+        if !crate::types_kv::key_in_bounds(&key, &start, &end) {
+          continue;
+        }
+        let value = decode_utf8(&value, "range value")?;
+        let entry_bytes = key.len() + value.len();
+        if !out.is_empty() && (out.len() >= max_entries || bytes_used + entry_bytes > max_bytes) {
+          done = false;
+          break;
+        }
+        bytes_used += entry_bytes;
+        out.push((key, value));
+      }
+      Ok((out, done))
+    })
+    .await
+    .context("join rocksdb range scan task")?
+  }
+
+  pub async fn migration_changes(
+    &self,
+    id: String,
+    after: Option<String>,
+    max_entries: usize,
+    max_bytes: usize,
+  ) -> anyhow::Result<(Vec<crate::types_kv::MigrationEntry>, bool)> {
+    let db = self.primary.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+      let cf = sm_data_cf(&db)?;
+      let snapshot = db.snapshot();
+      let prefix = crate::types_kv::migration_dirty_prefix(&id);
+      let from = format!("{prefix}{}", after.as_deref().unwrap_or_default());
+      let mut entries = Vec::new();
+      let mut bytes_used = 0usize;
+      for item in snapshot.iterator_cf(
+        &cf,
+        rocksdb::IteratorMode::From(from.as_bytes(), rocksdb::Direction::Forward),
+      ) {
+        let (marker, _) = item.context("scan migration changes")?;
+        if !marker.starts_with(prefix.as_bytes()) {
+          break;
+        }
+        let key = decode_utf8(&marker[prefix.len() ..], "migration key")?;
+        if after.as_ref().is_some_and(|after| key <= *after) {
+          continue;
+        }
+        let value = snapshot
+          .get_cf(&cf, key.as_bytes())?
+          .map(|raw| decode_utf8(&raw, "migration value"))
+          .transpose()?;
+        let entry_bytes = key.len() + value.as_ref().map_or(0, String::len);
+        if !entries.is_empty()
+          && (entries.len() >= max_entries || bytes_used + entry_bytes > max_bytes)
+        {
+          return Ok((entries, false));
+        }
+        bytes_used += entry_bytes;
+        entries.push(crate::types_kv::MigrationEntry { key, value });
+      }
+      Ok((entries, true))
+    })
+    .await
+    .context("join migration changes scan")?
   }
 
   pub async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -115,6 +352,38 @@ impl KvData {
 
   pub async fn contains_key(&self, key: &str) -> anyhow::Result<bool> {
     self.get(key).await.map(|value| value.is_some())
+  }
+
+  pub(crate) async fn read_applied_value(&self, key: &str) -> anyhow::Result<Option<String>> {
+    if let Some(memory) = &self.memory_kvs {
+      return Ok(memory.read().await.get(key).cloned());
+    }
+    self.get(key).await
+  }
+
+  pub(crate) async fn read_applied_pair(
+    &self,
+    first: &'static str,
+    second: &'static str,
+  ) -> anyhow::Result<(Option<String>, Option<String>)> {
+    if let Some(memory) = &self.memory_kvs {
+      let map = memory.read().await;
+      return Ok((map.get(first).cloned(), map.get(second).cloned()));
+    }
+    let db = self.primary.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+      let cf = sm_data_cf(&db)?;
+      let snapshot = db.snapshot();
+      let read = |key: &str| -> anyhow::Result<_> {
+        snapshot
+          .get_cf(&cf, key.as_bytes())?
+          .map(|value| decode_utf8(&value, "applied value"))
+          .transpose()
+      };
+      Ok((read(first)?, read(second)?))
+    })
+    .await
+    .context("join applied pair read")?
   }
 
   pub async fn entries(&self) -> anyhow::Result<Vec<(String, String)>> {
@@ -452,7 +721,7 @@ pub async fn open_store_for_group<P: AsRef<Path>>(
   let db_path = group_db_dir(db_dir.as_ref(), group_id);
   let (mut log_store, mut state_machine) = open_store(&db_path).await?;
   verify_openraft_store_integrity(group_id, &mut log_store, &mut state_machine).await?;
-  let kv_data = KvData::open(state_machine.db(), &db_path)?;
+  let kv_data = KvData::open(state_machine.db(), &db_path)?.with_memory_kvs(state_machine.kvs());
   Ok((log_store, state_machine, kv_data))
 }
 

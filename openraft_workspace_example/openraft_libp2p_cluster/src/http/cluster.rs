@@ -764,6 +764,9 @@ pub(super) struct GroupsResponse {
   groups: Vec<String>,
   default_group: GroupId,
   initialized: bool,
+  sharded: bool,
+  cluster_groups: Vec<String>,
+  placement: Option<crate::sharding::ShardLayout>,
 }
 
 /// `GET /groups`: discover the raft groups this node actually serves.
@@ -777,6 +780,13 @@ pub(super) async fn list_groups(State(state): State<Arc<AppState>>) -> Json<Grou
     ok: true,
     initialized: !groups.is_empty(),
     default_group: state.default_group.clone(),
+    sharded: state.registry.layout().is_some(),
+    cluster_groups: state
+      .registry
+      .layout()
+      .map(|layout| layout.groups.keys().cloned().collect())
+      .unwrap_or_else(|| groups.clone()),
+    placement: state.registry.layout().cloned(),
     groups,
   })
 }
