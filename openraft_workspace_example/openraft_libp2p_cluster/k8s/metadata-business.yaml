@@ -140,13 +140,15 @@ metadata:
   name: olpc-data
 spec:
   serviceName: olpc-data
-  replicas: 3
+  replicas: 9
   podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: olpc-data
   template:
     metadata:
+      annotations:
+        checksum/olpc-config: managed-by-k8s-run-clusters
       labels:
         app: olpc-data
     spec:
@@ -239,7 +241,7 @@ kind: PodDisruptionBudget
 metadata:
   name: olpc-data
 spec:
-  minAvailable: 2
+  maxUnavailable: 1
   selector:
     matchLabels:
       app: olpc-data

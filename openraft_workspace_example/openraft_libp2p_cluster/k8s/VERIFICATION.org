@@ -1,6 +1,6 @@
 #+title: Docker Desktop Kubernetes 验证记录
 
-* 环境与状态
+* 初始部署环境与状态（以下为三业务节点升级前的记录）
 - 验证日期：2026-12-29；kubectl context：docker-desktop。
 - Kubernetes v1.37.0，ARM64；命名空间 olpc-clusters。
 - 镜像 openraft-libp2p-cluster:0.1；6 个 Pod 均 Running、Ready，恢复后容器重启计数均为 0。
@@ -30,3 +30,24 @@ open http://127.0.0.1:3000/graph
 
 这些结果覆盖本地功能、单进程失联和应用整体停机恢复；未覆盖 Docker Desktop 虚拟机
 或存储故障。Pod 分布在同一台主机内的 Kubernetes 节点上。
+
+* 三业务副本池与范围分片升级（2026-12-29）
+- 使用相同镜像 openraft-libp2p-cluster:20261229-1726；Rust 已支持集合副本布局与范围分片，本次调整 Kubernetes 配置与部署工具。
+- 保留中心 3 个节点，将业务节点扩为 9 个；12 个 Pod 均 Running、Ready，容器重启计数均为 0。
+- users 放在 olpc-data-0/1/2，orders 放在 olpc-data-3/4/5，products 放在 olpc-data-6/7/8；额外 tasks 控制组放在 olpc-data-0/1/2。
+- 三个业务集合分别以 m 为边界建立两个范围分片；共 6 个业务物理 Raft group，加上 tasks 共 7 个，每个都是三副本。
+- 中心 metadata version=11，已提交 topology version=24；没有活动迁移或待清理任务。
+- 原始注册布局保持不变，通过 /shards/move 迁移现有副本，再通过 /shards/split 提交边界；原有 6 个 PVC UID 保持不变，新增 6 个业务 PVC，共 12 个 PVC Bound。
+- 检查脚本核对每个节点的本地物理 group 与拓扑归属一致，并从全部 9 个节点读取默认边界两侧的测试 key，跨池转发与范围路由通过。
+- 升级前 k8s-deploy:20261229-1726 = verified-before-deploy 在四个逻辑集合中仍可从全部 9 个节点读取；验证为只读，没有重新写入原测试键。
+- 再次运行部署脚本后，全部 Pod/PVC UID 和已提交拓扑保持不变，没有 Pod 重启或重复拆分。
+- 8 项 Python 配置回归测试、Shell 语法检查与 Kubernetes 服务端 dry-run 通过。
+- 默认 SHARD_AUTO_BALANCE=false 保持副本池固定，SHARD_SPLIT_KEYS=100000、SHARD_MAX_GROUPS_PER_COLLECTION=64；每个集合的预设边界可通过 SHARD_BOUNDARIES 单独配置。
+
+#+begin_src shell
+python3 -B -m unittest discover -s tests -p 'test_k8s_shards.py'
+SKIP_BUILD=1 TAG=20261229-1726 bash script/k8s-run-clusters.sh
+python3 -B script/k8s-check-clusters.py
+python3 -B script/k8s-check-clusters.py --read-only \
+  --key k8s-deploy:20261229-1726 --value verified-before-deploy
+#+end_src

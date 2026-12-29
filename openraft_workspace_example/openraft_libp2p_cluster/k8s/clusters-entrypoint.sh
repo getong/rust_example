@@ -37,7 +37,17 @@ case "$NODE_ROLE" in
     ;;
   data)
     binary=openraft_libp2p_cluster
-    args+=(--metadata-cluster "$METADATA_CLUSTER")
+    args+=(
+      --metadata-cluster "$METADATA_CLUSTER"
+      --shard-split-keys "$SHARD_SPLIT_KEYS"
+      --shard-max-groups-per-collection "$SHARD_MAX_GROUPS_PER_COLLECTION"
+      --shard-migration-cooldown-ms "$SHARD_MIGRATION_COOLDOWN_MS"
+      --shard-node-stability-ms "$SHARD_NODE_STABILITY_MS"
+      --shard-failure-grace-ms "$SHARD_FAILURE_GRACE_MS"
+    )
+    if [[ "$SHARD_AUTO_BALANCE" == false ]]; then
+      args+=(--disable-shard-auto-balance)
+    fi
     for ordinal in 0 1 2; do
       args+=(--metadata-node "http://olpc-meta-${ordinal}.olpc-meta.${POD_NAMESPACE}.svc.cluster.local:3000")
     done

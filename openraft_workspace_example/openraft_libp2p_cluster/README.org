@@ -710,12 +710,19 @@ docker rm -f olpc-node-7                     # 杀一个节点做 crash 演练
 默认使用独立命名空间 =olpc-clusters=，包含：
 
 - =olpc-meta=：3 个 =olpc-meta= 中心节点，仅保存 metadata Raft group。
-- =olpc-data=：3 个业务节点，=tasks/users/orders/products= 各有 3 个副本，
+- =olpc-data=：9 个业务节点，分为三个独立的业务集合副本池，每池 3 个节点。
+  =users= 放在 =olpc-data-0..2=，=orders= 放在 =olpc-data-3..5=，
+  =products= 放在 =olpc-data-6..8=；每个集合独立选举和提交。
+  =tasks= 是额外的拓扑控制组，与 =users= 共用 =olpc-data-0..2=，不能拆分或搬迁。
   tasks leader 自动将已提交的布局、拓扑及调度参数上报中心。
+- 默认每个业务集合以字符串 =m= 为边界建立两个范围分片：小于 =m= 与大于等于 =m=。
+  三个业务集合共 6 个物理 Raft group，加上 =tasks= 为 7 个，每个物理 group 都是三副本。
+  分片边界按 key 的字符串顺序比较，业务读写仍使用逻辑集合名。
 - 每个节点有独立 PVC；中心每个 2Gi，业务每个 5Gi，使用集群默认 StorageClass。
 - 身份 Secret 首次生成后重复使用；每个 Pod 只挂载自身私钥，TLS 身份包保存在 PVC。
   节点间 TCP 使用双向 libp2p TLS，并要求 =X25519MLKEM768=，不回退 Noise。
-- 无头 Service 发布固定 Pod DNS；并行启动副本；两个 PDB 分别要求至少 2 个 Pod 可用。
+- 无头 Service 发布固定 Pod DNS；并行启动副本；中心 PDB 要求至少 2 个 Pod 可用，
+  业务 PDB 最多允许 1 个 Pod 自愿中断，保护各个三副本组的多数派。
   探针检查 HTTP 服务是否启动，Raft 多数派和业务读写由检查脚本验证。
 
 #+begin_src shell
@@ -729,13 +736,19 @@ LOAD_MODE=kind KIND_CLUSTER=dev bash ./script/k8s-run-clusters.sh
 # 远程集群先推送镜像；本机仍需 Docker 运行身份生成工具
 LOAD_MODE=none IMAGE=myrepo/olpc TAG=v1 bash ./script/k8s-run-clusters.sh
 
+# 每个集合可以配置不同的初始范围边界；空数组表示不预先拆分该集合
+SHARD_BOUNDARIES='{"users":["user:5000"],"orders":["order:1000","order:9000"],"products":["product:5000"]}' \
+  SHARD_SPLIT_KEYS=100000 SHARD_MAX_GROUPS_PER_COLLECTION=64 \
+  SKIP_BUILD=1 bash ./script/k8s-run-clusters.sh
+
 kubectl -n olpc-clusters get pods,pvc,pdb
 python3 ./script/k8s-check-clusters.py
 kubectl -n olpc-clusters port-forward svc/olpc-api 3000:3000
 #+end_src
 
-检查脚本等待中心三副本、元数据注册、四个集合各三副本就绪，再写入唯一测试 key，
-从三个业务节点分别读取验证。脚本自动启动仅监听回环地址的 =kubectl proxy=，
+检查脚本等待中心三副本、元数据注册、各物理分片三副本和本地分片隔离就绪，
+检查各集合的配置边界，再从全部 9 个业务节点读取测试数据，包括默认边界两侧的 key。
+脚本自动启动仅监听回环地址的 =kubectl proxy=，
 退出时关闭代理。=--namespace= 和 =--cluster= 与部署参数保持一致。
 HTTP API 保持集群内部访问，通过上述 port-forward 后可执行：
 
@@ -760,13 +773,28 @@ kubectl -n olpc-clusters logs olpc-data-0
 本地 Docker Desktop 的实际部署、Leader 故障切换和全部停机恢复结果见
 =k8s/VERIFICATION.org=。
 
+分片参数通过 =olpc-clusters-config= ConfigMap 注入，修改后配置摘要触发业务 Pod 滚动更新。
+=SHARD_SPLIT_KEYS=100000=、=SHARD_MAX_GROUPS_PER_COLLECTION=64=、
+=SHARD_MIGRATION_COOLDOWN_MS=15000=、=SHARD_NODE_STABILITY_MS=5000=、
+=SHARD_FAILURE_GRACE_MS=30000= 与 Rust 参数对应。自动拆分的阈值在同一业务集群内共用，
+每个集合的初始边界由 =SHARD_BOUNDARIES= 单独指定；当前 Rust 未实现各集合独立的自动拆分阈值。
+默认 =SHARD_AUTO_BALANCE=false=，保持配置的初始分片副本池位置；设为 =true= 可启用 Rust 的动态副本均衡
+和故障替换，此时分片可能跨副本池重新放置。自动范围拆分保持可用，新分片的副本通过全局候选节点
+和 JumpHash 选址，可以跨池放置；部署脚本保留这些额外自动分片的选址。=tasks= 始终不拆分。
+
 首次业务启动使用生成的布局注册中心，生成有效本地元数据缓存后，后续启动从中心
 读取布局；中心不可达时使用本机持久化缓存。重复部署保留 Secret、身份和 PVC，
 发现已有 PVC 却缺少身份 Secret 时拒绝生成新身份，需恢复原 Secret。
 本机生成的私钥备份默认保存在 =/tmp/olpc-k8s-clusters/<namespace>/keys=，
 可用 =STATE_DIR= 指向持久、安全的备份目录。不要提交私钥文件。
 
-该布局固定为 3 个中心节点、3 个业务节点；直接增加 StatefulSet 副本数还需要准备
+升级原来的 3 个业务节点时，脚本保留已注册的初始布局、身份和 PVC，补齐新增 6 个节点身份。
+=k8s_shards.py= 等待新节点发现后，通过 =/shards/move= 将业务副本迁到目标池，
+再通过 =/shards/split= 提交配置的范围边界；重复执行不会重新创建已有分片。
+增加边界不会删除已有边界或合并分片。修改自动拆分参数时，脚本使用中心 CAS 更新设置，
+避免重启后旧的中心参数覆盖新的启动参数；已有中心不可达时会报错，不改写持久布局。
+
+该布局固定为 3 个中心节点、9 个业务节点；直接增加 StatefulSet 副本数还需要准备
 新身份与节点配置。默认存储适合 Docker Desktop 功能验证；正式环境需按故障域配置
 副本调度和持久存储，并备份身份与数据。更新同一镜像标签后，需手动滚动重启。
 暂停演示可将两个 StatefulSet 缩为 0，恢复时重新运行部署脚本；删除命名空间会同时
