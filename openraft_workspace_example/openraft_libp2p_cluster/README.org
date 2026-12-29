@@ -385,6 +385,19 @@ leader 定期探测已知节点。副本持续不可达超过 =--shard-failure-g
 副本迁移通过添加 learner、追平日志、再切换 membership 完成。
 迁出节点停止承载旧副本，但保留旧副本目录；当前不自动回收这些目录占用的磁盘空间。
 
+缩减物理 group 使用合并接口：指定同一业务集合中范围相邻的源 group 和目标 group，
+把源 group 的全部范围迁入目标，最终 group 数量减一。目标的现有数据和副本集合保留；
+源、目标都必须有可用多数派。拒绝跨集合、非相邻、自合并，以及 tasks 控制组的合并，
+每个集合至少保留一个 group。原始集合名对应的 group 也可以迁出，之后继续通过集合名
+读写，路由会找到存活的物理 group。自动拆分仍按阈值执行；需要保持缩减后的数量时，
+可使用 =--shard-split-keys 0= 关闭自动拆分。
+
+合并同样执行预复制、增量跟踪、范围栅栏和目标导入封存；目标数据提交后才 CAS 扩展目标范围
+并从活动拓扑移除源 group。切换后激活目标范围，只移除已接管范围内的旧栅栏，其他范围的
+栅栏保留。清理任务保存源副本集合，重启或 leader 切换后继续清理；清理完成后关闭源实例。
+=retired_groups= 持久化已退役 group，旧布局不会重新创建它们，后续拆分也不复用其 ID。
+旧源数据目录保留，不自动删除日志或快照；group 数量缩减不代表立即回收全部磁盘空间。
+
 #+begin_src shell
 # 查看实际范围、副本、迁移任务和待清理任务
 curl http://127.0.0.1:3401/shards/topology
@@ -399,6 +412,11 @@ curl -X POST http://127.0.0.1:3401/shards/move \
   -H 'content-type: application/json' \
   -d '{"group_id":"users-s1","target_nodes":["<peer-id-4>","<peer-id-5>","<peer-id-6>"],"wait":true}'
 
+# 缩减一个 group：将 users-s1 的范围并入相邻的 users，随后退役 users-s1
+curl -X POST http://127.0.0.1:3401/shards/merge \
+  -H 'content-type: application/json' \
+  -d '{"source_group":"users-s1","target_group":"users","wait":true,"wait_timeout_ms":60000}'
+
 cargo test -p openraft_libp2p_cluster --test shard_split_move -- --test-threads=1
 
 cargo test -p openraft_libp2p_cluster --test shard_split_move \
@@ -407,6 +425,7 @@ cargo test -p openraft_libp2p_cluster --test shard_split_move \
 
 =wait=true= 等待到完成或超时，尚未完成时返回 HTTP 202，任务会继续执行；
 应通过 =/shards/topology= 查询 =migration_id= 的进度。自动调度不会选择离线节点创建新分片。
+合并的 =completed=true= 表示拓扑切换、目标激活和源清理均已提交；源实例随后经过宽限期关闭。
 拓扑缓存保存在各节点的 =shard-topology.json=；重启仍使用原始布局文件和原数据目录，
 不要通过修改原始布局里的副本表来移动数据。迁移协议增加了 Raft 命令，部署时需要所有节点
 使用同一版本的二进制。
@@ -414,6 +433,25 @@ cargo test -p openraft_libp2p_cluster --test shard_split_move \
 分片模式关闭通用自动补员与成员变更接口，避免重新形成全量复制。
 原 SQLite/Redis 缓存没有集合命名空间，因此分片模式要求关闭该缓存。
 容量取决于数据在各 group 的分布及其副本数；任务队列自身仍属于 =tasks= group。
+
+业务 KV 请求具有端到端超时，包含本地 Raft 等待、远程 RPC 和路由重试，默认 5000 毫秒。
+普通 KV 请求对单个副本的一次尝试最多等待 2000 毫秒，再在总时限内尝试其他副本。
+可以对每个入口节点 =POST /config=，设置 ={"kv_request_timeout_ms":3000}=；
+有效范围为 100 到 120000 毫秒，只影响当前节点。迁移管理操作使用独立的执行和等待期限。
+写入超时不能证明写入未提交，重试前应按业务需要确认结果或使用幂等写入。
+
+=POST /read= 的结果明确区分不存在和暂时无法读取：
+
+| 情况 | HTTP | ok | found | code | retryable |
+|------+------|----|-------|------|-----------|
+| 找到 key | 200 | true | true | OK | false |
+| 已确认 key 不存在 | 200 | true | false | NOT_FOUND | false |
+| group 不存在或物理 group 已退役 | 404 | false | false | GROUP_NOT_FOUND | false |
+| group 暂不可用 | 503 | false | false | GROUP_UNAVAILABLE | true |
+| 请求超过总时限 | 504 | false | false | REQUEST_TIMEOUT | true |
+
+宕机或失去多数派不会返回成功的 NOT_FOUND，也不会创建空 group 来替代丢失的数据。
+已退役 group 的原始集合名仍作为逻辑集合名使用，不视为集合被删除。
 
 *** 集群操作
 

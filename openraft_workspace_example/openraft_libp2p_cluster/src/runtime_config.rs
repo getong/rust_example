@@ -26,6 +26,7 @@ const MIN_WASM_SYNC_ANNOUNCE_INTERVAL_SECS: u64 = 1;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RuntimeConfig {
+  pub kv_request_timeout_ms: u64,
   /// Base node-announce interval in seconds, before cluster-size scaling
   /// (see `adaptive_announce_interval`).
   pub node_announce_interval_secs: u64,
@@ -68,6 +69,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
   fn default() -> Self {
     Self {
+      kv_request_timeout_ms: 5_000,
       node_announce_interval_secs: crate::app::NODE_ANNOUNCE_INTERVAL.as_secs(),
       voter_replace_timeout_secs: 300,
       rocksdb_sync_writes: true,
@@ -101,6 +103,7 @@ impl RuntimeConfig {
 /// Partial update: only the provided fields change.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RuntimeConfigPatch {
+  pub kv_request_timeout_ms: Option<u64>,
   pub node_announce_interval_secs: Option<u64>,
   pub voter_replace_timeout_secs: Option<u64>,
   pub rocksdb_sync_writes: Option<bool>,
@@ -125,6 +128,11 @@ pub fn install(config: RuntimeConfig) {
 
 /// Validate and atomically apply a partial update; returns the new config.
 pub fn apply_patch(patch: RuntimeConfigPatch) -> Result<Arc<RuntimeConfig>, String> {
+  if let Some(timeout) = patch.kv_request_timeout_ms
+    && !(100 ..= 120_000).contains(&timeout)
+  {
+    return Err("kv_request_timeout_ms must be between 100 and 120000".into());
+  }
   if let Some(secs) = patch.node_announce_interval_secs
     && secs < MIN_NODE_ANNOUNCE_INTERVAL_SECS
   {
@@ -181,6 +189,9 @@ pub fn apply_patch(patch: RuntimeConfigPatch) -> Result<Arc<RuntimeConfig>, Stri
 
   RUNTIME_CONFIG.rcu(|current| {
     let mut next = (**current).clone();
+    if let Some(timeout) = patch.kv_request_timeout_ms {
+      next.kv_request_timeout_ms = timeout;
+    }
     if let Some(secs) = patch.node_announce_interval_secs {
       next.node_announce_interval_secs = secs;
     }
@@ -213,6 +224,20 @@ pub fn apply_patch(patch: RuntimeConfigPatch) -> Result<Arc<RuntimeConfig>, Stri
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn request_timeout_has_safe_bounds() {
+    for timeout in [0, 99, 120_001] {
+      assert!(
+        apply_patch(RuntimeConfigPatch {
+          kv_request_timeout_ms: Some(timeout),
+          ..Default::default()
+        })
+        .is_err()
+      );
+    }
+    assert_eq!(RuntimeConfig::default().kv_request_timeout_ms, 5_000);
+  }
 
   #[test]
   fn patch_updates_only_provided_fields() {

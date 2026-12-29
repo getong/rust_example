@@ -742,6 +742,249 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn merged_imports_reactivate_only_their_range_and_reject_late_batches_after_restart() {
+    use types_kv::{MigrationEntry, RangeFence, Request};
+
+    let temp = tempfile::tempdir().unwrap();
+    let middle = RangeFence {
+      id: "merge-middle".into(),
+      start: Some("m".into()),
+      end: Some("t".into()),
+    };
+    let right = RangeFence {
+      id: "merge-right".into(),
+      start: Some("t".into()),
+      end: None,
+    };
+    {
+      let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+        .await
+        .unwrap();
+      apply_reqs(
+        &mut sm,
+        1,
+        vec![
+          Request::set("a", "left"),
+          Request::set("z", "right"),
+          Request::FenceRange {
+            id: "old-split".into(),
+            start: None,
+            end: None,
+          },
+          Request::PrepareRangeImport {
+            range: middle.clone(),
+            attempt: 10,
+          },
+          Request::ImportMigrationBatch {
+            id: middle.id.clone(),
+            attempt: 10,
+            batch_seq: 0,
+            entries: vec![MigrationEntry {
+              key: "n".into(),
+              value: Some("imported".into()),
+            }],
+          },
+          Request::SealRangeImport {
+            id: middle.id.clone(),
+            attempt: 10,
+            batches: 1,
+          },
+          Request::set("n", "blocked-before-activation"),
+        ],
+      )
+      .await;
+      assert_both_views(&sm, "n", Some("imported")).await;
+      apply_reqs(
+        &mut sm,
+        20,
+        vec![
+          Request::ActivateRangeImport {
+            id: middle.id.clone(),
+          },
+          Request::ActivateRangeImport {
+            id: middle.id.clone(),
+          },
+          Request::set("n", "after-merge"),
+          Request::set("a", "blocked-left"),
+          Request::set("z", "blocked-right"),
+          Request::PrepareRangeImport {
+            range: middle.clone(),
+            attempt: 30,
+          },
+          Request::PrepareRangeImport {
+            range: right.clone(),
+            attempt: 40,
+          },
+          Request::ImportMigrationBatch {
+            id: right.id.clone(),
+            attempt: 40,
+            batch_seq: 0,
+            entries: vec![MigrationEntry {
+              key: "z".into(),
+              value: Some("new-right".into()),
+            }],
+          },
+          Request::SealRangeImport {
+            id: right.id.clone(),
+            attempt: 40,
+            batches: 1,
+          },
+          Request::ActivateRangeImport {
+            id: right.id.clone(),
+          },
+          Request::ImportMigrationBatch {
+            id: middle.id.clone(),
+            attempt: 10,
+            batch_seq: 1,
+            entries: vec![MigrationEntry {
+              key: "n".into(),
+              value: Some("stale".into()),
+            }],
+          },
+        ],
+      )
+      .await;
+      assert_both_views(&sm, "a", Some("left")).await;
+      assert_both_views(&sm, "n", Some("after-merge")).await;
+      assert_both_views(&sm, "z", Some("new-right")).await;
+      let fences: Vec<RangeFence> =
+        sonic_rs::from_str(&sm.data.read().await[types_kv::RANGE_FENCE_STATE_KEY]).unwrap();
+      assert_eq!(fences.len(), 1);
+      assert_eq!(fences[0].start, None);
+      assert_eq!(fences[0].end.as_deref(), Some("m"));
+    }
+    let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+      .await
+      .unwrap();
+    let left = RangeFence {
+      id: "merge-left".into(),
+      start: None,
+      end: Some("m".into()),
+    };
+    apply_reqs(
+      &mut sm,
+      50,
+      vec![
+        Request::PrepareRangeImport {
+          range: middle,
+          attempt: 100,
+        },
+        Request::PrepareRangeImport {
+          range: left.clone(),
+          attempt: 110,
+        },
+        Request::ImportMigrationBatch {
+          id: left.id.clone(),
+          attempt: 110,
+          batch_seq: 0,
+          entries: vec![
+            MigrationEntry {
+              key: "".into(),
+              value: Some("empty".into()),
+            },
+            MigrationEntry {
+              key: "a".into(),
+              value: Some("new-left".into()),
+            },
+          ],
+        },
+        Request::SealRangeImport {
+          id: left.id.clone(),
+          attempt: 110,
+          batches: 1,
+        },
+        Request::ActivateRangeImport { id: left.id },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, "n", Some("after-merge")).await;
+    assert_both_views(&sm, "z", Some("new-right")).await;
+    assert_both_views(&sm, "a", Some("new-left")).await;
+    assert_both_views(&sm, "", Some("empty")).await;
+    let fences: Vec<RangeFence> =
+      sonic_rs::from_str(&sm.data.read().await[types_kv::RANGE_FENCE_STATE_KEY]).unwrap();
+    assert!(fences.is_empty());
+  }
+
+  #[tokio::test]
+  async fn legacy_sealed_import_allows_a_new_range_without_replaying_the_old_import() {
+    use types_kv::{MigrationEntry, RangeFence, Request};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+      .await
+      .unwrap();
+    let old = RangeFence {
+      id: "legacy-split".into(),
+      start: Some("m".into()),
+      end: None,
+    };
+    let incoming = RangeFence {
+      id: "new-merge".into(),
+      start: None,
+      end: Some("m".into()),
+    };
+    apply_reqs(
+      &mut sm,
+      1,
+      vec![
+        Request::PrepareRangeImport {
+          range: old.clone(),
+          attempt: 1,
+        },
+        Request::ImportMigrationBatch {
+          id: old.id.clone(),
+          attempt: 1,
+          batch_seq: 0,
+          entries: vec![MigrationEntry {
+            key: "z".into(),
+            value: Some("old".into()),
+          }],
+        },
+        Request::SealRangeImport {
+          id: old.id.clone(),
+          attempt: 1,
+          batches: 1,
+        },
+        Request::set("z", "updated"),
+        Request::PrepareRangeImport {
+          range: incoming.clone(),
+          attempt: 10,
+        },
+        Request::ImportMigrationBatch {
+          id: incoming.id.clone(),
+          attempt: 10,
+          batch_seq: 0,
+          entries: vec![MigrationEntry {
+            key: "a".into(),
+            value: Some("left".into()),
+          }],
+        },
+        Request::PrepareRangeImport {
+          range: old,
+          attempt: 20,
+        },
+        Request::SealRangeImport {
+          id: incoming.id.clone(),
+          attempt: 10,
+          batches: 1,
+        },
+        Request::ActivateRangeImport { id: incoming.id },
+      ],
+    )
+    .await;
+    assert_both_views(&sm, "a", Some("left")).await;
+    assert_both_views(&sm, "z", Some("updated")).await;
+    assert!(
+      !sm
+        .data
+        .read()
+        .await
+        .contains_key(types_kv::RANGE_IMPORT_STATE_KEY)
+    );
+  }
+
+  #[tokio::test]
   async fn rocks_state_machine_reopens_rocksdb_data_and_meta() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let expected_log_id = log_id(1);
@@ -1284,28 +1527,43 @@ fn apply_kv_write_request_inner(
       Ok(types_kv::Response::none())
     }
     Request::PrepareRangeImport { range, attempt } => {
-      if let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_IMPORT_STATE_KEY)? {
-        let current: types_kv::RangeImport = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
-        if current.range != range || attempt < current.attempt {
-          return Ok(types_kv::Response::new(
-            types_kv::MIGRATION_REJECTED_RESPONSE,
-          ));
-        }
-        if current.sealed || attempt == current.attempt {
-          return Ok(types_kv::Response::new(if current.sealed {
-            "sealed"
-          } else {
-            "copying"
-          }));
-        }
-      }
-      if read_range_fences(db, cf_data, overlay)?
-        .iter()
-        .any(|fence| types_kv::bounds_overlap(&fence.start, &fence.end, &range.start, &range.end))
+      if read_sm_value(
+        db,
+        cf_data,
+        overlay,
+        &format!("\0__import_completed/{}", range.id),
+      )?
+      .is_some()
       {
         return Ok(types_kv::Response::new(
           types_kv::MIGRATION_REJECTED_RESPONSE,
         ));
+      }
+      if let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_IMPORT_STATE_KEY)? {
+        let current: types_kv::RangeImport = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+        if current.range.id != range.id && current.sealed {
+          record_kv_write(
+            batch,
+            cf_data,
+            overlay,
+            data_changes,
+            format!("\0__import_completed/{}", current.range.id),
+            Some(String::new()),
+          );
+        } else {
+          if current.range != range || attempt < current.attempt {
+            return Ok(types_kv::Response::new(
+              types_kv::MIGRATION_REJECTED_RESPONSE,
+            ));
+          }
+          if current.sealed || attempt == current.attempt {
+            return Ok(types_kv::Response::new(if current.sealed {
+              "sealed"
+            } else {
+              "copying"
+            }));
+          }
+        }
       }
       apply_range_delete(
         db,
@@ -1411,6 +1669,79 @@ fn apply_kv_write_request_inner(
         data_changes,
         types_kv::RANGE_IMPORT_STATE_KEY.into(),
         Some(encoded),
+      );
+      Ok(types_kv::Response::none())
+    }
+    Request::ActivateRangeImport { id } => {
+      let completed_key = format!("\0__import_completed/{id}");
+      if read_sm_value(db, cf_data, overlay, &completed_key)?.is_some() {
+        return Ok(types_kv::Response::none());
+      }
+      let Some(raw) = read_sm_value(db, cf_data, overlay, types_kv::RANGE_IMPORT_STATE_KEY)? else {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      };
+      let state: types_kv::RangeImport = sonic_rs::from_str(&raw).map_err(io::Error::other)?;
+      if state.range.id != id || !state.sealed {
+        return Ok(types_kv::Response::new(
+          types_kv::MIGRATION_REJECTED_RESPONSE,
+        ));
+      }
+      let mut remaining = Vec::new();
+      for fence in read_range_fences(db, cf_data, overlay)? {
+        if !types_kv::bounds_overlap(
+          &fence.start,
+          &fence.end,
+          &state.range.start,
+          &state.range.end,
+        ) {
+          remaining.push(fence);
+          continue;
+        }
+        if let Some(start) = &state.range.start
+          && fence.start.as_ref().is_none_or(|value| value < start)
+        {
+          remaining.push(types_kv::RangeFence {
+            id: fence.id.clone(),
+            start: fence.start.clone(),
+            end: Some(start.clone()),
+          });
+        }
+        if let Some(end) = &state.range.end
+          && fence.end.as_ref().is_none_or(|value| value > end)
+        {
+          remaining.push(types_kv::RangeFence {
+            id: fence.id,
+            start: Some(end.clone()),
+            end: fence.end,
+          });
+        }
+      }
+      let encoded = sonic_rs::to_string(&remaining).map_err(io::Error::other)?;
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::RANGE_FENCE_STATE_KEY.into(),
+        Some(encoded),
+      );
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        types_kv::RANGE_IMPORT_STATE_KEY.into(),
+        None,
+      );
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        completed_key,
+        Some(String::new()),
       );
       Ok(types_kv::Response::none())
     }

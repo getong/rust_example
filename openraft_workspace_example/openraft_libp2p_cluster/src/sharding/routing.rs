@@ -1,5 +1,6 @@
 use std::{
   collections::{BTreeMap, BTreeSet, VecDeque},
+  future::Future,
   time::Duration,
 };
 
@@ -15,14 +16,47 @@ use crate::{
   types_kv::MOVED_PREFIX,
 };
 
-const ROUTE_DEADLINE_SECS: u64 = 12;
 const MAX_TARGET_ATTEMPTS: usize = 64;
+
+pub(crate) fn request_timeout() -> Duration {
+  Duration::from_millis(crate::runtime_config::current().kv_request_timeout_ms)
+}
+
+pub(crate) async fn with_request_timeout<T>(
+  group_id: &str,
+  timeout: Duration,
+  request: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+  tokio::time::timeout(timeout, request).await.map_err(|_| {
+    format!(
+      "REQUEST_TIMEOUT: group {group_id} did not respond within {}ms",
+      timeout.as_millis()
+    )
+  })?
+}
 
 pub fn is_moved_message(message: &str) -> bool {
   message.starts_with(MOVED_PREFIX)
 }
 
 pub(crate) async fn route_kv_request(
+  registry: &GroupRegistry,
+  network: &Libp2pNetworkFactory,
+  target_node_id: Option<NodeId>,
+  request: RaftKvRequest,
+) -> Result<(NodeId, RaftKvResponse), String> {
+  if matches!(request.op, Some(KvRequestOp::ShardAdmin(_))) {
+    return route_kv_request_inner(registry, network, target_node_id, request).await;
+  }
+  with_request_timeout(
+    &request.group_id.clone(),
+    request_timeout(),
+    route_kv_request_inner(registry, network, target_node_id, request),
+  )
+  .await
+}
+
+async fn route_kv_request_inner(
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
   target_node_id: Option<NodeId>,
@@ -66,7 +100,7 @@ pub(crate) async fn route_kv_request(
     _ => return Err("missing request op".to_string()),
   };
 
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(ROUTE_DEADLINE_SECS);
+  let deadline = tokio::time::Instant::now() + request_timeout();
   let mut last_error = format!("no shard range available for collection {group_id}");
   let mut target_hint = target_node_id;
   while tokio::time::Instant::now() < deadline {
@@ -108,14 +142,14 @@ async fn route_physical_with_retry(
   target_node_id: Option<NodeId>,
   request: RaftKvRequest,
 ) -> Result<(NodeId, RaftKvResponse), String> {
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(ROUTE_DEADLINE_SECS);
+  let deadline = tokio::time::Instant::now() + request_timeout();
   let mut last_error = format!("shard {} unavailable", request.group_id);
   let mut target_hint = target_node_id;
   loop {
     match route_to_physical_group(registry, network, target_hint.take(), request.clone()).await {
       Ok((node_id, response)) => return Ok((node_id, response)),
       Err(error) => {
-        if error.contains("unknown group_id") || error.contains("does not host shard") {
+        if error.starts_with("GROUP_NOT_FOUND:") || error.contains("does not host shard") {
           return Err(error);
         }
         last_error = error;
@@ -134,7 +168,7 @@ async fn route_collection_list_prefix(
   collection: GroupId,
   list_prefix: crate::proto::raft_kv::ListPrefixRequest,
 ) -> Result<(NodeId, RaftKvResponse), String> {
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(ROUTE_DEADLINE_SECS);
+  let deadline = tokio::time::Instant::now() + request_timeout();
   let mut last_error = format!("no shard range available for collection {collection}");
   while tokio::time::Instant::now() < deadline {
     let topology = refresh_topology_from_remote(registry, network)
@@ -226,15 +260,13 @@ pub(crate) async fn route_to_physical_group(
 ) -> Result<(NodeId, RaftKvResponse), String> {
   let group_id = request.group_id.clone();
   let topology = registry.shard_topology();
-  let members = topology
-    .as_ref()
-    .and_then(|t| t.physical_members(&group_id))
-    .or_else(|| {
-      registry
-        .layout()
-        .and_then(|layout| layout.groups.get(&group_id).cloned())
-    })
-    .ok_or_else(|| format!("unknown group_id={group_id}"))?;
+  let members = match topology.as_ref() {
+    Some(topology) => topology.physical_members(&group_id),
+    None => registry
+      .layout()
+      .and_then(|layout| layout.groups.get(&group_id).cloned()),
+  }
+  .ok_or_else(|| format!("GROUP_NOT_FOUND: unknown group_id={group_id}"))?;
   if let Some(target) = &target_node_id
     && !members.contains_key(target)
   {
@@ -270,37 +302,55 @@ pub(crate) async fn route_to_physical_group(
       continue;
     }
 
-    let response = if Some(&target) == local_node_id.as_ref() {
-      let Some(group) = registry.get(&group_id) else {
-        last_error = format!("shard {group_id} is not hosted locally");
-        continue;
-      };
-      if let Some(KvRequestOp::ShardAdmin(admin)) = &request.op {
-        Box::pin(crate::sharding::admin::handle_shard_admin(
-          registry,
-          network,
-          &group_id,
-          group,
-          admin.clone(),
-        ))
-        .await
-      } else {
-        process_sharded_kv_request(registry, group.raft, group.kv_data, request.clone()).await
-      }
-    } else {
-      let Some(network) = network else {
-        last_error = format!("no network transport to route shard {group_id} to {target}");
-        continue;
-      };
-      let mut sub = request.clone();
-      sub.group_id = group_id.clone();
-      sub.local_physical = true;
-      match network.request_kv(target.clone(), sub).await {
-        Ok(response) => response,
-        Err(error) => {
-          last_error = error.to_string();
-          continue;
+    let attempt = async {
+      if Some(&target) == local_node_id.as_ref() {
+        let Some(group) = registry.get(&group_id) else {
+          return Err(format!("shard {group_id} is not hosted locally"));
+        };
+        if let Some(KvRequestOp::ShardAdmin(admin)) = &request.op {
+          Ok(
+            Box::pin(crate::sharding::admin::handle_shard_admin(
+              registry,
+              network,
+              &group_id,
+              group,
+              admin.clone(),
+            ))
+            .await,
+          )
+        } else {
+          Ok(process_sharded_kv_request(registry, group.raft, group.kv_data, request.clone()).await)
         }
+      } else {
+        let Some(network) = network else {
+          return Err(format!(
+            "no network transport to route shard {group_id} to {target}"
+          ));
+        };
+        let mut sub = request.clone();
+        sub.group_id = group_id.clone();
+        sub.local_physical = true;
+        network
+          .request_kv(target.clone(), sub)
+          .await
+          .map_err(|error| error.to_string())
+      }
+    };
+    let result = if matches!(request.op, Some(KvRequestOp::ShardAdmin(_))) {
+      attempt.await
+    } else {
+      with_request_timeout(
+        &group_id,
+        request_timeout().min(Duration::from_secs(2)),
+        attempt,
+      )
+      .await
+    };
+    let response = match result {
+      Ok(response) => response,
+      Err(error) => {
+        last_error = error;
+        continue;
       }
     };
 
@@ -366,4 +416,18 @@ pub(crate) async fn refresh_topology_from_remote(
       .ok()?;
   registry.set_shard_topology(topology.clone());
   Some(topology)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test(start_paused = true)]
+  async fn deadline_cancels_a_stalled_inflight_request() {
+    let started = tokio::time::Instant::now();
+    let result =
+      with_request_timeout::<()>("users", Duration::from_millis(250), std::future::pending()).await;
+    assert!(result.unwrap_err().starts_with("REQUEST_TIMEOUT:"));
+    assert_eq!(started.elapsed(), Duration::from_millis(250));
+  }
 }

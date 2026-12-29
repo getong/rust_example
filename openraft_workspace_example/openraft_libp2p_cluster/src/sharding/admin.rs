@@ -28,6 +28,10 @@ const DEFAULT_EXPORT_MAX_ENTRIES: usize = 200;
 const DEFAULT_EXPORT_MAX_BYTES: usize = 1024 * 1024;
 const MEMBERSHIP_CATCH_UP_SLICE_MS: u64 = 1_500;
 
+fn admin_timeout(method: &str) -> Duration {
+  Duration::from_secs(if method == "cutover_range" { 300 } else { 5 })
+}
+
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub struct SplitPointRequest {
   pub start: Option<String>,
@@ -190,6 +194,19 @@ pub struct RequestMoveResponse {
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
+pub struct RequestMergeRequest {
+  pub source_group: GroupId,
+  pub target_group: GroupId,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+pub struct RequestMergeResponse {
+  pub migration_id: String,
+  pub source_group: GroupId,
+  pub target_group: GroupId,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
 pub struct PingResponse {
   pub ok: bool,
 }
@@ -245,9 +262,32 @@ pub(crate) async fn handle_shard_admin(
   group: GroupHandle,
   admin: ShardAdminRequest,
 ) -> RaftKvResponse {
+  let timeout = admin_timeout(&admin.method);
+  let request = Box::pin(handle_shard_admin_inner(
+    registry,
+    network,
+    physical_group,
+    group,
+    admin,
+  ));
+  match super::routing::with_request_timeout(physical_group, timeout, async { Ok(request.await) })
+    .await
+  {
+    Ok(response) => response,
+    Err(error) => admin_err(error),
+  }
+}
+
+async fn handle_shard_admin_inner(
+  registry: &GroupRegistry,
+  network: Option<&Libp2pNetworkFactory>,
+  physical_group: &str,
+  group: GroupHandle,
+  admin: ShardAdminRequest,
+) -> RaftKvResponse {
   if matches!(
     admin.method.as_str(),
-    "get_topology" | "topology_cas" | "request_split" | "request_move"
+    "get_topology" | "topology_cas" | "request_split" | "request_move" | "request_merge"
   ) && physical_group != groups::TASKS
   {
     return admin_err("topology administration requires the tasks group");
@@ -262,11 +302,74 @@ pub(crate) async fn handle_shard_admin(
   }
 
   match admin.method.as_str() {
+    "activate_import" => {
+      let req: CompleteMigrationRequest = match parse_payload(&admin.payload) {
+        Ok(req) => req,
+        Err(err) => return admin_err(err),
+      };
+      let Some(network) = network else {
+        return admin_err("activate_import requires network transport");
+      };
+      let topology: ShardTopology = match call_group_admin(
+        registry,
+        network,
+        groups::TASKS,
+        "get_topology",
+        &serde_json::json!({}),
+      )
+      .await
+      {
+        Ok(topology) => topology,
+        Err(err) => return admin_err(err),
+      };
+      if !topology
+        .pending_cleanup
+        .iter()
+        .any(|task| task.id == req.id && task.target_group == physical_group)
+      {
+        return admin_err("import activation is not pending");
+      }
+      match group
+        .raft
+        .client_write(KvWriteRequest::ActivateRangeImport { id: req.id })
+        .await
+      {
+        Ok(resp) if resp.data.value.as_deref() != Some(MIGRATION_REJECTED_RESPONSE) => {
+          admin_ok(&PingResponse { ok: true })
+        }
+        Ok(_) => admin_err("import activation rejected"),
+        Err(err) => admin_err(format!("activate import client_write failed: {err:?}")),
+      }
+    }
     "prepare_import" => {
       let req: PrepareImportRequest = match parse_payload(&admin.payload) {
         Ok(req) => req,
         Err(err) => return admin_err(err),
       };
+      let Some(network) = network else {
+        return admin_err("prepare_import requires network transport");
+      };
+      let topology: ShardTopology = match call_group_admin(
+        registry,
+        network,
+        groups::TASKS,
+        "get_topology",
+        &serde_json::json!({}),
+      )
+      .await
+      {
+        Ok(topology) => topology,
+        Err(err) => return admin_err(err),
+      };
+      if !topology.migrations.iter().any(|task| {
+        task.id == req.range.id
+          && task.target_group == physical_group
+          && task.start == req.range.start
+          && task.end == req.range.end
+          && matches!(task.kind, MigrationKind::Split | MigrationKind::Merge)
+      }) {
+        return admin_err("range import is no longer pending");
+      }
       match group
         .raft
         .client_write(KvWriteRequest::PrepareRangeImport {
@@ -542,7 +645,15 @@ pub(crate) async fn handle_shard_admin(
       let Some(network) = network else {
         return admin_err("cutover_range requires network transport");
       };
-      match execute_cutover_range(registry, network, physical_group, &group, req).await {
+      match Box::pin(execute_cutover_range(
+        registry,
+        network,
+        physical_group,
+        &group,
+        req,
+      ))
+      .await
+      {
         Ok(copied) => admin_ok(&CutoverRangeResponse { copied }),
         Err(err) => admin_err(err),
       }
@@ -596,6 +707,16 @@ pub(crate) async fn handle_shard_admin(
         Err(err) => return admin_err(err),
       };
       match request_move_topology(registry, &group, req).await {
+        Ok(response) => admin_ok(&response),
+        Err(err) => admin_err(err),
+      }
+    }
+    "request_merge" => {
+      let req: RequestMergeRequest = match parse_payload(&admin.payload) {
+        Ok(req) => req,
+        Err(err) => return admin_err(err),
+      };
+      match request_merge_topology(registry, &group, req).await {
         Ok(response) => admin_ok(&response),
         Err(err) => admin_err(err),
       }
@@ -654,6 +775,12 @@ async fn handle_topology_cas(
   {
     return admin_err("jump hash node slots must be append-only");
   }
+  if !current
+    .retired_groups
+    .is_subset(&req.topology.retired_groups)
+  {
+    return admin_err("retired groups must be append-only");
+  }
   if let Err(err) = req.topology.validate(layout) {
     return admin_err(format!("invalid shard topology: {err}"));
   }
@@ -699,6 +826,27 @@ async fn handle_topology_cas(
 }
 
 pub(crate) async fn call_group_admin<T: DeserializeOwned>(
+  registry: &GroupRegistry,
+  network: &Libp2pNetworkFactory,
+  physical_group: &str,
+  method: &str,
+  payload: &impl Serialize,
+) -> Result<T, String> {
+  super::routing::with_request_timeout(
+    physical_group,
+    admin_timeout(method),
+    Box::pin(call_group_admin_inner(
+      registry,
+      network,
+      physical_group,
+      method,
+      payload,
+    )),
+  )
+  .await
+}
+
+async fn call_group_admin_inner<T: DeserializeOwned>(
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
   physical_group: &str,
@@ -995,7 +1143,10 @@ pub(crate) fn build_split_migration_with_mid(
 
   let mut seq = topology.next_group_seq.max(1);
   let mut target_group = format!("{}-s{:x}", source.collection, seq);
-  while topology.groups.contains_key(&target_group) || topology.is_collection(&target_group) {
+  while topology.groups.contains_key(&target_group)
+    || topology.is_collection(&target_group)
+    || topology.retired_groups.contains(&target_group)
+  {
     seq = seq
       .checked_add(1)
       .ok_or_else(|| "shard sequence exhausted".to_string())?;
@@ -1011,6 +1162,7 @@ pub(crate) fn build_split_migration_with_mid(
     start: Some(mid_key),
     end: source.end.clone(),
     target_replicas,
+    source_replicas: source.replicas.clone(),
   })
 }
 
@@ -1141,6 +1293,7 @@ pub(crate) fn build_move_task(
     start: group.start.clone(),
     end: group.end.clone(),
     target_replicas,
+    source_replicas: group.replicas.clone(),
   })
 }
 
@@ -1149,6 +1302,37 @@ pub(crate) async fn request_move_topology(
   group: &GroupHandle,
   req: RequestMoveRequest,
 ) -> Result<RequestMoveResponse, String> {
+  let task = enqueue_migration(registry, group, |current| {
+    build_move_task(registry, current, &req.group_id, &req.target_nodes)
+  })
+  .await?;
+  Ok(RequestMoveResponse {
+    migration_id: task.id,
+    group_id: task.target_group,
+  })
+}
+
+async fn request_merge_topology(
+  registry: &GroupRegistry,
+  group: &GroupHandle,
+  req: RequestMergeRequest,
+) -> Result<RequestMergeResponse, String> {
+  let task = enqueue_migration(registry, group, |current| {
+    super::merge::build_merge_task(current, &req.source_group, &req.target_group)
+  })
+  .await?;
+  Ok(RequestMergeResponse {
+    migration_id: task.id,
+    source_group: task.source_group,
+    target_group: task.target_group,
+  })
+}
+
+async fn enqueue_migration(
+  registry: &GroupRegistry,
+  group: &GroupHandle,
+  build: impl Fn(&ShardTopology) -> Result<MigrationTask, String>,
+) -> Result<MigrationTask, String> {
   const MAX_ATTEMPTS: usize = 20;
   for attempt in 0 .. MAX_ATTEMPTS {
     if let Err(err) = ensure_linearizable_read(&group.raft).await {
@@ -1173,7 +1357,7 @@ pub(crate) async fn request_move_topology(
       tokio::time::sleep(Duration::from_millis(150)).await;
       continue;
     }
-    let mut task = build_move_task(registry, &current, &req.group_id, &req.target_nodes)?;
+    let mut task = build(&current)?;
     let seq = current.next_group_seq.max(1);
     task.id = format!("mig-{seq}");
     let mut next = current.clone();
@@ -1185,7 +1369,7 @@ pub(crate) async fn request_move_topology(
           .layout()
           .ok_or_else(|| "missing shard layout".to_string())?,
       )
-      .map_err(|err| format!("invalid topology after move request: {err}"))?;
+      .map_err(|err| format!("invalid topology after migration request: {err}"))?;
 
     let mut to_write = next.clone();
     to_write.version = current.version.saturating_add(1);
@@ -1205,17 +1389,14 @@ pub(crate) async fn request_move_topology(
           let mut committed = to_write.clone();
           committed.version = version;
           registry.set_shard_topology(committed);
-          return Ok(RequestMoveResponse {
-            migration_id: task.id,
-            group_id: task.target_group,
-          });
+          return Ok(task);
         }
       }
       Err(err) => return Err(format!("topology CAS write failed: {err:?}")),
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
-  Err("topology CAS retries exhausted while requesting move".to_string())
+  Err("topology CAS retries exhausted while requesting migration".to_string())
 }
 
 async fn execute_cutover_range(
@@ -1241,12 +1422,12 @@ async fn execute_cutover_range(
   if !topology.migrations.iter().any(|task| {
     task.id == req.fence_id
       && task.source_group == physical_group
-      && matches!(task.kind, MigrationKind::Split)
+      && matches!(task.kind, MigrationKind::Split | MigrationKind::Merge)
       && task.target_group == req.target_group
       && task.start == req.start
       && task.end == req.end
   }) {
-    return Err("split migration is no longer pending".into());
+    return Err("range migration is no longer pending".into());
   }
   let range = RangeFence {
     id: req.fence_id.clone(),

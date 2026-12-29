@@ -272,6 +272,54 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
   })
   .await;
   assert_eq!(record["config"]["owner"], "integration");
+  let retired = record["topology"]["groups"]
+    .as_object()
+    .unwrap()
+    .keys()
+    .find(|group| group.as_str() != "tasks" && group.as_str() != "users")
+    .unwrap()
+    .clone();
+  let merged = post_until(
+    &client,
+    &nodes[3],
+    "/shards/merge",
+    json!({"source_group":retired, "target_group":"users", "wait":true,"wait_timeout_ms":60000}),
+  )
+  .await;
+  assert_eq!(merged["completed"], true);
+  let (_, merged_record) = get_until(&client, &nodes[.. 3], "/metadata/shop", |value| {
+    value["topology"]["groups"]
+      .as_object()
+      .is_some_and(|groups| groups.len() == 2)
+      && value["topology"]["pending_cleanup"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+      && value["topology"]["retired_groups"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == &retired))
+  })
+  .await;
+  assert_eq!(merged_record["config"]["owner"], "integration");
+  post_until(
+    &client,
+    &nodes[3],
+    "/shards/split",
+    json!({"group_id":"users", "key":"m", "wait":true, "wait_timeout_ms":60000}),
+  )
+  .await;
+  let (_, record) = get_until(&client, &nodes[.. 3], "/metadata/shop", |value| {
+    value["topology"]["groups"]
+      .as_object()
+      .is_some_and(|groups| groups.len() == 3 && !groups.contains_key(&retired))
+      && value["topology"]["migrations"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+      && value["topology"]["pending_cleanup"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+  })
+  .await;
+  assert_eq!(record["config"]["owner"], "integration");
   let (_, catalog) = get_until(&client, &nodes[.. 3], "/metadata", |value| value.is_array()).await;
   assert_eq!(catalog.as_array().unwrap().len(), 1);
   let (leader, _) = get_until(&client, &nodes[.. 3], "/metadata/shop", |_| true).await;

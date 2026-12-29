@@ -127,11 +127,23 @@ impl SwarmRequestDispatcher for OpenRaftDispatcher {
       .await;
     }
 
-    if self.registry.layout().is_some() {
-      return process_sharded_kv_request(&self.registry, group.raft, group.kv_data, request).await;
+    let process = async {
+      if self.registry.layout().is_some() {
+        Ok(process_sharded_kv_request(&self.registry, group.raft, group.kv_data, request).await)
+      } else {
+        Ok(process_kv_request(group.raft, group.kv_data, request).await)
+      }
+    };
+    match crate::sharding::routing::with_request_timeout(
+      &group_id,
+      crate::sharding::routing::request_timeout(),
+      process,
+    )
+    .await
+    {
+      Ok(response) => response,
+      Err(error) => kv_error_response(error),
     }
-
-    process_kv_request(group.raft, group.kv_data, request).await
   }
 
   async fn handle_sqlite_sync(

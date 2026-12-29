@@ -1400,6 +1400,356 @@ async fn auto_split_converges_and_preserves_data() {
   );
 }
 
+async fn merge_and_wait(http: &reqwest::Client, node: &Node, source: &str, target: &str) -> Value {
+  let response = http
+    .post(node.url("/shards/merge"))
+    .json(
+      &json!({"source_group":source, "target_group":target, "wait":true, "wait_timeout_ms":60000}),
+    )
+    .send()
+    .await
+    .unwrap();
+  let status = response.status();
+  let body: Value = response.json().await.unwrap();
+  assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+  assert_eq!(body["completed"], true, "{body}");
+  body
+}
+
+#[tokio::test]
+async fn merge_shrinks_groups_preserves_live_crud_and_survives_restart() {
+  let extra = vec![
+    "--disable-shard-auto-balance".into(),
+    "--shard-split-keys".into(),
+    "0".into(),
+  ];
+  let (mut cluster, layout_path, _) = spawn_cluster(
+    &[
+      ("tasks", &[0, 1, 2]),
+      ("users", &[0, 1, 2]),
+      ("orders", &[3, 4, 5]),
+    ],
+    &extra,
+  )
+  .await;
+  let http = client();
+  let mut expected = BTreeMap::new();
+  expected.insert(String::new(), "empty-value".into());
+  for index in 0 .. 120 {
+    expected.insert(
+      format!("k{index:03}"),
+      format!("initial-{index}-{}", "x".repeat(16 * 1024)),
+    );
+  }
+  for (key, value) in &expected {
+    write_kv(&http, &cluster[5], "users", key, value).await;
+  }
+  let split = post_until_ok(
+    &http,
+    &cluster[4].url("/shards/split"),
+    &json!({
+      "group_id":"users", "key":"k060", "target_replicas":ids(&cluster[3..6]),
+      "wait":true, "wait_timeout_ms":60000,
+    }),
+  )
+  .await;
+  let middle = split["target_group"].as_str().unwrap().to_string();
+  let split = post_until_ok(&http, &cluster[4].url("/shards/split"), &json!({
+    "group_id":middle, "key":"k090", "target_replicas":[cluster[1].id, cluster[2].id, cluster[4].id],
+    "wait":true, "wait_timeout_ms":60000,
+  })).await;
+  let right = split["target_group"].as_str().unwrap().to_string();
+  wait_topology(&http, &cluster, "split cleanup finished", 30, |topology| {
+    topology["pending_cleanup"]
+      .as_array()
+      .is_some_and(Vec::is_empty)
+      && topology["migrations"].as_array().is_some_and(Vec::is_empty)
+  })
+  .await;
+  for (source, target) in [
+    ("tasks", "users"),
+    ("users", "orders"),
+    ("users", right.as_str()),
+    ("users", "users"),
+  ] {
+    let response = http
+      .post(cluster[4].url("/shards/merge"))
+      .json(&json!({"source_group":source,"target_group":target}))
+      .send()
+      .await
+      .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+  }
+  let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let writer_stop = stop.clone();
+  let writer_http = http.clone();
+  let write_url = cluster[5].url("/write");
+  let delete_url = cluster[5].url("/delete");
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+  let writer = tokio::spawn(async move {
+    let mut iteration = 0;
+    let mut started = Some(started_tx);
+    while iteration < 12 || !writer_stop.load(std::sync::atomic::Ordering::SeqCst) {
+      for key in ["k075", "k080-new", "k010", "k100"] {
+        post_until_ok(
+          &writer_http,
+          &write_url,
+          &json!({"group_id":"users", "key":key, "value":format!("live-{iteration}")}),
+        )
+        .await;
+      }
+      post_until_ok(
+        &writer_http,
+        &delete_url,
+        &json!({"group_id":"users", "key":"k076"}),
+      )
+      .await;
+      if let Some(sender) = started.take() {
+        let _ = sender.send(());
+      }
+      iteration += 1;
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    format!("live-{}", iteration - 1)
+  });
+  started_rx.await.unwrap();
+  merge_and_wait(&http, &cluster[4], &middle, "users").await;
+  stop.store(true, std::sync::atomic::Ordering::SeqCst);
+  let final_value = writer.await.unwrap();
+  for key in ["k075", "k080-new", "k010", "k100"] {
+    expected.insert(key.into(), final_value.clone());
+  }
+  expected.remove("k076");
+  assert_eq!(cli_list_prefix(&cluster[5], "users", "").await, expected);
+  let topology = fetch_topology(&http, &cluster[0]).await.unwrap();
+  assert_eq!(topology["groups"]["users"]["end"], "k090");
+  assert!(topology["groups"].get(&middle).is_none());
+  for node in &cluster[3 .. 6] {
+    wait_local_group_presence(&http, node, &middle, false, 30).await;
+  }
+
+  merge_and_wait(&http, &cluster[5], "users", &right).await;
+  for node in &cluster[.. 3] {
+    wait_local_group_presence(&http, node, "users", false, 30).await;
+  }
+  let topology = fetch_topology(&http, &cluster[5]).await.unwrap();
+  assert_eq!(
+    topology["groups"]
+      .as_object()
+      .unwrap()
+      .values()
+      .filter(|group| group["collection"] == "users")
+      .count(),
+    1
+  );
+  assert_eq!(cli_list_prefix(&cluster[0], "users", "").await, expected);
+  for node in cluster.iter_mut() {
+    node.stop();
+  }
+  for node in cluster.iter_mut() {
+    node.start(&layout_path, &extra);
+  }
+  wait_topology(
+    &http,
+    &cluster,
+    "merged topology recovered",
+    60,
+    |topology| {
+      topology["groups"].get("users").is_none()
+        && topology["groups"][&right]["start"].is_null()
+        && topology["groups"][&right]["end"].is_null()
+        && topology["retired_groups"]
+          .as_array()
+          .is_some_and(|groups| groups.iter().any(|group| group == "users"))
+    },
+  )
+  .await;
+  assert_eq!(cli_list_prefix(&cluster[0], "users", "").await, expected);
+  write_kv(&http, &cluster[0], "users", "", "after-restart").await;
+  expected.insert(String::new(), "after-restart".into());
+  let split = post_until_ok(
+    &http,
+    &cluster[0].url("/shards/split"),
+    &json!({
+      "group_id":right, "key":"k080", "target_replicas":ids(&cluster[..3]),
+      "wait":true,"wait_timeout_ms":60000,
+    }),
+  )
+  .await;
+  let new_group = split["target_group"].as_str().unwrap();
+  assert_ne!(new_group, middle);
+  merge_and_wait(&http, &cluster[0], new_group, &right).await;
+  assert_eq!(cli_list_prefix(&cluster[5], "users", "").await, expected);
+}
+
+#[tokio::test]
+async fn merge_recovers_when_control_and_source_leaders_fail() {
+  let extra = vec![
+    "--disable-shard-auto-balance".into(),
+    "--shard-split-keys".into(),
+    "0".into(),
+  ];
+  let (mut cluster, layout_path, _) =
+    spawn_cluster(&[("tasks", &[0, 1, 2]), ("users", &[3, 4, 5])], &extra).await;
+  let http = client();
+  for index in 0 .. 100 {
+    write_kv(
+      &http,
+      &cluster[0],
+      "users",
+      &format!("k{index:03}"),
+      &format!("value-{index}"),
+    )
+    .await;
+  }
+  let split = post_until_ok(&http, &cluster[0].url("/shards/split"), &json!({
+    "group_id":"users","key":"k050","target_replicas":ids(&cluster[..3]),"wait":true,"wait_timeout_ms":60000,
+  })).await;
+  let target = split["target_group"].as_str().unwrap().to_string();
+  wait_topology(&http, &cluster, "split idle", 30, |topology| {
+    topology["pending_cleanup"]
+      .as_array()
+      .is_some_and(Vec::is_empty)
+  })
+  .await;
+  let control_leader = wait_group_leader(&http, &cluster, "tasks", 30).await;
+  let source_leader = wait_group_leader(&http, &cluster, "users", 30).await;
+  let control_index = cluster
+    .iter()
+    .position(|node| node.id.as_str() == control_leader)
+    .unwrap();
+  let source_index = cluster
+    .iter()
+    .position(|node| node.id.as_str() == source_leader)
+    .unwrap();
+  cluster[source_index].stop();
+  let posted = post_until_ok(
+    &http,
+    &cluster[control_index].url("/shards/merge"),
+    &json!({
+      "source_group":"users","target_group":target,
+    }),
+  )
+  .await;
+  assert!(posted["migration_id"].is_string());
+  cluster[control_index].stop();
+  wait_topology(
+    &http,
+    &cluster,
+    "merge resumed after leader failures",
+    90,
+    |topology| {
+      topology["groups"].get("users").is_none()
+        && topology["migrations"].as_array().is_some_and(Vec::is_empty)
+        && topology["pending_cleanup"]
+          .as_array()
+          .is_some_and(Vec::is_empty)
+    },
+  )
+  .await;
+  for index in [source_index, control_index] {
+    cluster[index].start(&layout_path, &extra);
+  }
+  for index in 0 .. 100 {
+    assert_eq!(
+      read_kv(&http, &cluster[0], "users", &format!("k{index:03}")).await["value"],
+      format!("value-{index}")
+    );
+  }
+}
+
+#[tokio::test]
+async fn unavailable_groups_time_out_without_reporting_missing_data() {
+  let extra = vec![
+    "--disable-shard-auto-balance".into(),
+    "--shard-split-keys".into(),
+    "0".into(),
+  ];
+  let (mut cluster, layout_path, _) = spawn_cluster(
+    &[
+      ("tasks", &[0, 1, 2]),
+      ("users", &[3, 4, 5]),
+      ("orders", &[0, 1, 2]),
+    ],
+    &extra,
+  )
+  .await;
+  let http = client();
+  write_kv(&http, &cluster[0], "users", "durable", "kept").await;
+  let missing = read_kv(&http, &cluster[0], "users", "absent").await;
+  assert_eq!(missing["ok"], true);
+  assert_eq!(missing["found"], false);
+  assert_eq!(missing["code"], "NOT_FOUND");
+  let started = tokio::time::Instant::now();
+  let unknown = http
+    .post(cluster[0].url("/read"))
+    .json(&json!({"group_id":"missing-group", "key":"durable"}))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+  assert_eq!(
+    unknown.json::<Value>().await.unwrap()["code"],
+    "GROUP_NOT_FOUND"
+  );
+  assert!(started.elapsed() < Duration::from_secs(2));
+  for index in [0, 3] {
+    post_until_ok(
+      &http,
+      &cluster[index].url("/config"),
+      &json!({"kv_request_timeout_ms":750}),
+    )
+    .await;
+  }
+  cluster[4].stop();
+  cluster[5].stop();
+  for gateway in [0, 3] {
+    let started = tokio::time::Instant::now();
+    let response = http
+      .post(cluster[gateway].url("/read"))
+      .json(&json!({"group_id":"users", "key":"durable"}))
+      .send()
+      .await
+      .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(matches!(
+      response.status(),
+      reqwest::StatusCode::GATEWAY_TIMEOUT | reqwest::StatusCode::SERVICE_UNAVAILABLE
+    ));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["found"], false);
+    assert_eq!(body["retryable"], true);
+    assert_ne!(body["code"], "NOT_FOUND");
+  }
+  cluster[3].stop();
+  let started = tokio::time::Instant::now();
+  let response = http
+    .post(cluster[0].url("/read"))
+    .json(&json!({"group_id":"users", "key":"durable"}))
+    .send()
+    .await
+    .unwrap();
+  assert!(started.elapsed() < Duration::from_secs(3));
+  assert!(
+    !response.json::<Value>().await.unwrap()["ok"]
+      .as_bool()
+      .unwrap()
+  );
+  write_kv(&http, &cluster[1], "orders", "healthy", "available").await;
+  assert_eq!(
+    read_kv(&http, &cluster[2], "orders", "healthy").await["value"],
+    "available"
+  );
+  for node in &mut cluster[3 .. 6] {
+    node.start(&layout_path, &extra);
+  }
+  assert_eq!(
+    read_kv(&http, &cluster[0], "users", "durable").await["value"],
+    "kept"
+  );
+}
+
 fn now_unix_ms() -> u64 {
   std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)

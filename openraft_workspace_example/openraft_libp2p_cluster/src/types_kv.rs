@@ -135,6 +135,9 @@ pub enum Request {
     attempt: u64,
     batches: u64,
   },
+  ActivateRangeImport {
+    id: String,
+  },
   ShardTopologyCas {
     expected_version: u64,
     data: String,
@@ -327,6 +330,7 @@ impl fmt::Display for Request {
         entries.len()
       ),
       Request::SealRangeImport { id, .. } => write!(f, "SealRangeImport {{ id: {id} }}"),
+      Request::ActivateRangeImport { id } => write!(f, "ActivateRangeImport {{ id: {id} }}"),
       Request::ShardTopologyCas {
         expected_version, ..
       } => {

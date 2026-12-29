@@ -210,6 +210,7 @@ fn shard_topology_tiles_and_builds_split_and_move_specs() {
     start: Some("m".to_string()),
     end: None,
     target_replicas: BTreeMap::from([(n3.clone(), b3.clone()), (n4.clone(), b4.clone())]),
+    source_replicas: BTreeMap::new(),
   });
   split_topo.validate(&layout).unwrap();
   let specs_n3 = split_topo.local_group_specs(&n3);
@@ -232,6 +233,7 @@ fn shard_topology_tiles_and_builds_split_and_move_specs() {
     start: None,
     end: None,
     target_replicas: BTreeMap::from([(n3.clone(), b3.clone()), (n4.clone(), b4.clone())]),
+    source_replicas: BTreeMap::new(),
   });
   move_topo.validate(&layout).unwrap();
   let move_specs_n3 = move_topo.local_group_specs(&n3);
@@ -503,4 +505,102 @@ fn discovered_nodes_become_valid_migration_targets() {
   let mut other = layout.clone();
   other.groups.remove("orders");
   assert_ne!(layout.discovery_id(), other.discovery_id());
+}
+
+#[test]
+fn merge_retires_only_adjacent_groups_and_keeps_cleanup_replicas() {
+  let layout = layout();
+  let mut topology = ShardTopology::from_layout(&layout);
+  let source_replicas = topology.groups["users"].replicas.clone();
+  let target_replicas = topology.groups["orders"].replicas.clone();
+  topology.groups.get_mut("users").unwrap().end = Some("m".into());
+  topology.groups.insert(
+    "users-right".into(),
+    TopologyGroup {
+      collection: "users".into(),
+      start: Some("m".into()),
+      end: None,
+      replicas: target_replicas.clone(),
+    },
+  );
+  topology.validate(&layout).unwrap();
+  for (source, target) in [
+    ("users", "users"),
+    ("users", "orders"),
+    ("tasks", "users"),
+    ("missing", "users"),
+  ] {
+    assert!(merge::build_merge_task(&topology, source, target).is_err());
+  }
+  let task = merge::build_merge_task(&topology, "users", "users-right").unwrap();
+  topology.migrations.push(task.clone());
+  topology.validate(&layout).unwrap();
+  merge::commit_merge(&mut topology, &task).unwrap();
+  topology.migrations.clear();
+  topology.pending_cleanup.push(task.clone());
+  topology.validate(&layout).unwrap();
+  assert_eq!(topology.groups["users-right"].start, None);
+  assert_eq!(
+    topology.group_for_key("users", ""),
+    Some("users-right".into())
+  );
+  assert_eq!(
+    topology.physical_members("users"),
+    Some(source_replicas.clone())
+  );
+  let source_node = source_replicas.keys().next().unwrap();
+  assert!(
+    topology
+      .local_group_specs(source_node)
+      .contains_key("users")
+  );
+  let mut invalid = topology.clone();
+  invalid.pending_cleanup[0].source_replicas.clear();
+  assert!(invalid.validate(&layout).is_err());
+  topology.pending_cleanup.clear();
+  topology.validate(&layout).unwrap();
+  assert!(topology.retired_groups.contains("users"));
+  assert!(topology.physical_members("users").is_none());
+  assert!(
+    !topology
+      .local_group_specs(source_node)
+      .contains_key("users")
+  );
+  assert!(merge::build_merge_task(&topology, "users-right", "users-right").is_err());
+  let serialized = sonic_rs::to_string(&topology).unwrap();
+  let recovered: ShardTopology = sonic_rs::from_str(&serialized).unwrap();
+  assert_eq!(recovered, topology);
+  recovered.validate(&layout).unwrap();
+}
+
+#[test]
+fn merge_rejects_nonadjacent_ranges_and_keeps_other_fences_owned_elsewhere() {
+  let layout = layout();
+  let mut topology = ShardTopology::from_layout(&layout);
+  let replicas = topology.groups["users"].replicas.clone();
+  topology.groups.get_mut("users").unwrap().end = Some("m".into());
+  for (id, start, end) in [
+    ("users-middle", Some("m"), Some("t")),
+    ("users-right", Some("t"), None),
+  ] {
+    topology.groups.insert(
+      id.into(),
+      TopologyGroup {
+        collection: "users".into(),
+        start: start.map(String::from),
+        end: end.map(String::from),
+        replicas: replicas.clone(),
+      },
+    );
+  }
+  assert!(merge::build_merge_task(&topology, "users", "users-right").is_err());
+  let task = merge::build_merge_task(&topology, "users-middle", "users").unwrap();
+  topology.migrations.push(task.clone());
+  topology.validate(&layout).unwrap();
+  merge::commit_merge(&mut topology, &task).unwrap();
+  topology.migrations.clear();
+  topology.pending_cleanup.push(task);
+  topology.validate(&layout).unwrap();
+  assert_eq!(topology.groups["users"].end.as_deref(), Some("t"));
+  assert_eq!(topology.groups_for_collection("users").len(), 2);
 }

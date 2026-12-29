@@ -16,8 +16,8 @@ use crate::{
   sharding::{
     ShardTopology,
     admin::{
-      RequestMoveRequest, RequestMoveResponse, RequestSplitRequest, RequestSplitResponse,
-      call_group_admin,
+      RequestMergeRequest, RequestMergeResponse, RequestMoveRequest, RequestMoveResponse,
+      RequestSplitRequest, RequestSplitResponse, call_group_admin,
     },
   },
 };
@@ -45,6 +45,95 @@ pub struct MoveHttpRequest {
   pub wait: Option<bool>,
   #[serde(default)]
   pub wait_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct MergeHttpRequest {
+  #[serde(alias = "group_id")]
+  pub source_group: GroupId,
+  pub target_group: GroupId,
+  #[serde(default)]
+  pub wait: Option<bool>,
+  #[serde(default)]
+  pub wait_timeout_ms: Option<u64>,
+}
+
+pub async fn request_merge(
+  State(state): State<Arc<AppState>>,
+  Query(query): Query<HashMap<String, String>>,
+  Json(body): Json<MergeHttpRequest>,
+) -> Response {
+  if state.registry.layout().is_none() {
+    return (
+      StatusCode::CONFLICT,
+      Json(serde_json::json!({
+        "ok": false, "error": "node is not running in --shard-layout mode"
+      })),
+    )
+      .into_response();
+  }
+  let requested: RequestMergeResponse = match call_group_admin(
+    &state.registry,
+    &state.network,
+    groups::TASKS,
+    "request_merge",
+    &RequestMergeRequest {
+      source_group: body.source_group.clone(),
+      target_group: body.target_group.clone(),
+    },
+  )
+  .await
+  {
+    Ok(response) => response,
+    Err(err) => {
+      return (
+        admin_failure_status(&err),
+        Json(serde_json::json!({ "ok": false, "error": err })),
+      )
+        .into_response();
+    }
+  };
+  let should_wait = wants_wait(body.wait, &query);
+  let mut completed = false;
+  let mut final_topology = state
+    .registry
+    .shard_topology()
+    .map(|topology| (*topology).clone());
+  if should_wait {
+    let deadline = tokio::time::Instant::now() + wait_timeout(body.wait_timeout_ms, &query);
+    while tokio::time::Instant::now() < deadline {
+      if let Ok(Ok(topology)) =
+        tokio::time::timeout_at(deadline, fetch_fresh_topology(&state)).await
+      {
+        completed = topology.retired_groups.contains(&body.source_group)
+          && topology.groups.contains_key(&body.target_group)
+          && !topology
+            .migrations
+            .iter()
+            .chain(&topology.pending_cleanup)
+            .any(|task| task.id == requested.migration_id);
+        final_topology = Some(topology);
+        if completed {
+          break;
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+  }
+  let status = if should_wait && !completed {
+    StatusCode::ACCEPTED
+  } else {
+    StatusCode::OK
+  };
+  (
+    status,
+    Json(serde_json::json!({
+      "ok": true, "completed": completed, "migration_id": requested.migration_id,
+      "source_group": requested.source_group, "target_group": requested.target_group,
+      "topology": final_topology,
+    })),
+  )
+    .into_response()
 }
 
 fn admin_failure_status(message: &str) -> StatusCode {

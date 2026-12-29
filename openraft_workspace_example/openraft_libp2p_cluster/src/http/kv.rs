@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::{extract::State, http::StatusCode};
 use libp2p::{Multiaddr, PeerId};
 use openraft::async_runtime::WatchReceiver;
 use serde::{
@@ -42,12 +42,14 @@ pub(super) struct ReadValueResponse {
   found: bool,
   value: Option<String>,
   error: Option<String>,
+  code: &'static str,
+  retryable: bool,
 }
 
 pub(super) async fn get_value(
   State(state): State<Arc<AppState>>,
   Json(req): Json<ReadValueRequest>,
-) -> Json<ReadValueResponse> {
+) -> (StatusCode, Json<ReadValueResponse>) {
   let result = async {
     let group_id = resolve_group_id(&state, req.group_id)?;
     let request = RaftKvRequest {
@@ -63,20 +65,46 @@ pub(super) async fn get_value(
     }
   }
   .await;
-  Json(match result {
-    Ok((found, value)) => ReadValueResponse {
-      ok: true,
-      found,
-      value: found.then_some(value),
-      error: None,
-    },
-    Err(error) => ReadValueResponse {
-      ok: false,
-      found: false,
-      value: None,
-      error: Some(error),
-    },
-  })
+  read_result(result)
+}
+
+fn read_result(result: Result<(bool, String), String>) -> (StatusCode, Json<ReadValueResponse>) {
+  match result {
+    Ok((found, value)) => (
+      StatusCode::OK,
+      Json(ReadValueResponse {
+        ok: true,
+        found,
+        value: found.then_some(value),
+        error: None,
+        code: if found { "OK" } else { "NOT_FOUND" },
+        retryable: false,
+      }),
+    ),
+    Err(error) => {
+      let (status, code, retryable) =
+        if error.starts_with("GROUP_NOT_FOUND:") || error.contains("unknown group_id") {
+          (StatusCode::NOT_FOUND, "GROUP_NOT_FOUND", false)
+        } else if error.contains("REQUEST_TIMEOUT:") {
+          (StatusCode::GATEWAY_TIMEOUT, "REQUEST_TIMEOUT", true)
+        } else if error.contains("missing group_id") || error.contains("does not host shard") {
+          (StatusCode::BAD_REQUEST, "INVALID_REQUEST", false)
+        } else {
+          (StatusCode::SERVICE_UNAVAILABLE, "GROUP_UNAVAILABLE", true)
+        };
+      (
+        status,
+        Json(ReadValueResponse {
+          ok: false,
+          found: false,
+          value: None,
+          error: Some(error),
+          code,
+          retryable,
+        }),
+      )
+    }
+  }
 }
 
 #[derive(Serialize)]
@@ -497,6 +525,20 @@ async fn send_kv_request(
   target_node_id: Option<NodeId>,
   request: RaftKvRequest,
 ) -> Result<(NodeId, RaftKvResponse), String> {
+  crate::sharding::routing::with_request_timeout(
+    group_id,
+    crate::sharding::routing::request_timeout(),
+    send_kv_request_inner(state, group_id, target_node_id, request),
+  )
+  .await
+}
+
+async fn send_kv_request_inner(
+  state: &AppState,
+  group_id: &str,
+  target_node_id: Option<NodeId>,
+  request: RaftKvRequest,
+) -> Result<(NodeId, RaftKvResponse), String> {
   if state.registry.layout().is_some() {
     return crate::sharding::route_kv_request(
       &state.registry,
@@ -660,4 +702,47 @@ where
   }
 
   deserializer.deserialize_any(StringOrNumberVisitor)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn missing_values_and_unavailable_groups_have_distinct_results() {
+    let (status, Json(missing)) = read_result(Ok((false, String::new())));
+    assert_eq!(status, StatusCode::OK);
+    assert!(missing.ok);
+    assert!(!missing.found);
+    assert_eq!(missing.code, "NOT_FOUND");
+    assert!(missing.error.is_none());
+    for (error, expected_status, expected_code, retryable) in [
+      (
+        "GROUP_NOT_FOUND: unknown group_id=gone",
+        StatusCode::NOT_FOUND,
+        "GROUP_NOT_FOUND",
+        false,
+      ),
+      (
+        "REQUEST_TIMEOUT: group users did not respond",
+        StatusCode::GATEWAY_TIMEOUT,
+        "REQUEST_TIMEOUT",
+        true,
+      ),
+      (
+        "shard users unavailable: no leader available",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "GROUP_UNAVAILABLE",
+        true,
+      ),
+    ] {
+      let (status, Json(response)) = read_result(Err(error.into()));
+      assert_eq!(status, expected_status);
+      assert!(!response.ok);
+      assert!(!response.found);
+      assert_eq!(response.code, expected_code);
+      assert_eq!(response.retryable, retryable);
+      assert!(response.value.is_none());
+    }
+  }
 }

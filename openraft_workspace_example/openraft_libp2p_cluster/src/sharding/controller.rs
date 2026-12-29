@@ -212,7 +212,7 @@ async fn reconcile_local_groups(
         .is_some_and(|tg| !tg.replicas.contains_key(local_node_id));
       let is_voter = MembershipView::from_metrics(&handle.raft.metrics().borrow_watched())
         .is_voter(local_node_id);
-      if is_voter && !placed_elsewhere {
+      if is_voter && !placed_elsewhere && !topology.retired_groups.contains(group_id) {
         continue;
       }
       tracing::info!(
@@ -690,13 +690,15 @@ async fn execute_migration(
     return Ok(());
   }
   match migration.kind {
-    MigrationKind::Split => execute_split(registry, network, migration).await?,
+    MigrationKind::Split | MigrationKind::Merge => {
+      execute_range_migration(registry, network, migration).await?
+    }
     MigrationKind::Move => execute_move(registry, network, migration).await?,
   }
   Ok(())
 }
 
-async fn execute_split(
+async fn execute_range_migration(
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
   migration: &MigrationTask,
@@ -771,28 +773,32 @@ async fn execute_split(
   cas_topology(registry, network, 10, move |cur| {
     let mut next = cur.clone();
     if next.migrations.iter().any(|m| m.id == migration_id) {
-      let Some(source) = next.groups.get_mut(&migration_c.source_group) else {
-        return Err(format!(
-          "source group {} missing from topology",
-          migration_c.source_group
-        ));
-      };
-      source.end = migration_c.start.clone();
-      next.groups.insert(
-        migration_c.target_group.clone(),
-        TopologyGroup {
-          collection: migration_c.collection.clone(),
-          start: migration_c.start.clone(),
-          end: migration_c.end.clone(),
-          replicas: migration_c.target_replicas.clone(),
-        },
-      );
+      if matches!(migration_c.kind, MigrationKind::Merge) {
+        super::merge::commit_merge(&mut next, &migration_c)?;
+      } else {
+        let Some(source) = next.groups.get_mut(&migration_c.source_group) else {
+          return Err(format!(
+            "source group {} missing from topology",
+            migration_c.source_group
+          ));
+        };
+        source.end = migration_c.start.clone();
+        next.groups.insert(
+          migration_c.target_group.clone(),
+          TopologyGroup {
+            collection: migration_c.collection.clone(),
+            start: migration_c.start.clone(),
+            end: migration_c.end.clone(),
+            replicas: migration_c.target_replicas.clone(),
+          },
+        );
+      }
       next.migrations.retain(|m| m.id != migration_id);
       next.pending_cleanup.push(migration_c.clone());
       next.last_migration_unix_ms = now_unix_ms();
       next
         .validate(&layout)
-        .map_err(|err| format!("post-split topology invalid: {err}"))?;
+        .map_err(|err| format!("post-migration topology invalid: {err}"))?;
     }
     Ok(next)
   })
@@ -807,6 +813,16 @@ async fn execute_cleanup(
   network: &Libp2pNetworkFactory,
   migration: &MigrationTask,
 ) -> Result<(), String> {
+  let _: PingResponse = call_group_admin(
+    registry,
+    network,
+    &migration.target_group,
+    "activate_import",
+    &CompleteMigrationRequest {
+      id: migration.id.clone(),
+    },
+  )
+  .await?;
   let _: PingResponse = call_group_admin(
     registry,
     network,

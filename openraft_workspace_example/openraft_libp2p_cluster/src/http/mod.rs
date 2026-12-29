@@ -197,6 +197,7 @@ pub async fn serve(
     .route("/shards/topology", get(shards::get_topology))
     .route("/shards/split", post(shards::request_split))
     .route("/shards/move", post(shards::request_move))
+    .route("/shards/merge", post(shards::request_merge))
     .layer(axum::middleware::from_fn(
       move |request: Request, next: axum::middleware::Next| async move {
         if sharded && request.uri().path().starts_with("/openraft/membership/") {

@@ -13,6 +13,7 @@ use crate::{
 
 pub(crate) mod admin;
 pub(crate) mod controller;
+pub(crate) mod merge;
 pub(crate) mod placement;
 pub(crate) mod routing;
 pub(crate) use routing::{refresh_topology_from_remote, route_kv_request};
@@ -41,6 +42,7 @@ pub struct TopologyGroup {
 pub enum MigrationKind {
   Split,
   Move,
+  Merge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,8 @@ pub struct MigrationTask {
   pub start: Option<String>,
   pub end: Option<String>,
   pub target_replicas: BTreeMap<NodeId, BasicNode>,
+  #[serde(default)]
+  pub source_replicas: BTreeMap<NodeId, BasicNode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +70,8 @@ pub struct ShardTopology {
   pub migrations: Vec<MigrationTask>,
   #[serde(default)]
   pub pending_cleanup: Vec<MigrationTask>,
+  #[serde(default)]
+  pub retired_groups: BTreeSet<GroupId>,
   #[serde(default)]
   pub last_migration_unix_ms: u64,
 }
@@ -99,6 +105,7 @@ impl ShardTopology {
         .collect(),
       migrations: Vec::new(),
       pending_cleanup: Vec::new(),
+      retired_groups: BTreeSet::new(),
       last_migration_unix_ms: 0,
       placement_nodes: layout.nodes().into_iter().collect(),
     }
@@ -133,6 +140,12 @@ impl ShardTopology {
       "cleanup must finish before another migration"
     );
     let mut collections = BTreeMap::<GroupId, Vec<&TopologyGroup>>::new();
+    for retired in &self.retired_groups {
+      ensure!(
+        valid_group_id(retired) && retired != groups::TASKS && !self.groups.contains_key(retired),
+        "invalid or active retired group {retired}"
+      );
+    }
     for (group_id, group) in &self.groups {
       ensure!(
         valid_group_id(group_id),
@@ -162,6 +175,13 @@ impl ShardTopology {
         .or_default()
         .push(group);
     }
+    ensure!(
+      layout
+        .groups
+        .keys()
+        .all(|collection| collections.contains_key(collection)),
+      "topology must cover every configured collection"
+    );
     for (collection, mut parts) in collections {
       parts.sort_by(|a, b| a.start.cmp(&b.start));
       ensure!(
@@ -199,7 +219,8 @@ impl ShardTopology {
         MigrationKind::Split => {
           ensure!(
             !self.groups.contains_key(&migration.target_group)
-              && !layout.groups.contains_key(&migration.target_group),
+              && !layout.groups.contains_key(&migration.target_group)
+              && !self.retired_groups.contains(&migration.target_group),
             "split target already exists"
           );
           let mid = migration.start.as_deref().context("split key missing")?;
@@ -219,29 +240,65 @@ impl ShardTopology {
             "move must preserve group and range"
           );
         }
+        MigrationKind::Merge => {
+          let target = self
+            .groups
+            .get(&migration.target_group)
+            .context("merge target missing")?;
+          ensure!(
+            migration.source_group != migration.target_group
+              && source.collection == target.collection
+              && migration.start == source.start
+              && migration.end == source.end
+              && migration.source_replicas == source.replicas
+              && migration.target_replicas == target.replicas
+              && adjacent_ranges(source, target),
+            "merge requires distinct adjacent groups of the same collection"
+          );
+        }
       }
     }
     for cleanup in &self.pending_cleanup {
       ensure!(
-        valid_group_id(&cleanup.id) && matches!(cleanup.kind, MigrationKind::Split),
-        "invalid split cleanup"
+        valid_group_id(&cleanup.id)
+          && matches!(cleanup.kind, MigrationKind::Split | MigrationKind::Merge),
+        "invalid range cleanup"
       );
-      let source = self
-        .groups
-        .get(&cleanup.source_group)
-        .context("cleanup source missing")?;
       let target = self
         .groups
         .get(&cleanup.target_group)
         .context("cleanup target missing")?;
-      ensure!(
-        source.collection == cleanup.collection
-          && target.collection == cleanup.collection
-          && source.end == cleanup.start
-          && target.start == cleanup.start
-          && target.end == cleanup.end,
-        "cleanup range must belong to the committed split target"
-      );
+      if matches!(cleanup.kind, MigrationKind::Merge) {
+        ensure!(
+          self.retired_groups.contains(&cleanup.source_group)
+            && !cleanup.source_replicas.is_empty()
+            && target.collection == cleanup.collection
+            && target.replicas == cleanup.target_replicas
+            && target
+              .start
+              .as_ref()
+              .is_none_or(|start| cleanup.start.as_ref().is_some_and(|value| value >= start))
+            && target
+              .end
+              .as_ref()
+              .is_none_or(|end| cleanup.end.as_ref().is_some_and(|value| value <= end)),
+          "merge cleanup range must belong to the surviving target"
+        );
+        validate_members(&cleanup.source_group, &cleanup.source_replicas)?;
+      } else {
+        let source = self
+          .groups
+          .get(&cleanup.source_group)
+          .context("cleanup source missing")?;
+        ensure!(
+          source.collection == cleanup.collection
+            && target.collection == cleanup.collection
+            && source.end == cleanup.start
+            && target.start == cleanup.start
+            && target.end == cleanup.end,
+          "cleanup range must belong to the committed split target"
+        );
+      }
     }
     Ok(())
   }
@@ -273,6 +330,13 @@ impl ShardTopology {
   }
 
   pub fn physical_members(&self, group_id: &str) -> Option<BTreeMap<NodeId, BasicNode>> {
+    if let Some(cleanup) = self
+      .pending_cleanup
+      .iter()
+      .find(|task| matches!(task.kind, MigrationKind::Merge) && task.source_group == group_id)
+    {
+      return Some(cleanup.source_replicas.clone());
+    }
     if let Some(group) = self.groups.get(group_id) {
       let mut members = group.replicas.clone();
       for migration in self
@@ -319,6 +383,20 @@ impl ShardTopology {
             replicas: migration.target_replicas.clone(),
             bootstrap_split_target: is_split,
           });
+      }
+    }
+    for cleanup in &self.pending_cleanup {
+      if matches!(cleanup.kind, MigrationKind::Merge)
+        && cleanup.source_replicas.contains_key(node_id)
+      {
+        specs.insert(
+          cleanup.source_group.clone(),
+          LocalGroupSpec {
+            group_id: cleanup.source_group.clone(),
+            replicas: cleanup.source_replicas.clone(),
+            bootstrap_split_target: false,
+          },
+        );
       }
     }
     specs
@@ -510,9 +588,10 @@ impl ShardLayout {
   ) -> anyhow::Result<()> {
     for group_id in self.local_groups(node_id) {
       let moved = topology.is_some_and(|topology| {
-        topology.groups.get(&group_id).is_some_and(|g| {
-          g.replicas.keys().collect::<BTreeSet<_>>() != self.groups[&group_id].keys().collect()
-        })
+        topology.retired_groups.contains(&group_id)
+          || topology.groups.get(&group_id).is_some_and(|g| {
+            g.replicas.keys().collect::<BTreeSet<_>>() != self.groups[&group_id].keys().collect()
+          })
       });
       if moved {
         continue;
@@ -529,6 +608,11 @@ impl ShardLayout {
     }
     Ok(())
   }
+}
+
+pub(crate) fn adjacent_ranges(source: &TopologyGroup, target: &TopologyGroup) -> bool {
+  (source.end.is_some() && source.end == target.start)
+    || (target.end.is_some() && target.end == source.start)
 }
 
 #[cfg(test)]
