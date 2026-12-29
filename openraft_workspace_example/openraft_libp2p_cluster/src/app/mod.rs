@@ -116,6 +116,9 @@ pub const NODE_ANNOUNCE_MAX_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct WebsocketOpt {
+  #[command(flatten)]
+  pub tls: crate::tls_security::TlsOpt,
+
   /// Max websocket frame data size in bytes. Defaults to libp2p-websocket.
   #[arg(long)]
   pub ws_max_data_size: Option<usize>,

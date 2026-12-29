@@ -11,9 +11,9 @@ use libp2p::{
   core::upgrade::Version,
   gossipsub, identity,
   kad::{self, store::MemoryStore},
-  mdns, noise,
+  mdns,
   request_response::{self, ProtocolSupport},
-  tcp, tls, websocket, yamux,
+  tcp, websocket, yamux,
 };
 use openraft::BasicNode;
 use tokio::sync::mpsc;
@@ -44,8 +44,14 @@ pub(crate) fn is_bootstrap_node(bootstrap_nodes: &[(NodeId, String)], self_id: &
 }
 
 pub(crate) fn init_node_identity(opt: &Opt) -> anyhow::Result<(identity::Keypair, NodeIdentity)> {
-  let key_path = opt.key.clone().unwrap_or_else(|| default_key_path(&opt.db));
-  let local_key = load_or_create_keypair(&key_path)?;
+  let key_path = opt.key.clone().unwrap_or_else(|| {
+    opt
+      .websocket
+      .tls
+      .identity_key_path()
+      .unwrap_or_else(|| default_key_path(&opt.db))
+  });
+  let local_key = opt.websocket.tls.load_identity(Some(&key_path))?;
   let local_peer_id = PeerId::from(local_key.public());
   let local_peer_id_str = local_peer_id.to_string();
   if opt.id.to_string() != local_peer_id_str {
@@ -306,11 +312,11 @@ pub(crate) fn build_swarm(
     .with_tokio()
     .with_tcp(
       tcp::Config::default(),
-      (tls::Config::new, noise::Config::new),
+      |key: &identity::Keypair| crate::tls_security::SecurityUpgrade::tcp(key, &opt.websocket.tls),
       yamux::Config::default,
     )
-    .context("build tcp/noise/yamux")?
-    .with_quic()
+    .context("build TCP security and yamux")?
+    .with_other_transport(|key| crate::tls_security::quic_transport(key, &opt.websocket.tls))?
     .with_other_transport(
       |key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
         let dns_transport =
@@ -319,7 +325,7 @@ pub(crate) fn build_swarm(
         apply_websocket_limits(&mut ws_transport, &opt.websocket);
         apply_websocket_tls(&mut ws_transport, &opt.websocket)
           .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let security = noise::Config::new(key)?;
+        let security = crate::tls_security::SecurityUpgrade::websocket(key, &opt.websocket.tls)?;
         Ok(
           ws_transport
             .upgrade(Version::V1Lazy)

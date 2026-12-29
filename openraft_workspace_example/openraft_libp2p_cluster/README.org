@@ -4,6 +4,76 @@
 
 ** usage
 
+*** rustls 身份生成与 libp2p TLS
+
+=olpc-tls-keygen= 生成可持久化的 libp2p 身份、公开身份公钥及绑定该身份的 TLS
+证书。需求中的“量化算法”按抗量子密钥交换实现：rustls 使用
+=X25519MLKEM768= 混合密钥交换；身份签名仍为 =Ed25519=，证书签名为
+=ECDSA P256=，不能把它们称为抗量子身份认证。ML-KEM 密钥在 TLS 握手时生成，
+导出的 =node.pub= 是 libp2p 身份公钥，不是可复用的 ML-KEM 握手公钥。
+
+#+begin_src shell
+cargo build -p openraft_libp2p_cluster --bins
+
+# BIN 指向 Cargo 实际输出的 debug 目录；输出目录必须尚不存在，父目录需要存在
+BIN=../target/debug
+TLS_DIR=/tmp/olpc-tls-node1
+"$BIN/olpc-tls-keygen" --out "$TLS_DIR"
+TLS_ID="$("$BIN/olpc-peer-id" --key "$TLS_DIR/node.key")"
+
+# 已有节点可导入原身份，保持 PeerId、布局成员 ID 和已有 RocksDB 数据的对应关系
+# "$BIN/olpc-tls-keygen" --key /existing/db/node.key --out /tmp/olpc-tls-existing
+
+# 单节点示例；三副本时各节点使用独立身份和目录，并指定同一个 bootstrap 节点
+"$BIN/openraft_libp2p_cluster" --id "$TLS_ID" \
+  --tls-identity "$TLS_DIR" --tls-require-post-quantum \
+  --db /tmp/olpc-tls-node1-db --listen /ip4/127.0.0.1/tcp/4601 \
+  --http 127.0.0.1:3601 --disable-sqlite-cache --no-tokio-console \
+  --bootstrap-node "$TLS_ID=/ip4/127.0.0.1/tcp/4601/p2p/$TLS_ID"
+#+end_src
+
+生成的目录包含以下文件，命令只在标准输出打印公开清单，已有目录不会被覆盖：
+
+| 文件          | 用途                                      |
+|---------------+-------------------------------------------|
+| node.key      | libp2p protobuf 身份私钥                   |
+| node.pub      | 对应的 protobuf 身份公钥                   |
+| tls-cert.der  | 包含 libp2p 身份绑定扩展的 DER 证书         |
+| tls-key.der   | 证书对应的 PKCS#8 私钥                     |
+| identity.json | PeerId、格式版本、身份及密钥交换算法清单    |
+
+Unix 下身份目录权限为 =0700=，两份私钥权限为 =0600=。启动时检查公私钥、清单
+PeerId、证书身份与证书私钥是否匹配；缺失或不匹配直接报错，不会自动替换身份。
+同时指定 =--key= 时，该文件必须对应同一身份。
+
+=--tls-identity= 加载上述证书包，同时要求 TCP/WebSocket 使用 libp2p TLS。
+=--tls-only= 可在已有身份上直接启用 TLS，运行时生成证书。
+=--tls-require-post-quantum= 进一步检查握手实际协商结果，要求
+=X25519MLKEM768=；这三个选项中任意一个启用后都不再协商 Noise，并关闭 QUIC，
+以确保所有连接使用此证书及握手策略。当前 QUIC 配置接口不能加载此证书包。
+所有节点及客户端应选择兼容的连接策略。
+
+TCP 地址保持 =/ip4/127.0.0.1/tcp/4601=；WebSocket 使用
+=/ip4/127.0.0.1/tcp/4601/ws=。这里的 TLS 是 libp2p 安全层；如需外层 WSS，
+仍使用原有的 =--ws-tls-key=、=--ws-tls-cert= 和 =/wss= 配置。
+未配置上述 libp2p TLS 选项时保持原有 TCP TLS/Noise、WebSocket Noise 和 QUIC 行为。
+HTTP 管理接口不受这些参数影响。
+
+=olpc-meta=、=olpc-kv= 和 =olpc-status= 同样支持这些参数。每个客户端可生成
+自己的身份包，不需要复制服务端私钥：
+
+#+begin_src shell
+"$BIN/olpc-tls-keygen" --out /tmp/olpc-tls-client
+"$BIN/olpc-kv" --addr "/ip4/127.0.0.1/tcp/4601/p2p/$TLS_ID" \
+  --group users --tls-identity /tmp/olpc-tls-client --tls-require-post-quantum \
+  set hello world
+"$BIN/olpc-status" --addr "/ip4/127.0.0.1/tcp/4601/p2p/$TLS_ID" \
+  --group users --tls-identity /tmp/olpc-tls-client --tls-require-post-quantum
+
+cargo test -p openraft_libp2p_cluster --no-default-features --lib tls_security::tests
+cargo test -p openraft_libp2p_cluster --no-default-features --test tls
+#+end_src
+
 *** 中心元数据集群与冷启动
 
 =olpc-meta= 是独立的中心集群进程，只运行保留的 =metadata= Raft group，

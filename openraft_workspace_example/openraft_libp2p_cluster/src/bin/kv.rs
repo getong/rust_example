@@ -5,11 +5,11 @@ use clap::{Parser, Subcommand};
 use libp2p::{
   Multiaddr, StreamProtocol, Transport,
   core::upgrade::Version,
-  gossipsub, identity,
+  gossipsub,
   kad::{self, store::MemoryStore},
-  mdns, noise,
+  mdns,
   request_response::{self, ProtocolSupport},
-  tcp, tls, websocket, yamux,
+  tcp, websocket, yamux,
 };
 use openraft_libp2p_cluster::{
   app, groups,
@@ -69,20 +69,21 @@ async fn main() -> anyhow::Result<()> {
 
   let (peer, maddr) = parse_p2p_addr(&opt.addr).context("invalid --addr")?;
 
-  let local_key = match &opt.key {
-    Some(p) => app::load_or_create_keypair(p)?,
-    None => identity::Keypair::generate_ed25519(),
-  };
+  let local_key = opt.websocket.tls.load_identity(opt.key.as_deref())?;
 
   let mut swarm = libp2p::SwarmBuilder::with_existing_identity(local_key)
     .with_tokio()
     .with_tcp(
       tcp::Config::default(),
-      (tls::Config::new, noise::Config::new),
+      |key: &libp2p::identity::Keypair| {
+        openraft_libp2p_cluster::tls_security::SecurityUpgrade::tcp(key, &opt.websocket.tls)
+      },
       yamux::Config::default,
     )
-    .context("build tcp/noise/yamux")?
-    .with_quic()
+    .context("build TCP security and yamux")?
+    .with_other_transport(|key| {
+      openraft_libp2p_cluster::tls_security::quic_transport(key, &opt.websocket.tls)
+    })?
     .with_other_transport(
       |key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
         let dns_transport =
@@ -91,7 +92,10 @@ async fn main() -> anyhow::Result<()> {
         app::apply_websocket_limits(&mut ws_transport, &opt.websocket);
         app::apply_websocket_tls(&mut ws_transport, &opt.websocket)
           .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let security = noise::Config::new(key)?;
+        let security = openraft_libp2p_cluster::tls_security::SecurityUpgrade::websocket(
+          key,
+          &opt.websocket.tls,
+        )?;
         Ok(
           ws_transport
             .upgrade(Version::V1Lazy)

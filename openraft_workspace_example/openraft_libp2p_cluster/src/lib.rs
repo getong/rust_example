@@ -25,6 +25,7 @@ pub mod sqlite_sync_rpc;
 pub mod store;
 pub mod tasks;
 pub mod telemetry;
+pub mod tls_security;
 pub mod typ;
 pub mod types_kv;
 pub mod wasm_sync;
