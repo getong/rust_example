@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 gpu-video = { git = "https://github.com/getong/smelter", branch = "wgpu-31", features = ["wgpu"] }
-gpui-kit = "1.1.0"
+gpui-kit = "1.2.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 mp4 = "0.14.0"
 rfd = "0.18.0"

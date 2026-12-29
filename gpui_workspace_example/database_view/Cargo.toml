@@ -8,7 +8,7 @@ anyhow = "1.0"
 branches = { version = "=0.4", default-features = false, features = ["std"] }
 fjall = "3.1.13"
 gpui = "0.3.0"
-gpui-kit = "1.1.0"
+gpui-kit = "1.2.0"
 gpui-router = "0.8.1"
 percent-encoding = "2.3.2"
 rocksdb = "0.25.0"
