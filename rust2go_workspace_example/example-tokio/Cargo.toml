@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rust2go = "0.4.3"
-tokio = { version = "1.52.3", features = ["full"] }
+rust2go = "0.5.0"
+tokio = { version = "1.55.1", features = ["full"] }
 
 [build-dependencies]
-rust2go = { version = "0.4.3", features = ["build"] }
+rust2go = { version = "0.5.0", features = ["build"] }
