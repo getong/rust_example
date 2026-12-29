@@ -4,6 +4,82 @@
 
 ** usage
 
+*** 中心元数据集群与冷启动
+
+=olpc-meta= 是独立的中心集群进程，只运行保留的 =metadata= Raft group，
+通过 libp2p 复制，使用 RocksDB 持久化日志、状态机和快照。多个业务集群可以分别
+以 =shop=、=analytics= 等名称注册。每条记录包含完整集合布局、物理分片范围和
+副本地址、迁移状态、分片调度配置，以及自定义 =config=（例如表结构、保留策略）。
+中心保存元数据；业务行数据仍由对应集合的 Raft group 保存。
+
+先构建二进制，然后建立中心节点身份。以下为单中心节点的本机示例；部署三副本时，
+另外两个 =olpc-meta= 使用各自的身份、端口和数据库目录，指向相同的
+=--bootstrap-node=，自动加入中心的三 voter 集群。
+
+#+begin_src shell
+cargo build -p openraft_libp2p_cluster --bins
+
+# BIN 指向 Cargo 实际输出的 debug 目录
+BIN=../target/debug
+META_ROOT=/tmp/olpc-meta-demo
+META_ID="$($BIN/olpc-peer-id --key "$META_ROOT/node.key" --create)"
+
+"$BIN/olpc-meta" --id "$META_ID" --key "$META_ROOT/node.key" \
+  --db "$META_ROOT/db" --listen /ip4/127.0.0.1/tcp/4501 \
+  --http 127.0.0.1:3501 --no-tokio-console \
+  --bootstrap-node "$META_ID=/ip4/127.0.0.1/tcp/4501/p2p/$META_ID"
+#+end_src
+
+首次注册业务集群时，数据节点仍提供已有的 =layout.json=，并增加两个参数。
+每个数据节点都应配置这些参数；=tasks= 的当前 leader 每五秒检查一次并上报
+已提交的拓扑，其他节点同步启动缓存。未变化的记录不重复提交 Raft。
+
+#+begin_src shell
+"$BIN/openraft_libp2p_cluster" --id "$DATA_ID" --key "$DATA_KEY" \
+  --db "$DATA_DB" --listen "$DATA_LISTEN" --http "$DATA_HTTP" \
+  --shard-layout layout.json --disable-sqlite-cache --no-tokio-console \
+  --metadata-cluster shop --metadata-node http://127.0.0.1:3501
+
+curl http://127.0.0.1:3501/metadata
+curl http://127.0.0.1:3501/metadata/shop
+#+end_src
+
+=--metadata-node= 可重复，建议列出全部中心节点的 HTTP 地址，以支持 leader 切换。
+当前客户端接受 =http://host:port=，在可信网络或已有访问控制的代理后部署。
+读取和更新 API 在中心 leader 上执行线性一致操作；follower 返回 =503= 和
+=leader_id=，客户端依次尝试配置的节点。=GET /metadata= 返回记录数组；
+=GET /metadata/{cluster_id}= 返回单条记录，未知集群返回 =404=。
+
+=POST /metadata/{cluster_id}= 接受完整的 =layout=、=topology=、=settings=、
+=config=，以及 =expected_version=。首次创建使用版本 =0=；更新使用 GET 返回的
+=version=。成功返回新记录，过期版本或拓扑回退返回 =409=，格式错误返回 =400=。
+CAS 校验在状态机应用日志时执行，因此并发更新也不会覆盖已提交的新版本。
+相同拓扑版本的内容必须一致，已有集合的初始布局不能删除或改写。
+自动上报保留中心记录中的 =config= 和 =settings=；调度配置在下一次从中心启动时生效。
+
+业务节点再次启动时可以省略 =--shard-layout=，保留原来的身份与数据目录：
+
+#+begin_src shell
+"$BIN/openraft_libp2p_cluster" --id "$DATA_ID" --key "$DATA_KEY" \
+  --db "$DATA_DB" --listen "$DATA_LISTEN" --http "$DATA_HTTP" \
+  --disable-sqlite-cache --no-tokio-console \
+  --metadata-cluster shop --metadata-node http://127.0.0.1:3501
+
+# 中心集群整体重启：各节点从自己的 RocksDB 恢复成员地址，无需再次指定 bootstrap
+"$BIN/olpc-meta" --id "$META_ID" --key "$META_ROOT/node.key" \
+  --db "$META_ROOT/db" --listen /ip4/127.0.0.1/tcp/4501 \
+  --http 127.0.0.1:3501 --no-tokio-console
+
+cargo test -p openraft_libp2p_cluster --test metadata -- --nocapture
+#+end_src
+
+中心可用时，节点拉取布局、最新上报的拓扑和调度配置，恢复本机需要打开的副本组。
+中心暂不可达时，已有节点可使用 =metadata-bootstrap.json= 缓存启动，并保留版本
+更高的本地 =shard-topology.json=。新节点缺少记录或有效缓存时启动失败。
+缓存不能替代 =tasks= 中的权威拓扑；中心故障不影响已经运行的业务数据组。
+冷启动保留原身份、Raft 多数派的数据目录及监听地址，不会从元数据重建丢失的业务行。
+=node-role= 标记阻止中心节点和数据节点误用对方的数据库目录。
+
 *** GPUI RocksDB 数据浏览器
 
 使用同级目录的桌面工具，通过节点 HTTP 服务查看 RocksDB 数据：

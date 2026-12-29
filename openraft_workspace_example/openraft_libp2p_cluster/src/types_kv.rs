@@ -139,6 +139,10 @@ pub enum Request {
     expected_version: u64,
     data: String,
   },
+  MetadataUpdate {
+    cluster_id: String,
+    update: crate::metadata::MetadataUpdate,
+  },
   #[serde(untagged)]
   Task(TaskRequest),
 }
@@ -332,6 +336,9 @@ impl fmt::Display for Request {
         )
       }
       Request::Task(task) => fmt::Display::fmt(task, f),
+      Request::MetadataUpdate { cluster_id, .. } => {
+        write!(f, "MetadataUpdate {{ cluster_id: {cluster_id} }}")
+      }
     }
   }
 }

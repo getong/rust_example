@@ -1449,6 +1449,24 @@ fn apply_kv_write_request_inner(
       );
       Ok(types_kv::Response::new(next_version.to_string()))
     }
+    Request::MetadataUpdate { cluster_id, update } => {
+      let key = crate::metadata::record_key(&cluster_id);
+      let previous = read_sm_value(db, cf_data, overlay, &key)?;
+      let Ok(record) = crate::metadata::next_record(&cluster_id, previous.as_deref(), update)
+      else {
+        return Ok(types_kv::Response::none());
+      };
+      let encoded = sonic_rs::to_string(&record).map_err(io::Error::other)?;
+      record_kv_write(
+        batch,
+        cf_data,
+        overlay,
+        data_changes,
+        key,
+        Some(encoded.clone()),
+      );
+      Ok(types_kv::Response::new(encoded))
+    }
     Request::Task(_) => Err(io::Error::other("task command must go through task branch")),
   }
 }

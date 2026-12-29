@@ -19,6 +19,10 @@ path = "src/bin/status.rs"
 name = "olpc-task"
 path = "src/bin/task_client.rs"
 
+[[bin]]
+name = "olpc-meta"
+path = "src/bin/meta.rs"
+
 [features]
 default = ["p1-compat"]
 # Runtime adaptation of WAT text and preview1 (wasm32-wasip1) core modules

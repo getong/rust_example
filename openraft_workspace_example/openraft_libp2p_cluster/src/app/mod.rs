@@ -286,6 +286,14 @@ pub struct Opt {
   )]
   pub shard_layout: Option<PathBuf>,
 
+  /// Metadata cluster HTTP endpoints; repeat for failover.
+  #[arg(long = "metadata-node", requires = "metadata_cluster")]
+  pub metadata_nodes: Vec<String>,
+
+  /// Logical data cluster name registered in the metadata cluster.
+  #[arg(long, requires = "metadata_nodes")]
+  pub metadata_cluster: Option<String>,
+
   /// Key count threshold above which a shard is automatically split (0 disables auto-split).
   #[arg(long, default_value_t = 100_000)]
   pub shard_split_keys: u64,
@@ -775,8 +783,25 @@ fn register_wasm_kv_reader(registry: &crate::GroupRegistry) {
   }));
 }
 
-pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
+pub async fn run(opt: Opt) -> anyhow::Result<()> {
+  run_node(opt, false).await
+}
+
+pub(crate) async fn run_node(mut opt: Opt, metadata_only: bool) -> anyhow::Result<()> {
   load_env_file();
+  if metadata_only {
+    anyhow::ensure!(
+      opt.shard_layout.is_none() && opt.metadata_nodes.is_empty(),
+      "olpc-meta does not accept --shard-layout or --metadata-node"
+    );
+    opt.disable_sqlite_cache = true;
+  }
+  let role_db = opt.db.clone();
+  tokio::task::spawn_blocking(move || crate::metadata::check_node_role(&role_db, metadata_only))
+    .await??;
+  if !metadata_only {
+    crate::metadata::prepare_data_node(&mut opt).await?;
+  }
   let layout = opt
     .shard_layout
     .as_deref()
@@ -828,14 +853,44 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
     build_libp2p_handles(timeout, identity.local_peer_id.clone());
   libp2p.network = libp2p.network.with_discovery_store(&opt.db).await?;
 
-  let group_ids = layout
-    .as_ref()
-    .map_or_else(groups::all, |layout| match &cached_topology {
+  let group_ids = layout.as_ref().map_or_else(
+    || {
+      if metadata_only {
+        vec![crate::metadata::GROUP_ID.to_string()]
+      } else {
+        groups::all()
+      }
+    },
+    |layout| match &cached_topology {
       Some(topology) => topology.local_group_specs(&opt.id).into_keys().collect(),
       None => layout.local_groups(&opt.id),
-    });
+    },
+  );
+  anyhow::ensure!(
+    metadata_only
+      || !group_ids
+        .iter()
+        .any(|group_id| group_id == crate::metadata::GROUP_ID),
+    "metadata is a reserved group id; use olpc-meta to host it"
+  );
   let advertise_addr = local_advertise_addr(&opt)?;
   let mut configured_nodes = configured_nodes(&opt)?;
+  let recovered_metadata_membership = if metadata_only && opt.bootstrap_nodes.is_empty() {
+    let membership_db = opt.db.clone();
+    tokio::task::spawn_blocking(move || {
+      crate::store::read_persisted_membership_for_group(&membership_db, crate::metadata::GROUP_ID)
+    })
+    .await??
+  } else {
+    None
+  };
+  if let Some(membership) = &recovered_metadata_membership {
+    for (node_id, node) in membership.membership().nodes() {
+      if !configured_nodes.iter().any(|(id, _, _)| id == node_id) {
+        configured_nodes.push((node_id.clone(), node.addr.clone(), false));
+      }
+    }
+  }
   if let Some(layout) = &layout {
     for (node_id, node) in layout.nodes() {
       if let Some((_, addr, _)) = configured_nodes.iter().find(|(id, _, _)| id == &node_id) {
@@ -853,7 +908,10 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
     .iter()
     .map(|node| parse_node_kv(node))
     .collect::<anyhow::Result<Vec<_>>>()?;
-  if configured_bootstrap_nodes.is_empty() && layout.is_none() {
+  if configured_bootstrap_nodes.is_empty()
+    && layout.is_none()
+    && recovered_metadata_membership.is_none()
+  {
     return Err(anyhow!(
       "--bootstrap-node is required; set it to the bootstrap node's <id>=<multiaddr>"
     ));
@@ -944,6 +1002,14 @@ pub async fn run(mut opt: Opt) -> anyhow::Result<()> {
   .await?;
   if registry.layout().is_some() {
     tokio::spawn(crate::sharding::controller::run_shard_supervisor(
+      opt.clone(),
+      registry.clone(),
+      libp2p.network.clone(),
+      signal_shutdown.shutdown_rx(),
+    ));
+  }
+  if !opt.metadata_nodes.is_empty() {
+    tokio::spawn(crate::metadata::run_publisher(
       opt.clone(),
       registry.clone(),
       libp2p.network.clone(),

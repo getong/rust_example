@@ -32,6 +32,7 @@ pub mod cluster;
 pub mod graph;
 pub mod kv;
 pub mod membership;
+pub mod metadata;
 pub mod shards;
 pub mod task;
 
@@ -141,6 +142,11 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
   let sharded = state.registry.layout().is_some();
   let app = Router::new()
+    .route("/metadata", get(metadata::list))
+    .route(
+      "/metadata/{cluster_id}",
+      get(metadata::get).post(metadata::update),
+    )
     .route("/cluster", get(cluster::cluster_info))
     .route("/rocksdb/entries", get(browser::entries))
     .route("/openraft/nodes", get(cluster::openraft_nodes))
