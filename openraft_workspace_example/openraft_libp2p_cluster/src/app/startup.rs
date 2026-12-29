@@ -335,6 +335,8 @@ pub(crate) fn build_swarm(
       },
     )
     .context("build websocket transport")?
+    .with_dns()
+    .context("build DNS transport")?
     .with_behaviour(|key| {
       // Raise the stream cap above the RPC guards' concurrency budget and
       // stretch the substream timeout to cover snapshot transfers; see the

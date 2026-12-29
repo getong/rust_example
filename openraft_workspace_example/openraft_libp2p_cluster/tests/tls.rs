@@ -61,7 +61,10 @@ impl Node {
   }
 
   fn address(&self) -> String {
-    format!("{}/p2p/{}", self.listen(), self.id)
+    let address = self
+      .listen()
+      .replacen("/ip4/127.0.0.1", "/dns4/localhost", 1);
+    format!("{address}/p2p/{}", self.id)
   }
 
   fn url(&self, path: &str) -> String {

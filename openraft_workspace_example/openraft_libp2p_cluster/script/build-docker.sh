@@ -46,10 +46,16 @@ echo "Building ${IMAGE}:${TAG} (context: $ROOT_DIR, cargo -j${CARGO_JOBS})"
 docker build \
 	-f "$ROOT_DIR/Dockerfile" \
 	--build-arg CARGO_JOBS="$CARGO_JOBS" \
+	--build-arg BUILDER_IMAGE="${BUILDER_IMAGE:-rust:1-trixie}" \
+	--build-arg RUNTIME_IMAGE="${RUNTIME_IMAGE:-debian:trixie-slim}" \
+	--build-arg CARGO_REGISTRY_MIRROR="${CARGO_REGISTRY_MIRROR:-}" \
+	--build-arg CARGO_OFFLINE="${CARGO_OFFLINE:-false}" \
+	--build-arg RUN_TLS_TESTS="${RUN_TLS_TESTS:-false}" \
 	--build-context cargo-registry-index="$CARGO_HOME_DIR/registry/index" \
 	--build-context cargo-registry-cache="$CARGO_HOME_DIR/registry/cache" \
 	--build-context cargo-git-db="$CARGO_HOME_DIR/git/db" \
 	--build-context cargo-lock="$LOCK_CTX" \
+	--build-context workspace-utils="$ROOT_DIR/../utils" \
 	-t "${IMAGE}:${TAG}" \
 	"$ROOT_DIR"
 

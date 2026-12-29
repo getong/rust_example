@@ -94,6 +94,8 @@ async fn main() -> anyhow::Result<()> {
       },
     )
     .context("build websocket transport")?
+    .with_dns()
+    .context("build DNS transport")?
     .with_behaviour(|key| {
       let cfg = request_response::Config::default();
       let peer_id = libp2p::PeerId::from(key.public());

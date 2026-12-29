@@ -669,13 +669,22 @@ Notes:
 ** docker (100 节点集群)
 
 镜像构建（163 apt 源加速；`~/.cargo` 与 workspace =Cargo.lock= 作为 build
-context 传入，cargo 全程离线；编译产物缓存在 BuildKit cache mount 里）：
+context 传入，优先复用依赖缓存；编译产物缓存在 BuildKit cache mount 里）：
 
 #+begin_src shell
 ./script/build-docker.sh                       # -> openraft-libp2p-cluster:0.1
 CARGO_JOBS=8 ./script/build-docker.sh          # VM 内存充足时提高编译并行度
 IMAGE=myrepo/olpc TAG=v1 PUSH=1 ./script/build-docker.sh   # 构建并推送
+
+# 可复用本地基础镜像；两个阶段使用相同 Debian 版本
+BUILDER_IMAGE=rust:1-slim-bookworm RUNTIME_IMAGE=debian:bookworm-slim \
+  CARGO_REGISTRY_MIRROR=sparse+https://rsproxy.cn/index/ CARGO_OFFLINE=true \
+  CARGO_JOBS=8 RUN_TLS_TESTS=true ./script/build-docker.sh
 #+end_src
+
+=CARGO_OFFLINE=true= 要求主机缓存已包含全部依赖，镜像源设置应与主机缓存一致。
+=RUN_TLS_TESTS=true= 在构建中额外运行 DNS 地址上的 TCP/WebSocket TLS 复制、
+故障切换和客户端集成测试。
 
 运行 / 停止本机 docker 集群（bridge 网络内 /dns4/olpc-node-<i>/tcp/4001/ws
 明文 websocket，无需 wss 证书；node1 的 HTTP 发布在 127.0.0.1:3001）：
@@ -692,6 +701,81 @@ docker logs -f olpc-node-1                   # 看单个节点日志
 docker rm -f olpc-node-7                     # 杀一个节点做 crash 演练
 
 ./script/stop-docker-nodes.sh        # 停止并清理容器/数据卷/网络
+#+end_src
+
+** kubernetes（中心集群 + 业务集群）
+
+按照 =todo.org= 的中心元数据架构，新增独立清单 =k8s/metadata-business.yaml=，
+通过 =script/k8s-run-clusters.sh= 准备身份 Secret、布局和启动 ConfigMap 后部署。
+默认使用独立命名空间 =olpc-clusters=，包含：
+
+- =olpc-meta=：3 个 =olpc-meta= 中心节点，仅保存 metadata Raft group。
+- =olpc-data=：3 个业务节点，=tasks/users/orders/products= 各有 3 个副本，
+  tasks leader 自动将已提交的布局、拓扑及调度参数上报中心。
+- 每个节点有独立 PVC；中心每个 2Gi，业务每个 5Gi，使用集群默认 StorageClass。
+- 身份 Secret 首次生成后重复使用；每个 Pod 只挂载自身私钥，TLS 身份包保存在 PVC。
+  节点间 TCP 使用双向 libp2p TLS，并要求 =X25519MLKEM768=，不回退 Noise。
+- 无头 Service 发布固定 Pod DNS；并行启动副本；两个 PDB 分别要求至少 2 个 Pod 可用。
+  探针检查 HTTP 服务是否启动，Raft 多数派和业务读写由检查脚本验证。
+
+#+begin_src shell
+# 先在 Docker Desktop 中启用 Kubernetes，确认当前 context 是本地测试集群
+kubectl config current-context
+bash ./script/k8s-run-clusters.sh
+
+# 已构建镜像时；也支持 NS、IMAGE、TAG、STATE_DIR、TIMEOUT、METADATA_CLUSTER
+SKIP_BUILD=1 bash ./script/k8s-run-clusters.sh
+LOAD_MODE=kind KIND_CLUSTER=dev bash ./script/k8s-run-clusters.sh
+# 远程集群先推送镜像；本机仍需 Docker 运行身份生成工具
+LOAD_MODE=none IMAGE=myrepo/olpc TAG=v1 bash ./script/k8s-run-clusters.sh
+
+kubectl -n olpc-clusters get pods,pvc,pdb
+python3 ./script/k8s-check-clusters.py
+kubectl -n olpc-clusters port-forward svc/olpc-api 3000:3000
+#+end_src
+
+检查脚本等待中心三副本、元数据注册、四个集合各三副本就绪，再写入唯一测试 key，
+从三个业务节点分别读取验证。脚本自动启动仅监听回环地址的 =kubectl proxy=，
+退出时关闭代理。=--namespace= 和 =--cluster= 与部署参数保持一致。
+HTTP API 保持集群内部访问，通过上述 port-forward 后可执行：
+
+#+begin_src shell
+curl -X POST http://127.0.0.1:3000/write -H 'content-type: application/json' \
+  -d '{"group_id":"users","key":"k8s-persistence","value":"survives-restart"}'
+curl -X POST http://127.0.0.1:3000/read -H 'content-type: application/json' \
+  -d '{"group_id":"users","key":"k8s-persistence"}'
+
+# 在另一个终端执行；随后重开 port-forward 并再次读取同一 key
+python3 ./script/k8s-check-clusters.py --key k8s-persistence --value survives-restart
+kubectl -n olpc-clusters rollout restart statefulset/olpc-meta statefulset/olpc-data
+kubectl -n olpc-clusters rollout status statefulset/olpc-meta --timeout=600s
+kubectl -n olpc-clusters rollout status statefulset/olpc-data --timeout=600s
+python3 ./script/k8s-check-clusters.py --read-only --key k8s-persistence --value survives-restart
+
+open http://127.0.0.1:3000/graph
+kubectl -n olpc-clusters logs olpc-meta-0
+kubectl -n olpc-clusters logs olpc-data-0
+#+end_src
+
+本地 Docker Desktop 的实际部署、Leader 故障切换和全部停机恢复结果见
+=k8s/VERIFICATION.org=。
+
+首次业务启动使用生成的布局注册中心，生成有效本地元数据缓存后，后续启动从中心
+读取布局；中心不可达时使用本机持久化缓存。重复部署保留 Secret、身份和 PVC，
+发现已有 PVC 却缺少身份 Secret 时拒绝生成新身份，需恢复原 Secret。
+本机生成的私钥备份默认保存在 =/tmp/olpc-k8s-clusters/<namespace>/keys=，
+可用 =STATE_DIR= 指向持久、安全的备份目录。不要提交私钥文件。
+
+该布局固定为 3 个中心节点、3 个业务节点；直接增加 StatefulSet 副本数还需要准备
+新身份与节点配置。默认存储适合 Docker Desktop 功能验证；正式环境需按故障域配置
+副本调度和持久存储，并备份身份与数据。更新同一镜像标签后，需手动滚动重启。
+暂停演示可将两个 StatefulSet 缩为 0，恢复时重新运行部署脚本；删除命名空间会同时
+删除 Secret 和 PVC，属于完整数据清理：
+
+#+begin_src shell
+kubectl -n olpc-clusters scale statefulset/olpc-meta statefulset/olpc-data --replicas=0
+# 仅在确认无需保留数据时执行
+kubectl delete namespace olpc-clusters
 #+end_src
 
 ** kubernetes (100 节点集群)

@@ -1,0 +1,32 @@
+#+title: Docker Desktop Kubernetes 验证记录
+
+* 环境与状态
+- 验证日期：2026-12-29；kubectl context：docker-desktop。
+- Kubernetes v1.37.0，ARM64；命名空间 olpc-clusters。
+- 镜像 openraft-libp2p-cluster:0.1；6 个 Pod 均 Running、Ready，恢复后容器重启计数均为 0。
+- 中心 StatefulSet 3 副本、业务 StatefulSet 3 副本；6 个 PVC Bound（中心各 2Gi，业务各 5Gi）。
+- 两个 PDB 均 currentHealthy=3、desiredHealthy=2、disruptionsAllowed=1。
+
+* 实际检查结果
+- 中心 metadata 组：3 个 voter，shop 元数据已提交，version=1。
+- tasks/users/orders/products：每组 3 个 voter，分别写入并从全部 3 个业务节点读取成功。
+- 暂停中心 Leader olpc-meta-0：另外两个节点选出新 Leader；元数据读取及四个业务集合读写成功，随后恢复原节点。
+- 暂停 users Leader olpc-data-2：存活节点选出新 Leader；在两个存活业务节点上验证四个集合读写，随后恢复原节点。
+- 上述故障检查端到端耗时分别为 14.27 秒、14.16 秒，包含选举等待及读写检查，不代表单独的选举耗时。
+- 两个 StatefulSet 同时缩容到 0，确认全部 6 个 Pod 删除后恢复到 3+3；6 个 PeerId 与 PVC UID 保持不变。
+- 恢复后使用只读检查，从三个业务节点的四个集合读取停机前数据，未重新写入测试值。
+- /groups、/graph、/graph.svg 均返回 HTTP 200；SVG 成功通过 XML 解析。
+- Docker 构建中 DNS TCP/WebSocket TLS 复制、故障切换及客户端集成测试通过：1 passed，0 failed。
+
+* 复查命令
+#+begin_src shell
+kubectl -n olpc-clusters get pods,pvc,pdb
+python3 script/k8s-check-clusters.py
+python3 script/k8s-check-clusters.py --read-only \
+  --key k8s-persistence:20261229 --value verified-before-full-restart
+kubectl -n olpc-clusters port-forward svc/olpc-api 3000:3000
+open http://127.0.0.1:3000/graph
+#+end_src
+
+这些结果覆盖本地功能、单进程失联和应用整体停机恢复；未覆盖 Docker Desktop 虚拟机
+或存储故障。Pod 分布在同一台主机内的 Kubernetes 节点上。

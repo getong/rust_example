@@ -1,0 +1,245 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: olpc-meta
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: olpc-meta
+  ports:
+    - name: p2p
+      port: 4001
+      targetPort: p2p
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: olpc-data
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: olpc-data
+  ports:
+    - name: p2p
+      port: 4001
+      targetPort: p2p
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: olpc-api
+spec:
+  selector:
+    app: olpc-data
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: olpc-meta
+spec:
+  serviceName: olpc-meta
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: olpc-meta
+  template:
+    metadata:
+      labels:
+        app: olpc-meta
+    spec:
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      containers:
+        - name: node
+          image: openraft-libp2p-cluster:0.1
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/config/entrypoint.sh"]
+          envFrom:
+            - configMapRef:
+                name: olpc-clusters-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_ROLE
+              value: metadata
+            - name: HEADLESS_SERVICE
+              value: olpc-meta
+          ports:
+            - name: p2p
+              containerPort: 4001
+            - name: http
+              containerPort: 3000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: identity
+              mountPath: /bootstrap/node.key
+              subPathExpr: $(POD_NAME).key
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /groups
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /groups
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: olpc-clusters-config
+        - name: identity
+          secret:
+            secretName: olpc-meta-keys
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: olpc-data
+spec:
+  serviceName: olpc-data
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: olpc-data
+  template:
+    metadata:
+      labels:
+        app: olpc-data
+    spec:
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      containers:
+        - name: node
+          image: openraft-libp2p-cluster:0.1
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/config/entrypoint.sh"]
+          envFrom:
+            - configMapRef:
+                name: olpc-clusters-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_ROLE
+              value: data
+            - name: HEADLESS_SERVICE
+              value: olpc-data
+          ports:
+            - name: p2p
+              containerPort: 4001
+            - name: http
+              containerPort: 3000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: identity
+              mountPath: /bootstrap/node.key
+              subPathExpr: $(POD_NAME).key
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /groups
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /groups
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+      volumes:
+        - name: config
+          configMap:
+            name: olpc-clusters-config
+        - name: identity
+          secret:
+            secretName: olpc-data-keys
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: olpc-meta
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: olpc-meta
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: olpc-data
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: olpc-data
