@@ -27,7 +27,8 @@ RUN set -eux; \
 
 # clang/libclang: rocksdb bindgen; protobuf-compiler: prost-build (build.rs);
 # cmake: transitive C deps.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3 \
+    && apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
         clang libclang-dev cmake pkg-config protobuf-compiler g++ make \
     && rm -rf /var/lib/apt/lists/*
 
@@ -111,6 +112,9 @@ COPY --from=builder /usr/share/ca-certificates /usr/share/ca-certificates
 # out to `dot` to render the cluster graph SVG. The copied CA bundle permits
 # HTTPS access to the package mirror.
 RUN set -eux; \
+    mkdir -p /usr/lib/ssl; \
+    ln -sfn /etc/ssl/certs/ca-certificates.crt /usr/lib/ssl/cert.pem; \
+    ln -sfn /etc/ssl/certs /usr/lib/ssl/certs; \
     for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
         [ -f "$f" ] || continue; \
         sed -i \
@@ -120,7 +124,7 @@ RUN set -eux; \
             -e 's|http://security.debian.org|https://mirrors.163.com/debian-security|g' \
             "$f"; \
     done; \
-    apt-get update -o Acquire::Retries=3; \
+    apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3; \
     apt-get install -y --no-install-recommends -o Acquire::Retries=3 graphviz; \
     rm -rf /var/lib/apt/lists/*
 

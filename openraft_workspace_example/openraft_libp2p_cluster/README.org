@@ -800,13 +800,23 @@ context 传入，优先复用依赖缓存；编译产物缓存在 BuildKit cache
 CARGO_JOBS=8 ./script/build-docker.sh          # VM 内存充足时提高编译并行度
 IMAGE=myrepo/olpc TAG=v1 PUSH=1 ./script/build-docker.sh   # 构建并推送
 
-# 可复用本地基础镜像；两个阶段使用相同 Debian 版本
-BUILDER_IMAGE=rust:1-slim-bookworm RUNTIME_IMAGE=debian:bookworm-slim \
+# 可复用本地基础镜像；两个阶段均使用 Debian trixie
+BUILDER_IMAGE=rust:1-trixie RUNTIME_IMAGE=debian:trixie-slim \
   CARGO_REGISTRY_MIRROR=sparse+https://rsproxy.cn/index/ CARGO_OFFLINE=true \
   CARGO_JOBS=8 RUN_TLS_TESTS=true ./script/build-docker.sh
 #+end_src
 
-=CARGO_OFFLINE=true= 要求主机缓存已包含全部依赖，镜像源设置应与主机缓存一致。
+构建阶段默认使用 =rust:1-trixie=，运行阶段默认使用 =debian:trixie-slim=，
+优先复用各自的本地缓存。可通过 =BUILDER_IMAGE= 和 =RUNTIME_IMAGE= 指定
+镜像仓库中的 Debian trixie 镜像；未指定的阶段仍使用默认值。
+缺失的基础镜像会在构建前单独拉取，最多尝试 3 次，失败则停止并报告镜像名称。
+构建使用 =--pull=false= 复用已准备的镜像；需要更新基础镜像时先执行 =docker pull=。
+
+=CARGO_OFFLINE=true= 只控制 Cargo，要求主机缓存已包含全部依赖，镜像源设置应与主机缓存一致；
+apt 安装仍需访问软件源。
+运行镜像从构建阶段复制 CA 证书，并补齐 OpenSSL 默认的证书路径，供 apt 通过
+HTTPS 访问软件源。两个阶段的 apt 索引更新均启用严格错误检查，下载失败时立即停止，
+避免继续安装后才报“找不到软件包”。
 =RUN_TLS_TESTS=true= 在构建中额外运行 DNS 地址上的 TCP/WebSocket TLS 复制、
 故障切换和客户端集成测试。
 

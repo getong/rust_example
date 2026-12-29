@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the openraft_libp2p_cluster docker image.
 #
-#   ./script/build-docker.sh                 # openraft-libp2p-cluster:latest
+#   ./script/build-docker.sh                 # openraft-libp2p-cluster:0.1
 #   IMAGE=myrepo/olpc TAG=v1 ./script/build-docker.sh
 #   PUSH=1 IMAGE=myrepo/olpc ./script/build-docker.sh   # also docker push
 #
@@ -16,6 +16,36 @@ TAG="${TAG:-0.1}"
 # Compile parallelism inside the builder; bounded so the build stays within
 # the Docker Desktop VM's memory (see the CARGO_JOBS comment in Dockerfile).
 CARGO_JOBS="${CARGO_JOBS:-4}"
+
+BUILDER_IMAGE="${BUILDER_IMAGE:-rust:1-trixie}"
+RUNTIME_IMAGE="${RUNTIME_IMAGE:-debian:trixie-slim}"
+
+ensure_base_image() {
+	local image="$1"
+	local attempt
+	if docker image inspect "$image" >/dev/null 2>&1; then
+		echo "Using cached base image: $image"
+		return 0
+	fi
+	for attempt in 1 2 3; do
+		echo "Pulling base image: $image (attempt $attempt/3)"
+		if docker pull "$image"; then
+			return 0
+		fi
+		if [[ "$attempt" -lt 3 ]]; then
+			sleep "$((attempt * 2))"
+		fi
+	done
+	echo "Error: could not pull base image $image; build aborted." >&2
+	echo "Check Docker registry connectivity, or set BUILDER_IMAGE and RUNTIME_IMAGE to accessible Debian trixie images." >&2
+	return 1
+}
+
+echo "Base images: builder=$BUILDER_IMAGE runtime=$RUNTIME_IMAGE"
+ensure_base_image "$BUILDER_IMAGE"
+if [[ "$RUNTIME_IMAGE" != "$BUILDER_IMAGE" ]]; then
+	ensure_base_image "$RUNTIME_IMAGE"
+fi
 
 # Host cargo cache handed to the build as named contexts: the Dockerfile seeds
 # its cache mounts from these, so crates.io packages and git deps (the
@@ -44,10 +74,11 @@ export DOCKER_BUILDKIT=1
 
 echo "Building ${IMAGE}:${TAG} (context: $ROOT_DIR, cargo -j${CARGO_JOBS})"
 docker build \
+	--pull=false \
 	-f "$ROOT_DIR/Dockerfile" \
 	--build-arg CARGO_JOBS="$CARGO_JOBS" \
-	--build-arg BUILDER_IMAGE="${BUILDER_IMAGE:-rust:1-trixie}" \
-	--build-arg RUNTIME_IMAGE="${RUNTIME_IMAGE:-debian:trixie-slim}" \
+	--build-arg BUILDER_IMAGE="$BUILDER_IMAGE" \
+	--build-arg RUNTIME_IMAGE="$RUNTIME_IMAGE" \
 	--build-arg CARGO_REGISTRY_MIRROR="${CARGO_REGISTRY_MIRROR:-}" \
 	--build-arg CARGO_OFFLINE="${CARGO_OFFLINE:-false}" \
 	--build-arg RUN_TLS_TESTS="${RUN_TLS_TESTS:-false}" \
