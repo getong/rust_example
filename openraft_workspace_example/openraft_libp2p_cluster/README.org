@@ -4,6 +4,92 @@
 
 ** usage
 
+*** 并发批量 CRUD 与保留测试数据
+
+=script/bulk_crud.py= 只使用 Python 标准库，先获取已提交的范围拓扑，再为每个
+业务物理分片生成独立 UUID 前缀的键。通过逻辑集合 API 写入，覆盖实际的分片路由
+和跨节点转发；每条记录依次执行创建、读取、更新、读取，每十条删除一条并检查
+不存在，最后再次逐条验证所有保留和删除的记录。默认不向 tasks 控制组填充数据。
+
+#+begin_src shell
+# 只查看拓扑与写入计划，不修改数据
+python3 -B script/bulk_crud.py --namespace olpc-clusters --dry-run
+
+# 默认六个业务分片：24 路并发，创建 30000 条，删除 3000 条，保留 27000 条
+python3 -B script/bulk_crud.py --namespace olpc-clusters \
+  --rows-per-shard 5000 --concurrency 24 --report /tmp/olpc-bulk-report.json
+
+# 直接访问本机集群，可重复传入 --node，轮流访问不同节点
+python3 -B script/bulk_crud.py \
+  --node http://127.0.0.1:3001 --node http://127.0.0.1:3002 \
+  --collections users orders products --rows-per-shard 10000 --concurrency 32
+
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+#+end_src
+
+默认 =--delete-every 10=，可通过 =--payload-bytes=、=--timeout= 和 =--retries=
+调整数据大小、请求超时和有限重试。工作线程数量固定，不为每条数据创建一个线程
+或 Future。暂时故障会切换节点重试；删除结果不确定时，通过读取确认已经不存在。
+失败时返回非零退出码，报告标记 failed，其中 created/deleted/retained 是原计划数量，
+已写入的数据保留以便排查。只有 verified 才表示所有计划记录通过了最终验证。
+再次运行使用新的前缀，不会覆盖或清理前一轮数据；应按实际磁盘容量选择数量。
+
+*** GPUI 分片数据浏览器
+
+=olpc-view= 是当前 =openraft_libp2p_cluster= 包中的二进制，入口为
+=src/bin/view.rs=，客户端和元数据界面位于 =src/bin/view/=，参考相邻 GPUI
+工作区的 GPUI 0.3 启动方式，窗口使用 macOS 原生后端。通过 =--features gui= 启用桌面
+依赖，默认服务端构建不启用该 feature；不再使用独立的 =gui/= Cargo 项目。
+直接依赖 =gpui_platform_macos=，避免通用平台包的 Web 渲染器与 libp2p 固定的
+=wasm-bindgen= 依赖冲突。其他平台可使用 =--check= 执行 HTTP 数据检查。
+左侧列出所有集合、物理 group、范围边界及可访问副本数量；选中分片后，可切换
+副本、列族、上下页，刷新拓扑和数据，点击记录查看并复制值预览。
+侧栏顶部固定“中心元数据 · meta 表”入口，展示各业务集群的元数据版本、拓扑版本、集合注册布局、
+当前物理分片及范围、副本、迁移状态、调度参数和自定义表配置；可查看、复制完整 JSON 记录。
+配置中心节点后默认打开 meta 表，点击左侧业务分片可切换回数据浏览。
+
+#+begin_src shell
+# Kubernetes：自动启动本机 kubectl proxy，连接九个业务节点和三个中心节点
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters
+
+# 不开窗口，检查七个业务物理 group 的第一页，以及中心 meta 表中的各集合
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters --check
+
+# 只连接中心集群，不要求业务节点在线
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters --metadata-only
+
+# 普通 HTTP 节点：尽量传入全部节点，使每个物理分片至少有一个可访问副本
+cargo run -p openraft_libp2p_cluster --features gui --bin olpc-view -- \
+  --node http://127.0.0.1:3001 --node http://127.0.0.1:3002 \
+  --node http://127.0.0.1:3003 \
+  --metadata-node http://127.0.0.1:3501 --metadata-node http://127.0.0.1:3502 \
+  --metadata-node http://127.0.0.1:3503
+
+# 仅查看普通 HTTP 中心集群，也可以继续传入 --check 执行命令行检查
+cargo run -p openraft_libp2p_cluster --features gui --bin olpc-view -- \
+  --metadata-node http://127.0.0.1:3501 --metadata-node http://127.0.0.1:3502
+
+# 过滤业务数据键前缀；范围右半侧生成的测试键以 mbulk: 开头
+python3 -B script/k8s-view-shards.py --prefix bulk:
+
+cargo test -p openraft_libp2p_cluster --features gui --bin olpc-view
+cargo clippy -p openraft_libp2p_cluster --features gui --bin olpc-view
+#+end_src
+
+客户端通过 =/shards/topology= 匹配节点实际持有的物理 group，再调用该节点的
+=/rocksdb/entries?group_id=...=，不会把逻辑集合的第一页重复当作多个分片展示。
+离线副本或缺少 HTTP 地址的分片明确显示不可访问，刷新拓扑可跟随拆分和迁移。
+默认查看 =sm_data=，也可查看 default/sm_meta/meta/logs；每页最多 100 条，
+游标原样传递，JSON 类型保持结构，二进制和大值显示类型及实际字节数。
+这是本机状态机的只读预览，副本可能滞后，翻页期间也不持有跨请求的一致快照。
+Kubernetes 模式通过现有 kubeconfig 的 API 代理访问。
+
+中心 meta 表通过独立 =metadata= Raft group 的 =/metadata= 接口读取，支持多个
+=--metadata-node=，遇到 follower、离线节点或无效响应时继续尝试其他中心节点。
+查询成功的空目录显示“尚无注册的业务集群”，中心不可达则显示错误；元数据与业务
+查询独立刷新。完整记录保留布局、配置和额外字段，支持超过 4096 字节的元数据，
+集合卡片同时标明初始注册副本数与当前各物理分片的副本数。
+
 *** rustls 身份生成与 libp2p TLS
 
 =olpc-tls-keygen= 生成可持久化的 libp2p 身份、公开身份公钥及绑定该身份的 TLS

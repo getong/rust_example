@@ -27,22 +27,28 @@ path = "src/bin/meta.rs"
 name = "olpc-tls-keygen"
 path = "src/bin/tls_keygen.rs"
 
+[[bin]]
+name = "olpc-view"
+path = "src/bin/view.rs"
+required-features = ["gui"]
+
 [features]
 default = ["p1-compat"]
+gui = ["dep:gpui", "dep:gpui_platform_macos"]
 # Runtime adaptation of WAT text and preview1 (wasm32-wasip1) core modules
 # into p2 components. Builds that only ever run ready-made wasm32-wasip2
 # component binaries can drop this to shed the adapter tooling
 # (docs/first-wasm-optimization-review.md §8).
 p1-compat = [
-  "dep:wasi-preview1-component-adapter-provider",
-  "dep:wat",
-  "dep:wit-component",
+    "dep:wasi-preview1-component-adapter-provider",
+    "dep:wat",
+    "dep:wit-component",
 ]
 
 [dependencies]
 anyhow = "1.0.105"
 arc-swap = "1"
-async-trait = "0.1.94"
+async-trait = "0.1.95"
 axum = { version = "0.8.9", default-features = false, features = [
   "http1",
   "query",
@@ -58,6 +64,7 @@ futures-rustls = { version = "0.26", default-features = false }
 # libp2p-swarm 0.48 pins wasm-bindgen-futures 0.4.58. futures-timer
 # 3.0.4 pulls gloo-timers 0.4, whose js-sys requirement conflicts with it.
 futures-timer = "=3.0.3"
+gpui = { version = "0.3", default-features = false, optional = true }
 graphviz-rust = "0.9.10"
 jumphash = "0.1.10"
 libp2p = { version = "0.57.1", features = [
@@ -90,7 +97,7 @@ openraft-multi = "0.10.2"
 petgraph = "0.8.3"
 prost = "0.14.6"
 rayon = "1.12.0"
-redis = { version = "1.8.5", features = [
+redis = { version = "1.8.6", features = [
   "aio",
   "tokio-comp",
   "connection-manager",
@@ -152,6 +159,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Snapshot wire-frame compression: ratio matters more than speed for
 # multi-megabyte state machine snapshots.
 zstd = "0.14"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos = { version = "0.3", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 
 [build-dependencies]
 prost-build = "0.14.6"

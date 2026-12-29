@@ -51,3 +51,49 @@ python3 -B script/k8s-check-clusters.py
 python3 -B script/k8s-check-clusters.py --read-only \
   --key k8s-deploy:20261229-1726 --value verified-before-deploy
 #+end_src
+
+* 并发 CRUD 数据填充与 GPUI 数据源验证（2026-12-29）
+- 命名空间 olpc-clusters，拓扑 version=24；使用九个业务节点的 HTTP API，24 个工作线程。
+- 六个业务物理分片：orders/orders-s6、products/products-s8、users/users-s4；每个创建 5000 条记录。
+- 每条记录均创建、读取、更新和再次读取；每十条删除一条并读取确认不存在，最后全部 30000 条再次逐条复查。
+- 成功创建 30000 条、更新 30000 条、读取 93000 次、删除 3000 条；最终保留 27000 条，每个物理分片保留 4500 条。
+- CRUD 阶段 63.4 秒，最终复查 7.2 秒，总计 70.567 秒；此次运行没有发生请求重试。这是本地功能验证，不作为生产性能基准。
+- 本轮 run_id=bbf6086974cd4269819c9b9eadc4e807，左侧范围键前缀 bulk:bbf6086974cd4269819c9b9eadc4e807:，右侧前缀 mbulk:bbf6086974cd4269819c9b9eadc4e807:。
+- GPUI 客户端 --check 枚举全部七个物理 group，每个均匹配到三个可访问副本；六个业务分片均读到 100 条第一页数据及下一页游标，tasks 读到原有 10 条数据。
+- 10 项 Python 测试和 2 项 Rust 客户端测试通过；覆盖网络重试、删除已提交但响应丢失、跨范围生成键、物理副本选择、HTTP URL 前缀和游标保真。
+- 实际启动 GPUI 窗口并检查分片列表、三副本选择、真实记录、100 条分页与长键单行显示；Clippy 全目标零警告与 rustfmt 检查通过。
+
+#+begin_src shell
+python3 -B script/bulk_crud.py --namespace olpc-clusters \
+  --rows-per-shard 5000 --concurrency 24 --report /tmp/olpc-bulk-crud-verified.json
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters --check
+#+end_src
+
+* GPUI 中心 meta 表展示（2026-12-29）
+- 查看器新增独立的中心元数据页面，从三个中心节点的 /metadata 接口读取，业务分片仍按各自本地 RocksDB 数据源浏览。
+- 联合检查读取到 shop，元数据记录 version=11、topology version=24，共四个集合和七个物理分片。
+- orders/products/users 各两个范围分片，tasks 一个分片；各集合初始注册副本数及每个当前物理分片的副本数均为三。
+- --metadata-only --check 仅传入三个中心节点即可成功查询；联合 --check 同时通过原有七个业务物理组的数据读取。
+- 实际启动 GPUI，核对中心入口固定在顶部、集群切换按钮、集合卡片、范围边界及副本标识；页面提供调度参数、自定义配置和完整记录预览/复制。
+- 7 项 Rust 测试与 12 项 Python 测试通过，Clippy 全目标零警告，格式检查通过。新增回归覆盖 follower/无效响应切换、中心不可达、空目录、超过 8192 字节及额外字段保真、完整范围分片映射和脚本中心节点参数。
+
+#+begin_src shell
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters --check
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters --metadata-only --check
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters
+#+end_src
+
+* GPUI 合并到主包（2026-12-29）
+- 原 gui/ 独立 Cargo 项目及锁文件已移除；窗口入口位于 src/bin/view.rs，客户端和元数据界面位于 src/bin/view/。
+- olpc-view 直接属于 openraft_libp2p_cluster 包，以 gui feature 启用；Cargo metadata 确认入口与 required-features，默认依赖树不含 GPUI。
+- 使用 GPUI macOS 原生后端，与 libp2p 固定的 wasm-bindgen 依赖兼容，窗口构建成功。
+- 在主包执行 7 项查看器 Rust 测试全部通过；13 项 Python 测试通过，包含 Kubernetes 脚本选择主包、启用 gui feature 的回归；Rust 格式检查和 git diff --check 通过。
+- 从主包构建并通过 Kubernetes 脚本运行 --check：七个物理组均有 3/3 可访问副本，六个业务分片各读取 100 条且可继续翻页，tasks 读取 10 条；中心 shop 记录 v11、拓扑 v24、四个集合与七个物理分片均读取成功。
+- 普通 Clippy 检查完成，查看器无告警；主包服务端库存在 31 项既有告警，严格 -D warnings 因这些告警失败，未修改无关代码。
+
+#+begin_src shell
+cargo test -p openraft_libp2p_cluster --features gui --bin olpc-view --offline
+cargo clippy -p openraft_libp2p_cluster --features gui --bin olpc-view --offline
+python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+python3 -B script/k8s-view-shards.py --namespace olpc-clusters --check
+#+end_src

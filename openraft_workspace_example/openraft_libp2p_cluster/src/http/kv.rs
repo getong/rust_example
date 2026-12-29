@@ -173,7 +173,7 @@ pub(super) async fn set_value(
 
   let request = RaftKvRequest {
     group_id: group_id.clone(),
-      local_physical: false,
+    local_physical: false,
     op: Some(KvRequestOp::Set(SetValueRequest {
       key: req.key,
       value: req.value,
@@ -232,7 +232,7 @@ pub(super) async fn update_value(
 
   let request = RaftKvRequest {
     group_id: group_id.clone(),
-      local_physical: false,
+    local_physical: false,
     op: Some(KvRequestOp::Update(ProtoUpdateValueRequest {
       key: req.key,
       value: req.value,
@@ -290,7 +290,7 @@ pub(super) async fn delete_value(
 
   let request = RaftKvRequest {
     group_id: group_id.clone(),
-      local_physical: false,
+    local_physical: false,
     op: Some(KvRequestOp::Delete(DeleteValueRequest { key: req.key })),
   };
   let (target_node_id, response) =

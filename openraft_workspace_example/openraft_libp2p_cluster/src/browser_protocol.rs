@@ -1,4 +1,4 @@
-//! HTTP response shared with the independent GPUI client via a source module.
+//! HTTP response shared by the server and GPUI viewer via a source module.
 //! Keep this module storage/runtime independent: only Serde and JSON types.
 use serde::{Deserialize, Serialize};
 
