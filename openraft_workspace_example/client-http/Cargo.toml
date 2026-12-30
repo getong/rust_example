@@ -22,8 +22,8 @@ openraft = { version = "0.10.2", features = [
   "serde",
   "type-alias",
 ] }
-reqwest = { version = "0.13.5", features = ["json"] }
+reqwest = { version = "0.13.6", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tokio = { version = "1.55.1", features = ["full"] }
 tracing = "0.1.45"

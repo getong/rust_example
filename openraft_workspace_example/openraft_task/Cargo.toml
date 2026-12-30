@@ -18,7 +18,7 @@ openraft = { version = "0.10.2", features = [
 rand = "0.10"
 rocksdb = "0.25.0"
 serde = { version = "1.0.230", features = ["derive"] }
-sonic-rs = "0.5.12"
+sonic-rs = "0.5.13"
 tokio = { version = "1.55", default-features = false, features = [
   "macros",
   "rt-multi-thread",

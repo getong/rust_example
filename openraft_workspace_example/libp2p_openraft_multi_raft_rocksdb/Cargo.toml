@@ -60,7 +60,7 @@ rand = "0.10"
 redis = { version = "1.8.6", features = ["aio", "tokio-comp", "connection-manager"] }
 rocksdb = "0.25.0"
 serde = { version = "1.0.230", features = ["derive"] }
-sonic-rs = "0.5.12"
+sonic-rs = "0.5.13"
 sqlx = { version = "0.9", default-features = false, features = [
     "chrono",
     "json",

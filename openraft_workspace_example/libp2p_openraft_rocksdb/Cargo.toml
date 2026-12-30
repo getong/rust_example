@@ -52,7 +52,7 @@ prost = "0.14.6"
 rand = "0.10"
 rocksdb = "0.25.0"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tokio = { version = "1.55", default-features = false, features = [
   "io-util",
   "macros",
