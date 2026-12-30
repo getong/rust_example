@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D source_image;
+layout(set = 0, binding = 2, rg32f) writeonly uniform image2D destination_image;
+layout(push_constant) uniform Step { uint initialize; } simulation;
+
+vec2 sampleAt(ivec2 pixel, ivec2 size) {
+    return texelFetch(source_image, (pixel + size) % size, 0).rg;
+}
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(destination_image);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    if (simulation.initialize != 0) {
+        vec2 cell = fract(uv * vec2(12, 8)) - 0.5;
+        float seed = step(length(cell), 0.16) * step(0.28, hash21(floor(uv * vec2(12, 8))));
+        float spiral = step(abs(length((uv - 0.5) * vec2(1.5, 1)) - 0.24), 0.014);
+        imageStore(destination_image, pixel, vec4(1.0 - seed * 0.5, max(seed * 0.8, spiral * 0.8), 0, 0));
+        return;
+    }
+    vec2 center = sampleAt(pixel, size);
+    vec2 laplacian = -center;
+    laplacian += 0.2 * (sampleAt(pixel + ivec2(1, 0), size) + sampleAt(pixel + ivec2(-1, 0), size)
+        + sampleAt(pixel + ivec2(0, 1), size) + sampleAt(pixel + ivec2(0, -1), size));
+    laplacian += 0.05 * (sampleAt(pixel + ivec2(1, 1), size) + sampleAt(pixel + ivec2(-1, 1), size)
+        + sampleAt(pixel + ivec2(1, -1), size) + sampleAt(pixel + ivec2(-1, -1), size));
+    float feed = 0.024 + frame.controls.y * 0.018;
+    float kill = 0.055 + uv.x * 0.007;
+    float reaction = center.x * center.y * center.y;
+    vec2 change = vec2(0.21, 0.105) * laplacian + vec2(-reaction + feed * (1.0 - center.x), reaction - (kill + feed) * center.y);
+    imageStore(destination_image, pixel, vec4(clamp(center + change, 0.0, 1.0), 0, 0));
+}

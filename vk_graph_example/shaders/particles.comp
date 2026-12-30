@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+struct Particle { vec4 position; vec4 color; };
+layout(set = 0, binding = 1, std430) writeonly buffer Particles { Particle particles[]; };
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= particles.length()) return;
+    float seed = float(index);
+    float phase = hash11(seed + 1.0);
+    float arm = floor(phase * 5.0);
+    float radius = 0.15 + pow(hash11(seed + 17.0), 0.65) * 3.5;
+    float time = frame.viewport.z;
+    float angle = radius * 1.9 + arm * PI * 0.4 + time * (0.12 + 0.25 / (radius + 0.4));
+    float spread = (hash11(seed + 31.0) - 0.5) * 0.38;
+    vec3 position = vec3(cos(angle) * radius, spread + sin(radius * 2.2 - time) * 0.24, sin(angle) * radius);
+    position.y += sin(angle * 3.0 + time * 0.5) * radius * 0.13;
+    particles[index].position = vec4(position, 0.006 + hash11(seed + 8.0) * 0.012);
+    particles[index].color = vec4(mix(vec3(0.15, 0.65, 1.9), vec3(2.5, 0.20, 0.6), radius / 3.7) * 0.22, 0.5);
+}

@@ -1,0 +1,22 @@
+[package]
+name = "vk_graph_example"
+version = "0.1.0"
+edition = "2024"
+default-run = "vk_graph_example"
+description = "An interactive Vulkan render-graph playground with eight GPU scenes"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+glam = { version = "0.32", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+vk-graph = { path = "../../../test/rust/vk-graph" }
+vk-graph-egui = { path = "../../../test/rust/vk-graph/crates/vk-graph-egui" }
+vk-graph-window = { path = "../../../test/rust/vk-graph/crates/vk-graph-window" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
