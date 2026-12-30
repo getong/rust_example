@@ -1,0 +1,8 @@
+[package]
+name = "task_supervisor_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+task-supervisor = "0.6.0"
+tokio = { version = "1.55.1", features = ["full"] }
