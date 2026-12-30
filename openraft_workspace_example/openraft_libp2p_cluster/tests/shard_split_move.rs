@@ -1325,6 +1325,86 @@ async fn online_split_preserves_concurrent_updates_deletes_and_empty_key() {
 }
 
 #[tokio::test]
+async fn auto_split_by_bytes_preserves_data_and_exposes_capacity() {
+  check_byte_auto_split(None).await;
+}
+
+#[tokio::test]
+async fn auto_split_respects_explicit_collection_limit() {
+  check_byte_auto_split(Some(2)).await;
+}
+
+async fn check_byte_auto_split(limit: Option<usize>) {
+  let mut extra = vec![
+    "--shard-split-keys".into(),
+    "0".into(),
+    "--shard-split-bytes".into(),
+    "1024".into(),
+    "--shard-migration-cooldown-ms".into(),
+    "300".into(),
+    "--disable-shard-auto-balance".into(),
+  ];
+  if let Some(limit) = limit {
+    extra.extend([
+      "--shard-max-groups-per-collection".into(),
+      limit.to_string(),
+    ]);
+  }
+  let (cluster, _, _) =
+    spawn_cluster(&[("tasks", &[0, 1, 2]), ("users", &[0, 1, 2])], &extra).await;
+  let http = client();
+  let payload = "中".repeat(100);
+  for index in 0 .. 8 {
+    write_kv(&http, &cluster[0], "users", &format!("k{index}"), &payload).await;
+  }
+  wait_topology(
+    &http,
+    &cluster,
+    "byte threshold created groups",
+    90,
+    |topology| {
+      topo_groups(topology)
+        .into_iter()
+        .filter(|group| group["collection"] == "users")
+        .count()
+        >= limit.unwrap_or(3)
+    },
+  )
+  .await;
+  wait_migrations_quiet(&http, &cluster, 120).await;
+  for index in 0 .. 8 {
+    assert_eq!(
+      read_kv(&http, &cluster[4], "users", &format!("k{index}")).await["value"],
+      payload
+    );
+  }
+  let snapshot: openraft_libp2p_cluster::kubernetes::CapacitySnapshot = http
+    .get(cluster[0].url("/shards/capacity"))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let shards: Vec<_> = snapshot
+    .groups
+    .iter()
+    .filter(|group| group.group_id != "tasks")
+    .collect();
+  assert!(shards.len() >= limit.unwrap_or(3));
+  assert_eq!(shards.iter().map(|group| group.bytes).sum::<u64>(), 8 * 302);
+  assert!(shards.iter().all(|group| group.replicas == 3));
+  if let Some(limit) = limit {
+    assert_eq!(shards.len(), limit);
+    assert!(shards.iter().any(|group| group.bytes >= 1024));
+  } else {
+    assert!(shards.iter().all(|group| group.bytes < 1024));
+  }
+}
+
+#[tokio::test]
 async fn auto_split_converges_and_preserves_data() {
   let extra = vec![
     "--shard-split-keys".to_string(),

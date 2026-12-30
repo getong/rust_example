@@ -38,6 +38,69 @@ fn update() -> MetadataUpdate {
 }
 
 #[test]
+fn shard_byte_threshold_defaults_and_survives_metadata_roundtrip() {
+  let request = update();
+  assert_eq!(request.settings.split_keys, 0);
+  assert_eq!(request.settings.split_bytes, 536_870_912);
+  let mut legacy = serde_json::to_value(&request.settings).unwrap();
+  legacy.as_object_mut().unwrap().remove("split_bytes");
+  let settings: ShardSettings = serde_json::from_value(legacy).unwrap();
+  assert_eq!(settings.split_bytes, 536_870_912);
+  let mut opt = Opt::try_parse_from([
+    "node",
+    "--id",
+    "unused",
+    "--listen",
+    "/ip4/127.0.0.1/tcp/4001",
+    "--db",
+    "unused",
+    "--shard-split-bytes",
+    "1024",
+  ])
+  .unwrap();
+  assert_eq!(opt.shard_split_bytes, 1024);
+  settings.apply(&mut opt);
+  assert_eq!(opt.shard_split_bytes, 536_870_912);
+}
+
+#[test]
+fn collection_limits_accept_unlimited_and_preserve_explicit_values() {
+  let mut request = update();
+  assert_eq!(request.settings.max_groups_per_collection, 0);
+  let mut record = None;
+  for limit in [0, 64, 1024, 0] {
+    request.settings.max_groups_per_collection = limit;
+    request.expected_version = record
+      .as_ref()
+      .map_or(0, |record: &MetadataRecord| record.version);
+    request.validate("shop").unwrap();
+    let previous = record
+      .as_ref()
+      .map(|record| sonic_rs::to_string(record).unwrap());
+    let saved = next_record("shop", previous.as_deref(), request.clone()).unwrap();
+    let encoded = sonic_rs::to_string(&saved).unwrap();
+    let decoded: MetadataRecord = sonic_rs::from_str(&encoded).unwrap();
+    assert_eq!(decoded.settings.max_groups_per_collection, limit);
+    let mut opt = Opt::try_parse_from([
+      "node",
+      "--id",
+      "unused",
+      "--listen",
+      "/ip4/127.0.0.1/tcp/4001",
+      "--db",
+      "unused",
+      "--shard-max-groups-per-collection",
+      "2048",
+    ])
+    .unwrap();
+    assert_eq!(opt.shard_max_groups_per_collection, 2048);
+    decoded.settings.apply(&mut opt);
+    assert_eq!(opt.shard_max_groups_per_collection, limit);
+    record = Some(saved);
+  }
+}
+
+#[test]
 fn metadata_cas_rejects_stale_writers_and_topology_regressions() {
   let initial = update();
   let mut record = next_record("shop", None, initial.clone()).unwrap();

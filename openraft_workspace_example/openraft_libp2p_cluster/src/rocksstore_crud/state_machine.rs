@@ -425,6 +425,91 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn shard_size_stats_track_utf8_updates_deletes_and_weighted_split() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_logs, mut sm) = rocksstore_crud::new::<TypeConfig, _>(temp.path())
+      .await
+      .unwrap();
+    apply_reqs(
+      &mut sm,
+      1,
+      vec![
+        types_kv::Request::Set {
+          key: "".into(),
+          value: "x".repeat(100),
+        },
+        types_kv::Request::Set {
+          key: "b".into(),
+          value: "中".into(),
+        },
+        types_kv::Request::Set {
+          key: "c".into(),
+          value: "1".into(),
+        },
+        types_kv::Request::Set {
+          key: "d".into(),
+          value: "2".into(),
+        },
+        types_kv::Request::Set {
+          key: "\0internal".into(),
+          value: "x".repeat(1000),
+        },
+      ],
+    )
+    .await;
+    let disk = crate::store::KvData::open(sm.db(), temp.path()).unwrap();
+    let memory = disk.clone().with_memory_kvs(sm.data.clone());
+    for reader in [&disk, &memory] {
+      assert_eq!(
+        reader
+          .user_range_size_stats(&None, &None, true)
+          .await
+          .unwrap(),
+        (4, 108, Some("b".into()))
+      );
+      assert_eq!(
+        reader.user_range_stats(&None, &None).await.unwrap(),
+        (4, Some("c".into()))
+      );
+      assert_eq!(
+        reader
+          .user_range_size_stats(&Some("b".into()), &Some("d".into()), true)
+          .await
+          .unwrap(),
+        (2, 6, Some("c".into()))
+      );
+    }
+    apply_reqs(
+      &mut sm,
+      6,
+      vec![
+        types_kv::Request::Delete { key: "".into() },
+        types_kv::Request::Set {
+          key: "b".into(),
+          value: "".into(),
+        },
+      ],
+    )
+    .await;
+    for reader in [&disk, &memory] {
+      assert_eq!(
+        reader
+          .user_range_size_stats(&None, &None, true)
+          .await
+          .unwrap(),
+        (3, 5, Some("d".into()))
+      );
+      assert_eq!(
+        reader
+          .user_range_size_stats(&Some("d".into()), &None, true)
+          .await
+          .unwrap(),
+        (1, 2, None)
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn range_migration_tracks_live_writes_and_deletes_across_restart() {
     use types_kv::{KvPair, MigrationEntry, RangeFence, Request};
 

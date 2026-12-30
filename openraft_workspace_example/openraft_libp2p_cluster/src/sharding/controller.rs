@@ -375,7 +375,7 @@ async fn run_tasks_leader_shard_work(
         .get(&group_id)
         .ok_or("split source no longer exists")?
         .collection;
-      if cur.groups_for_collection(collection).len() >= opt.shard_max_groups_per_collection {
+      if collection_limit_reached(cur, collection, opt.shard_max_groups_per_collection) {
         return Err("automatic split group limit reached".into());
       }
       build_split_migration_with_mid(cur, &group_id, mid_key.clone(), None, &candidates)
@@ -456,16 +456,20 @@ async fn propose_auto_split(
   network: &Libp2pNetworkFactory,
   topology: &ShardTopology,
 ) -> Option<(GroupId, String)> {
-  if opt.shard_split_keys == 0 || !topology.migrations.is_empty() {
+  if (opt.shard_split_keys == 0 && opt.shard_split_bytes == 0) || !topology.migrations.is_empty() {
     return None;
   }
   let mut largest = None;
-  let mut largest_count = opt.shard_split_keys;
+  let mut largest_pressure = 0u128;
   for (group_id, tg) in &topology.groups {
     if group_id == groups::TASKS || tg.collection == groups::TASKS {
       continue;
     }
-    if topology.groups_for_collection(&tg.collection).len() >= opt.shard_max_groups_per_collection {
+    if collection_limit_reached(
+      topology,
+      &tg.collection,
+      opt.shard_max_groups_per_collection,
+    ) {
       continue;
     }
     let Ok(stats) = call_group_admin::<SplitPointResponse>(
@@ -476,21 +480,43 @@ async fn propose_auto_split(
       &SplitPointRequest {
         start: tg.start.clone(),
         end: tg.end.clone(),
+        by_bytes: opt.shard_split_bytes > 0,
       },
     )
     .await
     else {
       continue;
     };
-    if stats.count <= largest_count {
+    let pressure = split_pressure(&stats, opt.shard_split_keys, opt.shard_split_bytes);
+    if pressure == 0 || pressure <= largest_pressure {
       continue;
     }
     if let Some(mid_key) = stats.split_key {
-      largest_count = stats.count;
+      largest_pressure = pressure;
       largest = Some((group_id.clone(), mid_key));
     }
   }
   largest
+}
+
+fn collection_limit_reached(topology: &ShardTopology, collection: &str, limit: usize) -> bool {
+  limit > 0
+    && topology
+      .groups
+      .values()
+      .filter(|group| group.collection == collection)
+      .take(limit)
+      .count()
+      >= limit
+}
+
+fn split_pressure(stats: &SplitPointResponse, keys: u64, bytes: u64) -> u128 {
+  [(stats.count, keys), (stats.bytes, bytes)]
+    .into_iter()
+    .filter(|(size, limit)| *limit > 0 && size >= limit)
+    .map(|(size, limit)| u128::from(size) * 1_000_000 / u128::from(limit))
+    .max()
+    .unwrap_or(0)
 }
 
 async fn propose_auto_balance(
@@ -909,4 +935,50 @@ async fn execute_move(
   })
   .await?;
   Ok(())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+  use super::*;
+
+  #[test]
+  fn collection_limits_are_optional_and_allow_more_than_64_groups() {
+    let mut topology = ShardTopology::from_layout(&crate::sharding::ShardLayout {
+      groups: BTreeMap::new(),
+    });
+    assert!(!collection_limit_reached(&topology, "users", 1));
+    for index in 0 .. 128 {
+      topology.groups.insert(
+        format!("users-{index}"),
+        TopologyGroup {
+          collection: "users".into(),
+          start: None,
+          end: None,
+          replicas: BTreeMap::new(),
+        },
+      );
+    }
+    for limit in [0, 129, 1024, usize::MAX] {
+      assert!(!collection_limit_reached(&topology, "users", limit));
+    }
+    for limit in [1, 64, 128] {
+      assert!(collection_limit_reached(&topology, "users", limit));
+    }
+    assert!(!collection_limit_reached(&topology, "orders", 1));
+  }
+
+  #[test]
+  fn split_triggers_on_byte_boundary_or_explicit_key_limit() {
+    let mut stats = SplitPointResponse {
+      count: 2,
+      bytes: 511,
+      split_key: Some("b".into()),
+    };
+    assert_eq!(split_pressure(&stats, 0, 512), 0);
+    stats.bytes = 512;
+    assert_eq!(split_pressure(&stats, 0, 512), 1_000_000);
+    assert_eq!(split_pressure(&stats, 0, 0), 0);
+    stats.bytes = 1;
+    assert_eq!(split_pressure(&stats, 2, 512), 1_000_000);
+  }
 }

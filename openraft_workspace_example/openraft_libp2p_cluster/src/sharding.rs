@@ -19,6 +19,11 @@ pub(crate) mod routing;
 pub(crate) use routing::{refresh_topology_from_remote, route_kv_request};
 
 pub const SHARD_TOPOLOGY_FILE: &str = "shard-topology.json";
+pub const DEFAULT_SHARD_SPLIT_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn default_shard_split_bytes() -> u64 {
+  DEFAULT_SHARD_SPLIT_BYTES
+}
 
 pub fn valid_group_id(group_id: &str) -> bool {
   !group_id.is_empty()

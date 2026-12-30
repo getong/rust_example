@@ -98,6 +98,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
           target/release/olpc-task \
           target/release/olpc-meta \
           target/release/olpc-tls-keygen \
+          target/release/olpc-k8s \
           /out/
 
 FROM ${RUNTIME_IMAGE}

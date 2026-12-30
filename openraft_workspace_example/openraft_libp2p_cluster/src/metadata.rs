@@ -20,6 +20,8 @@ const BOOTSTRAP_FILE: &str = "metadata-bootstrap.json";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardSettings {
   pub split_keys: u64,
+  #[serde(default = "crate::sharding::default_shard_split_bytes")]
+  pub split_bytes: u64,
   pub max_groups_per_collection: usize,
   pub migration_cooldown_ms: u64,
   pub auto_balance: bool,
@@ -31,6 +33,7 @@ impl ShardSettings {
   fn from_opt(opt: &Opt) -> Self {
     Self {
       split_keys: opt.shard_split_keys,
+      split_bytes: opt.shard_split_bytes,
       max_groups_per_collection: opt.shard_max_groups_per_collection,
       migration_cooldown_ms: opt.shard_migration_cooldown_ms,
       auto_balance: !opt.disable_shard_auto_balance,
@@ -41,6 +44,7 @@ impl ShardSettings {
 
   fn apply(&self, opt: &mut Opt) {
     opt.shard_split_keys = self.split_keys;
+    opt.shard_split_bytes = self.split_bytes;
     opt.shard_max_groups_per_collection = self.max_groups_per_collection;
     opt.shard_migration_cooldown_ms = self.migration_cooldown_ms;
     opt.disable_shard_auto_balance = !self.auto_balance;
@@ -90,10 +94,6 @@ impl MetadataUpdate {
           .values()
           .any(|group| &group.collection == collection)),
       "topology must cover every collection and exclude the reserved metadata group"
-    );
-    ensure!(
-      self.settings.max_groups_per_collection > 0,
-      "max_groups_per_collection must be positive"
     );
     Ok(())
   }

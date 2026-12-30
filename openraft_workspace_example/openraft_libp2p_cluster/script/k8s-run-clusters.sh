@@ -11,8 +11,9 @@ LOAD_MODE="${LOAD_MODE:-auto}"
 STATE_DIR="${STATE_DIR:-/tmp/olpc-k8s-clusters/$NS}"
 TIMEOUT="${TIMEOUT:-600s}"
 METADATA_CLUSTER="${METADATA_CLUSTER:-shop}"
-export SHARD_SPLIT_KEYS="${SHARD_SPLIT_KEYS:-100000}"
-export SHARD_MAX_GROUPS_PER_COLLECTION="${SHARD_MAX_GROUPS_PER_COLLECTION:-64}"
+export SHARD_SPLIT_KEYS="${SHARD_SPLIT_KEYS:-0}"
+export SHARD_SPLIT_BYTES="${SHARD_SPLIT_BYTES:-536870912}"
+export SHARD_MAX_GROUPS_PER_COLLECTION="${SHARD_MAX_GROUPS_PER_COLLECTION:-0}"
 export SHARD_MIGRATION_COOLDOWN_MS="${SHARD_MIGRATION_COOLDOWN_MS:-15000}"
 export SHARD_NODE_STABILITY_MS="${SHARD_NODE_STABILITY_MS:-5000}"
 export SHARD_FAILURE_GRACE_MS="${SHARD_FAILURE_GRACE_MS:-30000}"
@@ -139,6 +140,7 @@ kubectl -n "$NS" create configmap olpc-clusters-config \
   --from-literal=META_NODES="$(cat "$STATE_DIR/metadata-nodes.txt")" \
   --from-literal=METADATA_CLUSTER="$METADATA_CLUSTER" \
   --from-literal=SHARD_SPLIT_KEYS="$SHARD_SPLIT_KEYS" \
+  --from-literal=SHARD_SPLIT_BYTES="$SHARD_SPLIT_BYTES" \
   --from-literal=SHARD_MAX_GROUPS_PER_COLLECTION="$SHARD_MAX_GROUPS_PER_COLLECTION" \
   --from-literal=SHARD_MIGRATION_COOLDOWN_MS="$SHARD_MIGRATION_COOLDOWN_MS" \
   --from-literal=SHARD_NODE_STABILITY_MS="$SHARD_NODE_STABILITY_MS" \
@@ -150,10 +152,15 @@ kubectl -n "$NS" create configmap olpc-clusters-config \
   --dry-run=client -o yaml | kubectl apply -f -
 
 config_checksum="$(kubectl -n "$NS" get configmap olpc-clusters-config -o json | python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.dumps(json.load(sys.stdin)["data"], sort_keys=True).encode()).hexdigest())')"
+image_checksum="$(docker image inspect "${IMAGE}:${TAG}" --format '{{json .Config}} {{json .RootFS.Layers}} {{.Os}} {{.Architecture}}' | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
 kubectl -n "$NS" create --dry-run=client -f "$ROOT_DIR/k8s/metadata-business.yaml" \
   -o yaml | sed -e "s|image: openraft-libp2p-cluster:0.1|image: ${IMAGE}:${TAG}|g" \
-    -e "s|managed-by-k8s-run-clusters|${config_checksum}|g" | kubectl -n "$NS" apply -f -
+    -e "s|managed-by-k8s-run-clusters|${config_checksum}|g" \
+    -e "s|managed-by-k8s-image|${image_checksum}|g" >"$STATE_DIR/metadata-business.yaml"
+kubectl -n "$NS" apply -f "$STATE_DIR/metadata-business.yaml" -l 'app!=olpc-data'
 kubectl -n "$NS" rollout status statefulset/olpc-meta --timeout="$TIMEOUT"
+python3 "$SCRIPT_DIR/k8s_shards.py" configure --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR"
+kubectl -n "$NS" apply -f "$STATE_DIR/metadata-business.yaml" -l app=olpc-data
 kubectl -n "$NS" rollout status statefulset/olpc-data --timeout="$TIMEOUT"
 python3 "$SCRIPT_DIR/k8s_shards.py" reconcile --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR"
 echo "Deployed 3 metadata nodes and 9 data nodes (3 business replica pools) in $NS."

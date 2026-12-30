@@ -97,3 +97,21 @@ cargo clippy -p openraft_libp2p_cluster --features gui --bin olpc-view --offline
 python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 python3 -B script/k8s-view-shards.py --namespace olpc-clusters --check
 #+end_src
+
+* 旧版集群升级顺序与重复部署验证（2026-12-30）
+- 在 Docker Desktop 的 olpc-clusters 命名空间复现部署失败：脚本在中心镜像升级前提交 max_groups_per_collection=0，旧中心返回 HTTP 400。
+- prepare 只读取并保留已注册布局；脚本先滚动升级三个中心节点，再以最新 expected_version 更新配置，最后滚动升级九个业务节点并收敛拓扑。配置更新重试 CAS 冲突和临时服务错误，非法配置立即失败并阻止业务节点升级。
+- 两个 StatefulSet 的 Pod 模板增加镜像内容校验值，覆盖镜像配置、文件层和运行平台。相同标签内容变化可触发更新；Docker 构建证明变化不会导致相同内容重复更新。
+- 最终版本完整执行 ./script/k8s-run-clusters.sh 成功；原样再次运行也成功，十二个 Pod 的 UID 和中心记录版本均保持不变。
+- 三个中心节点和九个业务节点全部 Ready；中心记录 version=12，拓扑仍为 version=24，七个物理组各有三个 voter。
+- 中心实际配置为 split_keys=0、split_bytes=536870912、max_groups_per_collection=0。原布局、拓扑、自定义配置及十二个 PVC 的 UID 与升级前一致。
+- 升级前从六个业务分片各保存一条原有记录；升级后通过九个业务节点逐一读取，共 54 次检查全部通过。另对四个集合各写入两个范围的测试键，全部九个节点读取通过。
+- 28 项 Python 回归测试通过，覆盖升级阶段顺序、相同标签镜像变化、相同内容重复部署、中心更新失败阻止业务升级、CAS 冲突和临时不可用重试；Shell 语法及 git diff --check 通过。
+
+#+begin_src shell
+./script/k8s-run-clusters.sh
+python3 -B script/k8s-check-clusters.py \
+  --key k8s-upgrade:20261230 --value upgrade-ok
+./script/k8s-run-clusters.sh
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+#+end_src

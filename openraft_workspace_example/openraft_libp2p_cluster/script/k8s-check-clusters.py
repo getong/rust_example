@@ -24,6 +24,8 @@ def check(namespace, cluster, key, value, read_only=False):
     ], text=True))["data"]
     boundaries = json.loads(config["SHARD_BOUNDARIES"])
     assert metadata["settings"]["split_keys"] == int(config["SHARD_SPLIT_KEYS"]), metadata["settings"]
+    assert metadata["settings"]["split_bytes"] == int(config["SHARD_SPLIT_BYTES"]), metadata["settings"]
+    assert metadata["settings"]["max_groups_per_collection"] == int(config["SHARD_MAX_GROUPS_PER_COLLECTION"]), metadata["settings"]
     peers = {}
     for ordinal in range(9):
         pod = f"olpc-data-{ordinal}"

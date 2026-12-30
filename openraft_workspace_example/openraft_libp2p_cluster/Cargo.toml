@@ -28,6 +28,10 @@ name = "olpc-tls-keygen"
 path = "src/bin/tls_keygen.rs"
 
 [[bin]]
+name = "olpc-k8s"
+path = "src/bin/k8s.rs"
+
+[[bin]]
 name = "olpc-view"
 path = "src/bin/view.rs"
 required-features = ["gui"]
@@ -133,6 +137,7 @@ tokio = { version = "1.55", default-features = false, features = [
   "io-util",
   "macros",
   "net",
+  "process",
   "rt-multi-thread",
   "signal",
   "sync",

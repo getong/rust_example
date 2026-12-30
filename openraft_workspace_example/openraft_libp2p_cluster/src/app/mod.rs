@@ -297,12 +297,16 @@ pub struct Opt {
   #[arg(long, requires = "metadata_nodes")]
   pub metadata_cluster: Option<String>,
 
-  /// Key count threshold above which a shard is automatically split (0 disables auto-split).
-  #[arg(long, default_value_t = 100_000)]
+  /// Optional key count threshold for automatic splitting (0 disables this trigger).
+  #[arg(long, default_value_t = 0)]
   pub shard_split_keys: u64,
 
-  /// Maximum number of sub-shards per collection created by automatic splitting.
-  #[arg(long, default_value_t = 64)]
+  /// User key/value bytes triggering a split; 0 disables the byte trigger.
+  #[arg(long, default_value_t = crate::sharding::DEFAULT_SHARD_SPLIT_BYTES)]
+  pub shard_split_bytes: u64,
+
+  /// Maximum automatic shards per collection; 0 means unlimited.
+  #[arg(long, default_value_t = 0)]
   pub shard_max_groups_per_collection: usize,
 
   /// Minimum milliseconds between automatic topology migrations (cooldown).

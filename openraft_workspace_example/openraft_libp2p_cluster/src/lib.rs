@@ -11,6 +11,7 @@ pub mod constants;
 pub mod error;
 pub mod graphviz;
 pub mod http;
+pub mod kubernetes;
 pub mod leader_controller;
 pub mod membership_guard;
 pub mod metadata;

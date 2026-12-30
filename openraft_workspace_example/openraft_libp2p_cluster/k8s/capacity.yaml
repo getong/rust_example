@@ -1,0 +1,98 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: olpc-capacity
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: olpc-capacity
+  ports:
+    - name: p2p
+      port: 4001
+      targetPort: p2p
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: olpc-capacity
+spec:
+  serviceName: olpc-capacity
+  replicas: 0
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: olpc-capacity
+  template:
+    metadata:
+      labels:
+        app: olpc-capacity
+    spec:
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      containers:
+        - name: node
+          image: openraft-libp2p-cluster:0.1
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/config/entrypoint.sh"]
+          envFrom:
+            - configMapRef:
+                name: olpc-clusters-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_ROLE
+              value: data
+            - name: HEADLESS_SERVICE
+              value: olpc-capacity
+            - name: DYNAMIC_IDENTITY
+              value: "true"
+          ports:
+            - name: p2p
+              containerPort: 4001
+            - name: http
+              containerPort: 3000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /groups
+              port: http
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /groups
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+      volumes:
+        - name: config
+          configMap:
+            name: olpc-clusters-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 5Gi

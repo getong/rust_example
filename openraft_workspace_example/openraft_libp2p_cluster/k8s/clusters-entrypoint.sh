@@ -7,11 +7,15 @@ IDENTITY_DIR=/data/identity
 mkdir -p "$DB_DIR"
 if [[ ! -d "$IDENTITY_DIR" ]]; then
   temporary_identity="$(mktemp -d /data/identity.XXXXXX)"
-  olpc-tls-keygen --out "$temporary_identity/bundle" --key /bootstrap/node.key >/dev/null
+  identity_args=(--out "$temporary_identity/bundle")
+  if [[ "${DYNAMIC_IDENTITY:-false}" != true ]]; then
+    identity_args+=(--key /bootstrap/node.key)
+  fi
+  olpc-tls-keygen "${identity_args[@]}" >/dev/null
   mv "$temporary_identity/bundle" "$IDENTITY_DIR"
   rmdir "$temporary_identity"
 fi
-if ! cmp -s /bootstrap/node.key "$IDENTITY_DIR/node.key"; then
+if [[ "${DYNAMIC_IDENTITY:-false}" != true ]] && ! cmp -s /bootstrap/node.key "$IDENTITY_DIR/node.key"; then
   echo 'Identity Secret differs from the persisted identity; restore the original Secret.' >&2
   exit 1
 fi
@@ -40,6 +44,7 @@ case "$NODE_ROLE" in
     args+=(
       --metadata-cluster "$METADATA_CLUSTER"
       --shard-split-keys "$SHARD_SPLIT_KEYS"
+      --shard-split-bytes "${SHARD_SPLIT_BYTES:-536870912}"
       --shard-max-groups-per-collection "$SHARD_MAX_GROUPS_PER_COLLECTION"
       --shard-migration-cooldown-ms "$SHARD_MIGRATION_COOLDOWN_MS"
       --shard-node-stability-ms "$SHARD_NODE_STABILITY_MS"

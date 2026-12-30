@@ -332,9 +332,11 @@ group 名只允许 ASCII 字母、数字、下划线和连字符。布局必须�
 物理副本组有各自的 RocksDB、Raft 日志和选举，=tasks= 负责持久化全局拓扑和迁移任务，
 自身不参与拆分和均衡。所有拓扑变更串行执行，=tasks= leader 更换后继续处理未完成任务。
 
-默认当一个分片的用户 key 数超过 =--shard-split-keys 100000= 时，自动选择该范围内的
-中位 key 拆分；每个集合最多自动拆成 =--shard-max-groups-per-collection 64= 个分片。
-设 =--shard-split-keys 0= 可关闭自动拆分。自动迁移之间默认间隔
+默认当一个分片的用户 key/value 总量达到 =--shard-split-bytes 536870912=（512 MiB）时，
+按累计字节选择拆分边界；默认 =--shard-max-groups-per-collection 0=，不限制每个集合的自动分片数量。
+可显式设为 =1024= 等正整数保留上限，已有中心元数据中的 =64= 等配置继续生效。
+可额外设置 =--shard-split-keys= 按数量触发，默认值为 0。两个阈值均为 0 时关闭自动拆分。
+自动迁移之间默认间隔
 =--shard-migration-cooldown-ms 15000= 毫秒，手工操作不受这个冷却时间限制。
 自动副本均衡优先分散同一集合的分片，再减少节点的总副本数差异；每次只替换一个副本，
 保持副本数不变，并检查目标节点可达。=--disable-shard-auto-balance= 可关闭自动均衡。
@@ -872,7 +874,7 @@ LOAD_MODE=none IMAGE=myrepo/olpc TAG=v1 bash ./script/k8s-run-clusters.sh
 
 # 每个集合可以配置不同的初始范围边界；空数组表示不预先拆分该集合
 SHARD_BOUNDARIES='{"users":["user:5000"],"orders":["order:1000","order:9000"],"products":["product:5000"]}' \
-  SHARD_SPLIT_KEYS=100000 SHARD_MAX_GROUPS_PER_COLLECTION=64 \
+  SHARD_SPLIT_BYTES=536870912 SHARD_MAX_GROUPS_PER_COLLECTION=1024 \
   SKIP_BUILD=1 bash ./script/k8s-run-clusters.sh
 
 kubectl -n olpc-clusters get pods,pvc,pdb
@@ -908,7 +910,7 @@ kubectl -n olpc-clusters logs olpc-data-0
 =k8s/VERIFICATION.org=。
 
 分片参数通过 =olpc-clusters-config= ConfigMap 注入，修改后配置摘要触发业务 Pod 滚动更新。
-=SHARD_SPLIT_KEYS=100000=、=SHARD_MAX_GROUPS_PER_COLLECTION=64=、
+=SHARD_SPLIT_KEYS=0=、=SHARD_SPLIT_BYTES=536870912=、=SHARD_MAX_GROUPS_PER_COLLECTION=0=、
 =SHARD_MIGRATION_COOLDOWN_MS=15000=、=SHARD_NODE_STABILITY_MS=5000=、
 =SHARD_FAILURE_GRACE_MS=30000= 与 Rust 参数对应。自动拆分的阈值在同一业务集群内共用，
 每个集合的初始边界由 =SHARD_BOUNDARIES= 单独指定；当前 Rust 未实现各集合独立的自动拆分阈值。
@@ -999,4 +1001,78 @@ kubectl -n olpc rollout restart statefulset olpc-worker        # 滚动重启全
 #+begin_src shell
 ./script/build-docker.sh
 SKIP_BUILD=1 ./script/k8s-run-100nodes.sh
+#+end_src
+
+** 512 MiB 分片与 Kubernetes 自动增加容量节点
+
+业务分片默认在用户 key/value 的 UTF-8 字节总数达到 =536870912=（512 MiB）时
+自动拆分。=--shard-split-bytes= / =SHARD_SPLIT_BYTES= 修改此阈值；默认
+=--shard-split-keys= / =SHARD_SPLIT_KEYS= 为 0，按 key 数触发可单独开启。
+两个阈值同时配置时，任一达到即可触发；两个都为 0 才关闭自动拆分。
+中心元数据保存 =settings.split_bytes=，旧记录缺少此字段时兼容为 512 MiB。
+已有中心配置仍优先于节点启动参数，部署脚本会通过 CAS 更新中心配置。
+
+统计仅包含已提交范围内的用户 key 和 value，排除内部记录，包含内存中尚未
+flush 的写入，并随覆盖、删除更新。按字节触发时选择按累计字节划分的边界，
+复用现有预复制、增量同步、拓扑 CAS 和清理流程。=tasks= 控制组不自动拆分。
+这是异步拆分阈值：拆分期间可能暂时超限，单个大 value 无法继续拆开，
+每集合自动分片数可通过 =--shard-max-groups-per-collection= 设置，默认 =0= 表示无上限。
+512 MiB 不代表 RocksDB 磁盘硬上限；Raft 日志、快照、迁移副本及压缩空间需要额外预留。
+
+分片数量参数 =--shard-max-groups-per-collection=、中心
+=settings.max_groups_per_collection= 与 =SHARD_MAX_GROUPS_PER_COLLECTION= 均支持
+=0=（无上限）或任意可表示的正整数（显式上限），新集群默认 =0=。
+已有中心记录的 =64= 等数值保持不变；启动时仍以中心配置为准。
+已有 Kubernetes 集群可运行 =SHARD_MAX_GROUPS_PER_COLLECTION=0 ./script/k8s-run-clusters.sh=
+通过 CAS 更新中心配置，或沿用 =/metadata/{cluster_id}= API 在读取最新记录后
+保留布局、拓扑及其他配置，只修改对应设置并提交 =expected_version=。
+部署脚本先读取并保留旧布局，滚动升级三个中心节点，再通过 CAS 更新中心配置，
+最后滚动升级九个业务节点并收敛分片布局。从不支持 =0= 的旧版升级可直接运行脚本；
+旧中心不会提前收到无上限配置，中心升级或配置更新失败时脚本停止，不开始业务节点升级。
+Pod 模板校验镜像配置、文件层及运行平台；相同标签的镜像内容变化时触发滚动更新，
+相同内容重复构建时忽略构建证明变化，避免不必要的 Pod 重建。
+降低显式上限只阻止后续自动拆分，不合并已有分片，也不限制手工拆分。
+无上限仍受 CPU、内存、磁盘和拓扑规模制约；每次只迁移一个组，并保留迁移冷却。
+=olpc-k8s --max-capacity-nodes= 的 Pod 数量上限保持独立，需要按实际资源配置。
+
+=GET /shards/capacity= 返回拓扑版本、迁移状态，以及各物理组的用户字节数、
+副本数和是否可拆分。任何组不可访问或扫描期间拓扑变化时返回 503，监控端重试。
+容量扫描通过有限并发访问各组，适合几十秒一次的监控，不宜高频轮询。
+
+=olpc-k8s= 使用当前 =kubectl= 的 kubeconfig / context，通过 apiserver proxy
+读取中心配置和容量信息，再以带副本数和 resourceVersion 前提的 scale 操作
+扩容 =olpc-capacity= StatefulSet。默认只输出 JSON 规划；=--apply --watch=
+持续自动执行。无需新 Rust 项目，也无需额外的 Kubernetes Rust 依赖。
+执行用户需要 get StatefulSet、get pods/proxy 和 services/proxy，以及读取和更新
+statefulsets/scale 的权限；=--context= 可选择集群。
+
+先部署启用了自动均衡的中心/业务集群，再首次创建零副本容量池：
+
+#+begin_src shell
+SHARD_AUTO_BALANCE=true ./script/k8s-run-clusters.sh
+kubectl -n olpc-clusters create -f k8s/capacity.yaml
+cargo run --bin olpc-k8s -- --namespace olpc-clusters --cluster shop
+cargo run --bin olpc-k8s -- --namespace olpc-clusters --cluster shop --apply --watch
+#+end_src
+
+=capacity.yaml= 的镜像应与业务节点一致，使用自定义 IMAGE/TAG 时需同步修改。
+容量池 manifest 仅首次用 =create= 安装；保留已有池的 replicas，避免将零副本
+模板重新 apply 到运行中的池。后续升级容量池镜像可用 =kubectl set image=。
+默认每 30 秒监控，按拆分阈值的 75% 预测未来分片数量，并综合副本数、每节点
+8 个组和 2 GiB 用户副本数据的预算计算节点需求。默认每次至多增加 3 个容量
+Pod，最多 24 个，冷却 120 秒；支持 =--groups-per-node=、=--bytes-per-node=、
+=--scale-step=、=--max-capacity-nodes=、=--interval-secs=、=--cooldown-secs=。
+所需容量超过配置上限时，JSON 规划输出 =at_limit=true=。
+
+中心不可读、任意数据组不可读、正在迁移、StatefulSet 尚未就绪或处于冷却期时，
+不会发起扩容。扩容只增加业务 Pod，不改变中心/控制组成员，不自动减少副本数，
+也不创建 Kubernetes 物理 worker；集群必须已有可调度资源或另配基础设施扩容。
+新 Pod 在各自 PVC 内生成身份和 TLS 包，重启复用原身份，无需增加固定身份
+Secret。节点沿用原始布局发现集群，上线稳定后加入调度候选，现有 Rust 分片
+控制器负责创建新 OpenRaft group 及迁移副本。
+
+#+begin_src shell
+kubectl -n olpc-clusters get pods,pvc -l app=olpc-capacity
+kubectl -n olpc-clusters get statefulset olpc-capacity
+kubectl get --raw /api/v1/namespaces/olpc-clusters/services/http:olpc-api:3000/proxy/shards/capacity
 #+end_src

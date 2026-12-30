@@ -110,6 +110,16 @@ impl KvData {
     start: &Option<String>,
     end: &Option<String>,
   ) -> anyhow::Result<(u64, Option<String>)> {
+    let (count, _, split_key) = self.user_range_size_stats(start, end, false).await?;
+    Ok((count, split_key))
+  }
+
+  pub async fn user_range_size_stats(
+    &self,
+    start: &Option<String>,
+    end: &Option<String>,
+    by_bytes: bool,
+  ) -> anyhow::Result<(u64, u64, Option<String>)> {
     if let Some(memory) = &self.memory_kvs {
       let map = memory.read().await;
       let mut keys = map
@@ -124,17 +134,29 @@ impl KvData {
           !key.starts_with('\0') && crate::types_kv::key_in_bounds(key, start, end)
         });
       let count = keys.clone().count();
+      let bytes = keys.clone().fold(0u64, |total, (key, value)| {
+        total.saturating_add((key.len() + value.len()) as u64)
+      });
       let median = if count >= 2 {
-        keys.nth(count / 2).map(|(key, _)| key.clone())
+        if by_bytes {
+          let mut consumed = 0u64;
+          keys.enumerate().find_map(|(position, (key, value))| {
+            let selected = position > 0 && consumed >= bytes / 2;
+            consumed = consumed.saturating_add((key.len() + value.len()) as u64);
+            (position > 0 && (selected || position == count - 1)).then(|| key.clone())
+          })
+        } else {
+          keys.nth(count / 2).map(|(key, _)| key.clone())
+        }
       } else {
         None
       };
-      return Ok((count as u64, median));
+      return Ok((count as u64, bytes, median));
     }
     let db = self.primary.clone();
     let start = start.clone();
     let end = end.clone();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, Option<String>)> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, u64, Option<String>)> {
       let cf = sm_data_cf(&db)?;
       let snapshot = db.snapshot();
       let lower = start.as_deref().unwrap_or_default().as_bytes();
@@ -145,8 +167,9 @@ impl KvData {
         )
       };
       let mut count = 0u64;
+      let mut bytes = 0u64;
       for item in scan() {
-        let (key, _) = item.context("count shard keys")?;
+        let (key, value) = item.context("count shard keys")?;
         if end
           .as_ref()
           .is_some_and(|end| key.as_ref() >= end.as_bytes())
@@ -155,20 +178,28 @@ impl KvData {
         }
         if !key.starts_with(b"\0") {
           count += 1;
+          bytes = bytes.saturating_add((key.len() + value.len()) as u64);
         }
       }
       if count < 2 {
-        return Ok((count, None));
+        return Ok((count, bytes, None));
       }
       let mut position = 0;
+      let mut consumed = 0u64;
       for item in scan() {
-        let (key, _) = item.context("find shard median")?;
+        let (key, value) = item.context("find shard median")?;
         if key.starts_with(b"\0") {
           continue;
         }
-        if position == count / 2 {
-          return Ok((count, Some(decode_utf8(&key, "split key")?)));
+        let selected = if by_bytes {
+          position > 0 && (consumed >= bytes / 2 || position == count - 1)
+        } else {
+          position == count / 2
+        };
+        if selected {
+          return Ok((count, bytes, Some(decode_utf8(&key, "split key")?)));
         }
+        consumed = consumed.saturating_add((key.len() + value.len()) as u64);
         position += 1;
       }
       anyhow::bail!("shard snapshot changed while finding median")

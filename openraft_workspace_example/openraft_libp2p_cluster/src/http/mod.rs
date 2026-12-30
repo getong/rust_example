@@ -195,6 +195,7 @@ pub async fn serve(
     )
     .route("/groups", get(cluster::list_groups))
     .route("/shards/topology", get(shards::get_topology))
+    .route("/shards/capacity", get(shards::get_capacity))
     .route("/shards/split", post(shards::request_split))
     .route("/shards/move", post(shards::request_move))
     .route("/shards/merge", post(shards::request_merge))

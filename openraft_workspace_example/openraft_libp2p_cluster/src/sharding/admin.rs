@@ -36,11 +36,15 @@ fn admin_timeout(method: &str) -> Duration {
 pub struct SplitPointRequest {
   pub start: Option<String>,
   pub end: Option<String>,
+  #[serde(default)]
+  pub by_bytes: bool,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub struct SplitPointResponse {
   pub count: u64,
+  #[serde(default)]
+  pub bytes: u64,
   pub split_key: Option<String>,
 }
 
@@ -552,8 +556,16 @@ async fn handle_shard_admin_inner(
       if let Err(err) = ensure_linearizable_read(&group.raft).await {
         return admin_err(format!("linearizable read failed: {err:?}"));
       }
-      match group.kv_data.user_range_stats(&req.start, &req.end).await {
-        Ok((count, split_key)) => admin_ok(&SplitPointResponse { count, split_key }),
+      match group
+        .kv_data
+        .user_range_size_stats(&req.start, &req.end, req.by_bytes)
+        .await
+      {
+        Ok((count, bytes, split_key)) => admin_ok(&SplitPointResponse {
+          count,
+          bytes,
+          split_key,
+        }),
         Err(err) => admin_err(format!("split_point failed: {err}")),
       }
     }
@@ -1086,6 +1098,7 @@ pub(crate) async fn split_mid_key(
     &SplitPointRequest {
       start: source.start.clone(),
       end: source.end.clone(),
+      by_bytes: false,
     },
   )
   .await?;

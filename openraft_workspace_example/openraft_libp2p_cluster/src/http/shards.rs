@@ -9,6 +9,7 @@ use axum::{
   http::StatusCode,
   response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 
 use super::{AppState, Json};
 use crate::{
@@ -34,6 +35,86 @@ pub struct SplitHttpRequest {
   pub wait: Option<bool>,
   #[serde(default)]
   pub wait_timeout_ms: Option<u64>,
+}
+
+pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
+  let topology = match fetch_fresh_topology(&state).await {
+    Ok(topology) => topology,
+    Err(error) => {
+      return (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+          "ok": false, "error": error,
+        })),
+      )
+        .into_response();
+    }
+  };
+  let results = futures::stream::iter(topology.groups.clone().into_iter().map(
+    |(group_id, group)| {
+      let state = state.clone();
+      async move {
+        let stats: crate::sharding::admin::SplitPointResponse = call_group_admin(
+          &state.registry,
+          &state.network,
+          &group_id,
+          "split_point",
+          &crate::sharding::admin::SplitPointRequest {
+            start: group.start.clone(),
+            end: group.end.clone(),
+            by_bytes: true,
+          },
+        )
+        .await?;
+        Ok::<_, String>(crate::kubernetes::GroupCapacity {
+          group_id: group_id.clone(),
+          bytes: stats.bytes,
+          replicas: group.replicas.len() as u64,
+          splittable: stats.split_key.is_some() && group.collection != groups::TASKS,
+        })
+      }
+    },
+  ))
+  .buffer_unordered(8)
+  .collect::<Vec<_>>()
+  .await;
+  let groups = match results.into_iter().collect::<Result<Vec<_>, _>>() {
+    Ok(groups) => groups,
+    Err(error) => {
+      return (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+          "ok": false, "error": error,
+        })),
+      )
+        .into_response();
+    }
+  };
+  let current = match fetch_fresh_topology(&state).await {
+    Ok(current) => current,
+    Err(error) => {
+      return (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"ok": false, "error": error})),
+      )
+        .into_response();
+    }
+  };
+  if current.version != topology.version {
+    return (
+      StatusCode::SERVICE_UNAVAILABLE,
+      Json(serde_json::json!({
+        "ok": false, "error": "topology changed during capacity scan; retry",
+      })),
+    )
+      .into_response();
+  }
+  Json(crate::kubernetes::CapacitySnapshot {
+    topology_version: topology.version,
+    migrating: !topology.migrations.is_empty() || !topology.pending_cleanup.is_empty(),
+    groups,
+  })
+  .into_response()
 }
 
 #[derive(Debug, serde::Deserialize)]

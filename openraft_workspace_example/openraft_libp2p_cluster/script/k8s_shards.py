@@ -77,15 +77,16 @@ def metadata_request(namespace, cluster, body=None):
 
 def shard_settings():
     fields = {
-        "split_keys": ("SHARD_SPLIT_KEYS", 100000),
-        "max_groups_per_collection": ("SHARD_MAX_GROUPS_PER_COLLECTION", 64),
+        "split_keys": ("SHARD_SPLIT_KEYS", 0),
+        "split_bytes": ("SHARD_SPLIT_BYTES", 536870912),
+        "max_groups_per_collection": ("SHARD_MAX_GROUPS_PER_COLLECTION", 0),
         "migration_cooldown_ms": ("SHARD_MIGRATION_COOLDOWN_MS", 15000),
         "node_stability_ms": ("SHARD_NODE_STABILITY_MS", 5000),
         "failure_grace_ms": ("SHARD_FAILURE_GRACE_MS", 30000),
     }
     settings = {name: int(os.environ.get(variable, default)) for name, (variable, default) in fields.items()}
-    if any(value < 0 for value in settings.values()) or settings["max_groups_per_collection"] < 1:
-        raise ValueError("shard settings must be nonnegative; max groups must be positive")
+    if any(value < 0 for value in settings.values()):
+        raise ValueError("shard settings must be nonnegative")
     auto_balance = os.environ.get("SHARD_AUTO_BALANCE", "false")
     if auto_balance not in ("true", "false"):
         raise ValueError("SHARD_AUTO_BALANCE must be true or false")
@@ -101,7 +102,7 @@ def shard_boundaries():
     for collection, keys in boundaries.items():
         if not isinstance(keys, list) or any(not isinstance(key, str) or not key or '\0' in key for key in keys):
             raise ValueError(f"invalid boundaries for {collection}")
-        if keys != sorted(set(keys)) or len(keys) + 1 > maximum:
+        if keys != sorted(set(keys)) or (maximum > 0 and len(keys) + 1 > maximum):
             raise ValueError(f"boundaries for {collection} must be sorted, unique and within the shard limit")
     return boundaries
 
@@ -132,23 +133,38 @@ def prepare(options):
         raise ValueError("tasks identities/addresses differ; the control group cannot be moved")
     if set(layout["groups"]) != {"tasks", *COLLECTIONS}:
         raise ValueError("registered collections differ from the Kubernetes configuration")
-    settings = shard_settings()
     if record is not None:
-        for attempt in range(10):
-            if record["settings"] == settings:
-                break
-            update = {name: record[name] for name in ("layout", "topology", "config")}
-            update.update(expected_version=record["version"], settings=settings)
-            try:
-                metadata_request(options.namespace, options.cluster, update)
-                break
-            except subprocess.CalledProcessError as error:
-                if error.returncode != 409 or attempt == 9:
-                    raise
-                record = metadata_request(options.namespace, options.cluster)
         print("Preserving registered bootstrap layout; replica changes use /shards/move.")
     (directory / "layout.json").write_text(json.dumps(layout, indent=2))
     (directory / "desired-layout.json").write_text(json.dumps(desired, indent=2))
+
+
+def configure(options):
+    settings = shard_settings()
+    deadline = time.monotonic() + options.timeout
+    last_error = "waiting for the upgraded metadata leader"
+    while time.monotonic() < deadline:
+        try:
+            record = metadata_request(options.namespace, options.cluster)
+            if record is None:
+                print("New cluster; data nodes will register the configured shard settings.")
+                return
+            if record["settings"] == settings:
+                print("Metadata shard settings already match the deployment.")
+                return
+            update = {name: record[name] for name in ("layout", "topology", "config")}
+            update.update(expected_version=record["version"], settings=settings)
+            metadata_request(options.namespace, options.cluster, update)
+            print("Updated metadata shard settings after the metadata rollout.")
+            return
+        except subprocess.CalledProcessError as error:
+            if error.returncode not in (409, 429, 500, 502, 503, 504):
+                raise
+            last_error = error.stderr or str(error)
+        except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+            last_error = str(error)
+        time.sleep(2)
+    raise SystemExit(f"Metadata settings update timed out: {last_error}")
 
 
 def topology(namespace):
@@ -212,7 +228,7 @@ def reconcile(options):
 
 def main():
     parser = argparse.ArgumentParser(description="Configure Kubernetes replica pools and range shards without replacing stored layouts")
-    parser.add_argument("mode", choices=("validate", "prepare", "reconcile"))
+    parser.add_argument("mode", choices=("validate", "prepare", "configure", "reconcile"))
     parser.add_argument("--namespace", default="olpc-clusters")
     parser.add_argument("--cluster", default="shop")
     parser.add_argument("--state-dir", default="/tmp/olpc-k8s-clusters/olpc-clusters")
@@ -224,6 +240,8 @@ def main():
     shard_boundaries()
     if options.mode == "prepare":
         prepare(options)
+    elif options.mode == "configure":
+        configure(options)
     elif options.mode == "reconcile":
         reconcile(options)
 
