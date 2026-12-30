@@ -43,7 +43,7 @@ pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
     Err(error) => {
       return (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
+        Json(sonic_rs::json!({
           "ok": false, "error": error,
         })),
       )
@@ -83,7 +83,7 @@ pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
     Err(error) => {
       return (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
+        Json(sonic_rs::json!({
           "ok": false, "error": error,
         })),
       )
@@ -95,7 +95,7 @@ pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
     Err(error) => {
       return (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"ok": false, "error": error})),
+        Json(sonic_rs::json!({"ok": false, "error": error})),
       )
         .into_response();
     }
@@ -103,7 +103,7 @@ pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
   if current.version != topology.version {
     return (
       StatusCode::SERVICE_UNAVAILABLE,
-      Json(serde_json::json!({
+      Json(sonic_rs::json!({
         "ok": false, "error": "topology changed during capacity scan; retry",
       })),
     )
@@ -147,7 +147,7 @@ pub async fn request_merge(
   if state.registry.layout().is_none() {
     return (
       StatusCode::CONFLICT,
-      Json(serde_json::json!({
+      Json(sonic_rs::json!({
         "ok": false, "error": "node is not running in --shard-layout mode"
       })),
     )
@@ -169,7 +169,7 @@ pub async fn request_merge(
     Err(err) => {
       return (
         admin_failure_status(&err),
-        Json(serde_json::json!({ "ok": false, "error": err })),
+        Json(sonic_rs::json!({ "ok": false, "error": err })),
       )
         .into_response();
     }
@@ -208,7 +208,7 @@ pub async fn request_merge(
   };
   (
     status,
-    Json(serde_json::json!({
+    Json(sonic_rs::json!({
       "ok": true, "completed": completed, "migration_id": requested.migration_id,
       "source_group": requested.source_group, "target_group": requested.target_group,
       "topology": final_topology,
@@ -233,7 +233,7 @@ async fn fetch_fresh_topology(state: &AppState) -> Result<ShardTopology, String>
     &state.network,
     groups::TASKS,
     "get_topology",
-    &serde_json::json!({}),
+    &sonic_rs::json!({}),
   )
   .await
 }
@@ -258,7 +258,7 @@ pub async fn get_topology(State(state): State<Arc<AppState>>) -> Response {
   if state.registry.layout().is_none() {
     return (
       StatusCode::CONFLICT,
-      Json(serde_json::json!({
+      Json(sonic_rs::json!({
         "ok": false,
         "error": "node is not running in --shard-layout mode"
       })),
@@ -278,7 +278,7 @@ pub async fn get_topology(State(state): State<Arc<AppState>>) -> Response {
     .all()
     .map(|groups| groups.keys().cloned().collect())
     .unwrap_or_default();
-  Json(serde_json::json!({
+  Json(sonic_rs::json!({
     "ok": true,
     "node_id": state.node_id,
     "local_groups": local_groups,
@@ -295,9 +295,7 @@ pub async fn request_split(
   if state.registry.layout().is_none() {
     return (
       StatusCode::CONFLICT,
-      Json(
-        serde_json::json!({ "ok": false, "error": "node is not running in --shard-layout mode" }),
-      ),
+      Json(sonic_rs::json!({ "ok": false, "error": "node is not running in --shard-layout mode" })),
     )
       .into_response();
   }
@@ -319,7 +317,7 @@ pub async fn request_split(
     Err(err) => {
       return (
         admin_failure_status(&err),
-        Json(serde_json::json!({ "ok": false, "error": err })),
+        Json(sonic_rs::json!({ "ok": false, "error": err })),
       )
         .into_response();
     }
@@ -360,7 +358,7 @@ pub async fn request_split(
   };
   (
     status,
-    Json(serde_json::json!({
+    Json(sonic_rs::json!({
       "ok": true,
       "completed": completed,
       "migration_id": requested.migration_id,
@@ -381,9 +379,7 @@ pub async fn request_move(
   if state.registry.layout().is_none() {
     return (
       StatusCode::CONFLICT,
-      Json(
-        serde_json::json!({ "ok": false, "error": "node is not running in --shard-layout mode" }),
-      ),
+      Json(sonic_rs::json!({ "ok": false, "error": "node is not running in --shard-layout mode" })),
     )
       .into_response();
   }
@@ -405,7 +401,7 @@ pub async fn request_move(
     Err(err) => {
       return (
         admin_failure_status(&err),
-        Json(serde_json::json!({ "ok": false, "error": err })),
+        Json(sonic_rs::json!({ "ok": false, "error": err })),
       )
         .into_response();
     }
@@ -445,7 +441,7 @@ pub async fn request_move(
   };
   (
     status,
-    Json(serde_json::json!({
+    Json(sonic_rs::json!({
       "ok": true,
       "completed": completed,
       "migration_id": requested.migration_id,

@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum CellValue {
-  // Value is the shared representation; sonic_rs performs JSON decoding.
-  Json(serde_json::Value),
+  Json(sonic_rs::Value),
   Text(String),
   Binary,
   Truncated,

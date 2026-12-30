@@ -8,8 +8,8 @@ use std::{
 
 use libp2p::{PeerId, identity};
 use openraft::BasicNode;
-use openraft_libp2p_cluster::{NodeId, sharding::ShardLayout};
-use serde_json::{Value, json};
+use openraft_libp2p_cluster::{NodeId, http_client::JsonResponseExt, sharding::ShardLayout};
+use sonic_rs::{JsonValueTrait, Value, json};
 
 struct Node {
   id: NodeId,
@@ -78,8 +78,14 @@ impl Drop for Node {
 async fn post_until_ok(client: &reqwest::Client, url: &str, body: &Value) -> Value {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
   loop {
-    let response = match client.post(url).json(body).send().await {
-      Ok(response) => response.json::<Value>().await.ok(),
+    let response = match client
+      .post(url)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(body).unwrap())
+      .send()
+      .await
+    {
+      Ok(response) => response.sonic_json::<Value>().await.ok(),
       Err(_) => None,
     };
     if let Some(response) = &response
@@ -142,7 +148,7 @@ async fn collections_replicate_only_to_owners_and_route_after_leader_failure() {
   };
   layout.validate().unwrap();
   let layout_path = directory.path().join("layout.json");
-  std::fs::write(&layout_path, serde_json::to_vec(&layout).unwrap()).unwrap();
+  std::fs::write(&layout_path, sonic_rs::to_vec(&layout).unwrap()).unwrap();
   for (node, reservation) in nodes.iter_mut().zip(reservations) {
     drop(reservation);
     node.start(&layout_path);
@@ -200,7 +206,7 @@ async fn collections_replicate_only_to_owners_and_route_after_leader_failure() {
     .send()
     .await
     .unwrap()
-    .json()
+    .sonic_json()
     .await
     .unwrap();
   assert_eq!(tasks["ok"], true, "remote task API failed: {tasks}");
@@ -210,7 +216,7 @@ async fn collections_replicate_only_to_owners_and_route_after_leader_failure() {
       .send()
       .await
       .unwrap()
-      .json()
+      .sonic_json()
       .await
       .unwrap();
     let expected = if index < 3 {
@@ -241,7 +247,8 @@ async fn collections_replicate_only_to_owners_and_route_after_leader_failure() {
   }
   let forbidden = client
     .post(nodes[0].url("/openraft/membership/remove"))
-    .json(&json!({"node_id":nodes[0].id}))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(&json!({"node_id":nodes[0].id})).unwrap())
     .send()
     .await
     .unwrap();

@@ -20,7 +20,7 @@ async fn leader_group(state: &AppState) -> Result<GroupHandle, Response> {
     .map_err(|error| {
       (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
+        Json(sonic_rs::json!({
           "error": error.to_string(),
           "leader_id": group.raft.metrics().borrow_watched().current_leader,
         })),

@@ -8,6 +8,7 @@ use crate::{
   GroupRegistry,
   app::Opt,
   groups,
+  http_client::JsonResponseExt,
   network::transport::Libp2pNetworkFactory,
   sharding::{ShardLayout, ShardTopology},
   signal::ShutdownRx,
@@ -61,7 +62,7 @@ pub struct MetadataRecord {
   pub topology: ShardTopology,
   pub settings: ShardSettings,
   #[serde(default)]
-  pub config: BTreeMap<String, serde_json::Value>,
+  pub config: BTreeMap<String, sonic_rs::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ pub struct MetadataUpdate {
   pub topology: ShardTopology,
   pub settings: ShardSettings,
   #[serde(default)]
-  pub config: BTreeMap<String, serde_json::Value>,
+  pub config: BTreeMap<String, sonic_rs::Value>,
 }
 
 impl MetadataUpdate {
@@ -217,7 +218,10 @@ impl MetadataClient {
       {
         Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => return Ok(None),
         Ok(response) if response.status().is_success() => {
-          let record: MetadataRecord = response.json().await.context("decode metadata record")?;
+          let record: MetadataRecord = response
+            .sonic_json()
+            .await
+            .context("decode metadata record")?;
           record.validate(cluster_id)?;
           return Ok(Some(record));
         }
@@ -239,12 +243,16 @@ impl MetadataClient {
       match self
         .http
         .post(format!("{endpoint}/metadata/{cluster_id}"))
-        .json(update)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(sonic_rs::to_vec(update).context("encode metadata update")?)
         .send()
         .await
       {
         Ok(response) if response.status().is_success() => {
-          let record: MetadataRecord = response.json().await.context("decode metadata update")?;
+          let record: MetadataRecord = response
+            .sonic_json()
+            .await
+            .context("decode metadata update")?;
           record.validate(cluster_id)?;
           return Ok(record);
         }
@@ -430,7 +438,7 @@ async fn publish_once(
     network,
     groups::TASKS,
     "get_topology",
-    &serde_json::json!({}),
+    &sonic_rs::json!({}),
   )
   .await
   .map_err(anyhow::Error::msg)?;

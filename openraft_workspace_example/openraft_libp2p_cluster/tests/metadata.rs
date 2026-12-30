@@ -8,8 +8,10 @@ use std::{
 
 use libp2p::{PeerId, identity};
 use openraft::BasicNode;
-use openraft_libp2p_cluster::{NodeId, metadata::MetadataRecord, sharding::ShardLayout};
-use serde_json::{Value, json};
+use openraft_libp2p_cluster::{
+  NodeId, http_client::JsonResponseExt, metadata::MetadataRecord, sharding::ShardLayout,
+};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value, json};
 
 struct Node {
   id: NodeId,
@@ -140,7 +142,7 @@ async fn get_until(
     {
       if let Ok(response) = client.get(node.url(path)).send().await
         && response.status().is_success()
-        && let Ok(value) = response.json::<Value>().await
+        && let Ok(value) = response.sonic_json::<Value>().await
         && predicate(&value)
       {
         return (index, value);
@@ -164,9 +166,14 @@ async fn get_until(
 async fn post_until(client: &reqwest::Client, node: &Node, path: &str, body: Value) -> Value {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
   loop {
-    if let Ok(response) = client.post(node.url(path)).json(&body).send().await
+    if let Ok(response) = client
+      .post(node.url(path))
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&body).unwrap())
+      .send()
+      .await
       && response.status().is_success()
-      && let Ok(value) = response.json::<Value>().await
+      && let Ok(value) = response.sonic_json::<Value>().await
       && value["ok"] == true
     {
       return value;
@@ -199,7 +206,7 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
     groups: BTreeMap::from([("tasks".into(), members.clone()), ("users".into(), members)]),
   };
   let layout_path = directory.path().join("layout.json");
-  std::fs::write(&layout_path, serde_json::to_vec(&layout).unwrap()).unwrap();
+  std::fs::write(&layout_path, sonic_rs::to_vec(&layout).unwrap()).unwrap();
   drop(reservations);
   let client = reqwest::Client::builder()
     .timeout(Duration::from_secs(5))
@@ -219,14 +226,15 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
     value["version"].as_u64().is_some()
   })
   .await;
-  assert_eq!(record["layout"], serde_json::to_value(&layout).unwrap());
+  assert_eq!(record["layout"], sonic_rs::to_value(&layout).unwrap());
   let mut update = record;
   update["expected_version"] = update["version"].clone();
   update["config"] = json!({"owner": "integration", "schemas": {"users": {"primary_key": "id"}}});
   assert!(
     client
       .post(nodes[leader].url("/metadata/shop"))
-      .json(&update)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&update).unwrap())
       .send()
       .await
       .unwrap()
@@ -236,7 +244,8 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
   assert_eq!(
     client
       .post(nodes[leader].url("/metadata/shop"))
-      .json(&update)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&update).unwrap())
       .send()
       .await
       .unwrap()
@@ -265,20 +274,21 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
       .is_some_and(|groups| groups.len() == 3)
       && value["topology"]["migrations"]
         .as_array()
-        .is_some_and(Vec::is_empty)
+        .is_some_and(|values| values.is_empty())
       && value["topology"]["pending_cleanup"]
         .as_array()
-        .is_some_and(Vec::is_empty)
+        .is_some_and(|values| values.is_empty())
   })
   .await;
   assert_eq!(record["config"]["owner"], "integration");
   let retired = record["topology"]["groups"]
     .as_object()
     .unwrap()
-    .keys()
-    .find(|group| group.as_str() != "tasks" && group.as_str() != "users")
+    .iter()
+    .map(|(group, _)| group)
+    .find(|group| *group != "tasks" && *group != "users")
     .unwrap()
-    .clone();
+    .to_owned();
   let merged = post_until(
     &client,
     &nodes[3],
@@ -293,10 +303,10 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
       .is_some_and(|groups| groups.len() == 2)
       && value["topology"]["pending_cleanup"]
         .as_array()
-        .is_some_and(Vec::is_empty)
+        .is_some_and(|values| values.is_empty())
       && value["topology"]["retired_groups"]
         .as_array()
-        .is_some_and(|groups| groups.iter().any(|group| group == &retired))
+        .is_some_and(|groups| groups.iter().any(|group| group == retired.as_str()))
   })
   .await;
   assert_eq!(merged_record["config"]["owner"], "integration");
@@ -313,10 +323,10 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
       .is_some_and(|groups| groups.len() == 3 && !groups.contains_key(&retired))
       && value["topology"]["migrations"]
         .as_array()
-        .is_some_and(Vec::is_empty)
+        .is_some_and(|values| values.is_empty())
       && value["topology"]["pending_cleanup"]
         .as_array()
-        .is_some_and(Vec::is_empty)
+        .is_some_and(|values| values.is_empty())
   })
   .await;
   assert_eq!(record["config"]["owner"], "integration");
@@ -334,7 +344,7 @@ async fn metadata_replicates_fails_over_and_bootstraps_split_data_after_full_res
   }
   let (_, restored) = get_until(&client, &nodes[.. 3], "/metadata/shop", |_| true).await;
   assert_eq!(restored, record);
-  let restored: MetadataRecord = serde_json::from_value(restored).unwrap();
+  let restored: MetadataRecord = sonic_rs::from_value(&restored).unwrap();
   assert_eq!(restored.topology.groups.len(), 3);
   nodes[3].start("", &endpoints, None);
   for (key, expected) in [("a", "Alice"), ("z", "Zoe")] {

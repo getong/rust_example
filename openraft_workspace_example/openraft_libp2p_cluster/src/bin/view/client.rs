@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::metadata::{Catalog, MetadataRecord};
 
+#[path = "../../http_client.rs"]
+mod http_client;
+use http_client::JsonResponseExt;
+
 #[path = "../../browser_protocol.rs"]
 pub mod protocol;
 
@@ -16,7 +20,7 @@ pub struct Shard {
   pub collection: String,
   pub start: Option<String>,
   pub end: Option<String>,
-  pub replicas: BTreeMap<String, serde_json::Value>,
+  pub replicas: BTreeMap<String, sonic_rs::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,7 +104,7 @@ impl Client {
           .send()
           .await?
           .error_for_status()?
-          .json::<Vec<MetadataRecord>>()
+          .sonic_json::<Vec<MetadataRecord>>()
           .await?;
         Catalog::new(source.to_owned(), records)
       }
@@ -125,7 +129,7 @@ impl Client {
             .send()
             .await?
             .error_for_status()?
-            .json::<NodeTopology>()
+            .sonic_json::<NodeTopology>()
             .await
         }
         .await;
@@ -194,7 +198,7 @@ impl Client {
       .send()
       .await?
       .error_for_status()?
-      .json::<protocol::Page>()
+      .sonic_json::<protocol::Page>()
       .await?;
     ensure!(
       page.group_id == group_id && page.column_family == cf,
@@ -230,7 +234,7 @@ mod tests {
         let url = reqwest::Url::parse(&format!("http://localhost{path}"))?;
         let body = if request_index == 0 {
           assert_eq!(url.path(), "/proxy/shards/topology");
-          serde_json::json!({
+          sonic_rs::json!({
             "ok": true, "node_id": "replica", "local_groups": ["users-s1"],
             "topology": {"version": 2, "groups": {
               "users-s1": {"collection": "users", "start": "m", "end": null, "replicas": {"replica": {}}}
@@ -247,14 +251,14 @@ mod tests {
           } else {
             assert!(!query.contains_key("cursor"));
           }
-          serde_json::json!({
+          sonic_rs::json!({
             "group_id": "users-s1", "column_family": "sm_data", "column_families": ["sm_data"],
             "rows": [{"key": "m中文&+001", "key_bytes": 13, "value_bytes": 15,
               "value": {"kind": "json", "data": {"active": true}}}],
             "next": if request_index == 1 { Some("opaque_-") } else { None }
           })
         };
-        let body = serde_json::to_string(&body)?;
+        let body = sonic_rs::to_string(&body)?;
         write!(
           stream,
           "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
@@ -297,7 +301,7 @@ mod tests {
 
   #[test]
   fn physical_shards_only_use_their_available_replicas() {
-    let topology: Topology = serde_json::from_value(serde_json::json!({
+    let topology: Topology = sonic_rs::from_value(&sonic_rs::json!({
             "version": 4,
             "groups": {
                 "users": {"collection": "users", "start": null, "end": "m", "replicas": {"a": {}}},

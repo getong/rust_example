@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, ensure};
 use gpui::{prelude::*, *};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::{
   button,
@@ -57,7 +57,7 @@ impl MetadataRecord {
           .topology
           .groups
           .values()
-          .any(|shard| &shard.collection == collection),
+          .any(|shard| shard.collection == collection),
         "集合 {collection} 缺少物理分片"
       );
     }
@@ -73,7 +73,7 @@ impl MetadataRecord {
   }
 
   pub fn tables(&self) -> Vec<TableInfo<'_>> {
-    self
+    let mut tables: Vec<_> = self
       .layout
       .get("groups")
       .and_then(Value::as_object)
@@ -86,11 +86,13 @@ impl MetadataRecord {
           .topology
           .groups
           .iter()
-          .filter(|(_, shard)| &shard.collection == name)
+          .filter(|(_, shard)| shard.collection == name)
           .map(|(group_id, shard)| (group_id.as_str(), shard))
           .collect(),
       })
-      .collect()
+      .collect();
+    tables.sort_unstable_by_key(|table| table.name);
+    tables
   }
 
   fn migration_count(&self, field: &str) -> usize {
@@ -99,11 +101,11 @@ impl MetadataRecord {
       .extra
       .get(field)
       .and_then(Value::as_array)
-      .map_or(0, Vec::len)
+      .map_or(0, |values| values.len())
   }
 
   fn json(&self) -> String {
-    serde_json::to_string_pretty(self).unwrap_or_else(|error| format!("序列化元数据失败：{error}"))
+    sonic_rs::to_string_pretty(self).unwrap_or_else(|error| format!("序列化元数据失败：{error}"))
   }
 }
 
@@ -247,7 +249,7 @@ fn json_section(label: &str, value: &Value) -> Div {
     .child(
       div()
         .text_sm()
-        .child(serde_json::to_string_pretty(value).unwrap_or_default()),
+        .child(sonic_rs::to_string_pretty(value).unwrap_or_default()),
     )
 }
 
@@ -391,7 +393,7 @@ impl Render for MetadataView {
           .child(json_section("调度参数 · settings", &record.settings))
           .child(json_section(
             "自定义表配置 · config",
-            &serde_json::to_value(&record.config).unwrap_or_default(),
+            &sonic_rs::to_value(&record.config).unwrap_or_default(),
           ));
         for field in ["migrations", "pending_cleanup"] {
           if record.migration_count(field) > 0 {
@@ -429,14 +431,15 @@ mod tests {
   };
 
   use anyhow::{Context as _, ensure};
-  use serde_json::Value;
+  use sonic_rs::Value;
 
   use super::Catalog;
   use crate::client::Client;
 
   fn record(cluster_id: &str) -> Value {
-    let replicas = serde_json::json!({"a": {"addr": "node-a"}, "b": {"addr": "node-b"}, "c": {"addr": "node-c"}});
-    serde_json::json!({
+    let replicas =
+      sonic_rs::json!({"a": {"addr": "node-a"}, "b": {"addr": "node-b"}, "c": {"addr": "node-c"}});
+    sonic_rs::json!({
       "cluster_id": cluster_id, "version": 11,
       "layout": {"groups": {"tasks": replicas, "users": replicas}},
       "topology": {
@@ -502,7 +505,7 @@ mod tests {
     let original = record("shop");
     let catalog = Catalog::new(
       "http://leader".into(),
-      vec![serde_json::from_value(original.clone())?],
+      vec![sonic_rs::from_value(&original)?],
     )?;
     let record = &catalog.records[0];
     let tables = record.tables();
@@ -516,7 +519,7 @@ mod tests {
     assert_eq!(tables[1].shards[1].1.start.as_deref(), Some("m"));
     assert_eq!(record.migration_count("migrations"), 0);
     assert!(record.json().len() > 8192);
-    assert_eq!(serde_json::from_str::<Value>(&record.json())?, original);
+    assert_eq!(sonic_rs::from_str::<Value>(&record.json())?, original);
     Ok(())
   }
 
@@ -531,7 +534,7 @@ mod tests {
       }],
       vec![{
         let mut value = record("shop");
-        value["layout"]["groups"] = Value::Null;
+        value["layout"]["groups"] = Value::new();
         value
       }],
       vec![{
@@ -543,7 +546,7 @@ mod tests {
     for values in invalids {
       let records = values
         .into_iter()
-        .map(serde_json::from_value)
+        .map(|value| sonic_rs::from_value(&value))
         .collect::<Result<Vec<_>, _>>()?;
       assert!(Catalog::new("http://leader".into(), records).is_err());
     }
@@ -557,7 +560,7 @@ mod tests {
 
   #[test]
   fn http_metadata_fails_over_followers_and_preserves_proxy_paths() -> anyhow::Result<()> {
-    let expected = serde_json::json!([record("shop")]);
+    let expected = sonic_rs::json!([record("shop")]);
     let (base, server) = server(vec![
       ("/follower/proxy/metadata".into(), 503, "not leader".into()),
       (
@@ -571,7 +574,7 @@ mod tests {
     let client = Client::new(nodes.into(), Duration::from_secs(5))?;
     let catalog = tokio::runtime::Runtime::new()?.block_on(client.metadata())?;
     assert_eq!(catalog.source, format!("{base}/leader/proxy"));
-    assert_eq!(serde_json::to_value(&catalog.records)?, expected);
+    assert_eq!(sonic_rs::to_value(&catalog.records)?, expected);
     server.join().unwrap()?;
     Ok(())
   }

@@ -230,9 +230,13 @@ fn button(label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
 }
 
 fn display_value(value: &CellValue) -> String {
+  use sonic_rs::JsonValueTrait;
+
   match value {
-    CellValue::Json(serde_json::Value::String(value)) => value.clone(),
-    CellValue::Json(value) => serde_json::to_string_pretty(value).unwrap_or_default(),
+    CellValue::Json(value) => value
+      .as_str()
+      .map(str::to_owned)
+      .unwrap_or_else(|| sonic_rs::to_string_pretty(value).unwrap_or_default()),
     CellValue::Text(value) => value.clone(),
     CellValue::Binary => "[二进制数据]".into(),
     CellValue::Truncated => "[值超过 4096 字节，仅显示长度]".into(),

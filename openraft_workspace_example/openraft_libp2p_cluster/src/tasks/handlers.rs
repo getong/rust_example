@@ -371,7 +371,8 @@ impl TaskHandler for WebhookHandler {
     tracing::info!(task_id = %record.id, url = %webhook.url, "delivering webhook");
     let response = webhook_client()
       .post(&webhook.url)
-      .json(&body)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&body).map_err(|err| format!("encode webhook body: {err}"))?)
       .send()
       .await
       .map_err(|err| format!("webhook request to {} failed: {err}", webhook.url))?;

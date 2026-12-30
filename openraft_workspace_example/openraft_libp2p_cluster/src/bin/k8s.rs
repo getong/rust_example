@@ -10,7 +10,7 @@ use openraft_libp2p_cluster::{
   metadata::MetadataRecord,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use sonic_rs::{JsonValueTrait, Value};
 
 #[derive(Parser)]
 #[command(about = "Monitor Raft shard capacity and grow a Kubernetes capacity StatefulSet")]
@@ -68,7 +68,7 @@ impl Opt {
   }
 
   async fn json<T: DeserializeOwned>(&self, args: &[&str]) -> anyhow::Result<T> {
-    serde_json::from_slice(&self.command(args).await?).context("decode kubectl response")
+    sonic_rs::from_slice(&self.command(args).await?).context("decode kubectl response")
   }
 
   async fn metadata(&self) -> anyhow::Result<MetadataRecord> {
@@ -139,7 +139,7 @@ impl Opt {
       last_scale.is_some_and(|last| last.elapsed() < Duration::from_secs(self.cooldown_secs));
     println!(
       "{}",
-      serde_json::json!({"plan": plan, "ready": ready, "cooling_down": cooling_down,
+      sonic_rs::json!({"plan": plan, "ready": ready, "cooling_down": cooling_down,
       "migrating": snapshot.migrating, "apply": self.apply})
     );
     if !self.apply || !ready || cooling_down || plan.target_capacity_nodes <= current {

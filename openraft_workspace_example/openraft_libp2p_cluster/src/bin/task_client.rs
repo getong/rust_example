@@ -8,9 +8,12 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
-use openraft_libp2p_cluster::tasks::{
-  TaskQueueMetrics, TaskRecord, WorkerLeaseRecord,
-  handlers::{TaskPayload, WasmExec},
+use openraft_libp2p_cluster::{
+  http_client::JsonResponseExt,
+  tasks::{
+    TaskQueueMetrics, TaskRecord, WorkerLeaseRecord,
+    handlers::{TaskPayload, WasmExec},
+  },
 };
 use serde::Deserialize;
 
@@ -240,11 +243,12 @@ impl Client {
     let response: EmailResponse = self
       .http
       .post(format!("{}/tasks/email", self.base))
-      .json(&body)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&body)?)
       .send()
       .await
       .context("push request failed")?
-      .json()
+      .sonic_json()
       .await
       .context("decode push response")?;
     if !response.ok {
@@ -276,7 +280,7 @@ impl Client {
       .send()
       .await
       .context("push-task request failed")?
-      .json()
+      .sonic_json()
       .await
       .context("decode push-task response")?;
     if !response.ok {
@@ -295,7 +299,7 @@ impl Client {
       .send()
       .await
       .context("replay request failed")?
-      .json()
+      .sonic_json()
       .await
       .context("decode replay response")?;
     if !response.ok {
@@ -314,7 +318,7 @@ impl Client {
       .send()
       .await
       .context("list request failed")?
-      .json()
+      .sonic_json()
       .await
       .context("decode list response")?;
     if !response.ok {
@@ -333,7 +337,7 @@ impl Client {
       .send()
       .await
       .context("workers request failed")?
-      .json()
+      .sonic_json()
       .await
       .context("decode workers response")?;
     if !response.ok {
@@ -352,7 +356,7 @@ impl Client {
       .send()
       .await
       .context("metrics request failed")?
-      .json()
+      .sonic_json()
       .await
       .context("decode metrics response")?;
     match response.metrics {

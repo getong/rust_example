@@ -1,4 +1,5 @@
 use libp2p::{PeerId, identity};
+use sonic_rs::JsonValueMutTrait;
 
 use super::*;
 
@@ -430,9 +431,9 @@ fn jump_hash_keeps_offline_slots_and_selects_distinct_live_replicas() {
 fn topology_supports_old_snapshots_and_rejects_duplicate_slots() {
   let layout = layout();
   let mut topology = ShardTopology::from_layout(&layout);
-  let mut encoded = serde_json::to_value(&topology).unwrap();
-  encoded.as_object_mut().unwrap().remove("placement_nodes");
-  let restored: ShardTopology = serde_json::from_value(encoded).unwrap();
+  let mut encoded = sonic_rs::to_value(&topology).unwrap();
+  encoded.as_object_mut().unwrap().remove(&"placement_nodes");
+  let restored: ShardTopology = sonic_rs::from_value(&encoded).unwrap();
   restored.validate(&layout).unwrap();
   assert!(restored.placement_nodes.is_empty());
   topology

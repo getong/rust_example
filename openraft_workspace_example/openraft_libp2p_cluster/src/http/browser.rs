@@ -188,6 +188,8 @@ fn preview(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+  use sonic_rs::JsonValueTrait;
+
   use super::*;
 
   #[test]
@@ -197,7 +199,7 @@ mod tests {
       if data["id"].as_u64() == Some(u64::MAX) && data["active"] == true && data["note"].is_null()));
     // JSON objects are nested objects on the wire, not escaped JSON strings.
     let wire = sonic_rs::to_string(&value).unwrap();
-    let wire: serde_json::Value = sonic_rs::from_str(&wire).unwrap();
+    let wire: sonic_rs::Value = sonic_rs::from_str(&wire).unwrap();
     assert!(wire["data"].is_object());
     assert!(matches!(structured_value(b"null"), CellValue::Json(data) if data.is_null()));
     assert!(matches!(

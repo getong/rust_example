@@ -319,7 +319,7 @@ async fn handle_shard_admin_inner(
         network,
         groups::TASKS,
         "get_topology",
-        &serde_json::json!({}),
+        &sonic_rs::json!({}),
       )
       .await
       {
@@ -358,7 +358,7 @@ async fn handle_shard_admin_inner(
         network,
         groups::TASKS,
         "get_topology",
-        &serde_json::json!({}),
+        &sonic_rs::json!({}),
       )
       .await
       {
@@ -448,7 +448,7 @@ async fn handle_shard_admin_inner(
         network,
         groups::TASKS,
         "get_topology",
-        &serde_json::json!({}),
+        &sonic_rs::json!({}),
       )
       .await
       {
@@ -948,7 +948,7 @@ where
       network,
       groups::TASKS,
       "get_topology",
-      &serde_json::json!({}),
+      &sonic_rs::json!({}),
     )
     .await
     {
@@ -1429,7 +1429,7 @@ async fn execute_cutover_range(
     network,
     groups::TASKS,
     "get_topology",
-    &serde_json::json!({}),
+    &sonic_rs::json!({}),
   )
   .await?;
   if !topology.migrations.iter().any(|task| {

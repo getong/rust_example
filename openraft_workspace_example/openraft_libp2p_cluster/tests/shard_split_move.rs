@@ -8,8 +8,8 @@ use std::{
 
 use libp2p::{PeerId, identity};
 use openraft::BasicNode;
-use openraft_libp2p_cluster::{NodeId, sharding::ShardLayout};
-use serde_json::{Value, json};
+use openraft_libp2p_cluster::{NodeId, http_client::JsonResponseExt, sharding::ShardLayout};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value, json};
 
 struct Node {
   id: NodeId,
@@ -182,7 +182,7 @@ fn ids(slice: &[Node]) -> Vec<NodeId> {
 fn write_layout(dir: &Path, layout: &ShardLayout) -> PathBuf {
   layout.validate().unwrap();
   let path = dir.join("layout.json");
-  std::fs::write(&path, serde_json::to_vec(layout).unwrap()).unwrap();
+  std::fs::write(&path, sonic_rs::to_vec(layout).unwrap()).unwrap();
   path
 }
 
@@ -196,11 +196,17 @@ fn client() -> reqwest::Client {
 async fn post_until_ok(client: &reqwest::Client, url: &str, body: &Value) -> Value {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
   loop {
-    let last_detail = match client.post(url).json(body).send().await {
+    let last_detail = match client
+      .post(url)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(body).unwrap())
+      .send()
+      .await
+    {
       Ok(resp) => {
         let status = resp.status();
         match resp.text().await {
-          Ok(text) => match serde_json::from_str::<Value>(&text) {
+          Ok(text) => match sonic_rs::from_str::<Value>(&text) {
             Ok(value)
               if value["ok"] == true
                 || (url.ends_with("/delete")
@@ -255,7 +261,7 @@ async fn fetch_topology(client: &reqwest::Client, node: &Node) -> Option<Value> 
     .send()
     .await
     .ok()?
-    .json::<Value>()
+    .sonic_json::<Value>()
     .await
     .ok()?;
   if resp["ok"] == true && resp["topology"].is_object() {
@@ -296,7 +302,7 @@ async fn local_groups(client: &reqwest::Client, node: &Node) -> BTreeSet<String>
   loop {
     if let Ok(response) = client.get(node.url("/groups")).send().await
       && response.status().is_success()
-      && let Ok(body) = response.json::<Value>().await
+      && let Ok(body) = response.sonic_json::<Value>().await
       && let Some(groups) = body["groups"].as_array()
     {
       return groups
@@ -351,7 +357,7 @@ async fn group_leader_id(client: &reqwest::Client, node: &Node, group: &str) -> 
     .send()
     .await
     .ok()?
-    .json()
+    .sonic_json()
     .await
     .ok()?;
   let g = resp["groups"].as_array()?.first()?;
@@ -394,7 +400,7 @@ async fn voter_set_on(
     .send()
     .await
     .ok()?
-    .json()
+    .sonic_json()
     .await
     .ok()?;
   let g = resp["groups"].as_array()?.first()?;
@@ -458,7 +464,7 @@ async fn physical_keys(
     if !resp.status().is_success() {
       return keys;
     }
-    let body: Value = resp.json().await.unwrap();
+    let body: Value = resp.sonic_json().await.unwrap();
     keys.extend(
       body["rows"]
         .as_array()
@@ -523,7 +529,12 @@ async fn cli_list_prefix(node: &Node, group: &str, prefix: &str) -> BTreeMap<Str
 }
 
 fn topo_groups(topo: &Value) -> Vec<&Value> {
-  topo["groups"].as_object().unwrap().values().collect()
+  topo["groups"]
+    .as_object()
+    .unwrap()
+    .iter()
+    .map(|(_, value)| value)
+    .collect()
 }
 
 #[tokio::test]
@@ -551,11 +562,12 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   // Reserved internal keys must not be readable or writable by clients.
   let reserved_read: Value = http
     .post(nodes[0].url("/read"))
-    .json(&json!({"group_id":"users","key":"\u{0}__shard_topology"}))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(&json!({"group_id":"users","key":"\u{0}__shard_topology"})).unwrap())
     .send()
     .await
     .unwrap()
-    .json()
+    .sonic_json()
     .await
     .unwrap();
   assert_eq!(
@@ -571,7 +583,8 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   ] {
     let status = http
       .post(nodes[1].url("/shards/split"))
-      .json(&body)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&body).unwrap())
       .send()
       .await
       .unwrap()
@@ -583,7 +596,11 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   }
   let move_tasks_status = http
     .post(nodes[1].url("/shards/move"))
-    .json(&json!({"group_id":"tasks","target_nodes":ids(&nodes[1..4]),"wait":false}))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({"group_id":"tasks","target_nodes":ids(&nodes[1..4]),"wait":false}))
+        .unwrap(),
+    )
     .send()
     .await
     .unwrap()
@@ -592,7 +609,11 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
 
   let no_op_move_status = http
     .post(nodes[1].url("/shards/move"))
-    .json(&json!({"group_id":"users","target_nodes":ids(&nodes[0..3]),"wait":false}))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({"group_id":"users","target_nodes":ids(&nodes[0..3]),"wait":false}))
+        .unwrap(),
+    )
     .send()
     .await
     .unwrap()
@@ -602,18 +623,22 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   // First split: users [None, k30) stays on 0..3; right half [k30, None) goes to 3..6.
   let split_resp = http
     .post(nodes[4].url("/shards/split"))
-    .json(&json!({
-      "group_id": "users",
-      "key": "k30",
-      "target_replicas": ids(&nodes[3..6]),
-      "wait": true,
-      "wait_timeout_ms": 60000,
-    }))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({
+        "group_id": "users",
+        "key": "k30",
+        "target_replicas": ids(&nodes[3..6]),
+        "wait": true,
+        "wait_timeout_ms": 60000,
+      }))
+      .unwrap(),
+    )
     .send()
     .await
     .unwrap();
   let split_status = split_resp.status();
-  let split_body: Value = split_resp.json().await.unwrap();
+  let split_body: Value = split_resp.sonic_json().await.unwrap();
   assert_eq!(
     split_status,
     reqwest::StatusCode::OK,
@@ -691,18 +716,22 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   // Second split of the right sub-group: [k60, None) -> new group on [0, 1, 5].
   let subsplit_resp = http
     .post(nodes[2].url("/shards/split"))
-    .json(&json!({
-      "group_id": right_id,
-      "key": "k60",
-      "target_replicas": [nodes[0].id, nodes[1].id, nodes[5].id],
-      "wait": true,
-      "wait_timeout_ms": 60000,
-    }))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({
+        "group_id": right_id,
+        "key": "k60",
+        "target_replicas": [nodes[0].id, nodes[1].id, nodes[5].id],
+        "wait": true,
+        "wait_timeout_ms": 60000,
+      }))
+      .unwrap(),
+    )
     .send()
     .await
     .unwrap();
   let subsplit_status = subsplit_resp.status();
-  let subsplit_body: Value = subsplit_resp.json().await.unwrap();
+  let subsplit_body: Value = subsplit_resp.sonic_json().await.unwrap();
   assert_eq!(
     subsplit_status,
     reqwest::StatusCode::OK,
@@ -724,17 +753,24 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   // Move right_id (currently 3,4,5) to [0,4,5], dropping node 3.
   let move1 = http
     .post(nodes[1].url("/shards/move"))
-    .json(&json!({
-      "group_id": right_id,
-      "target_nodes": [nodes[0].id, nodes[4].id, nodes[5].id],
-      "wait": true,
-      "wait_timeout_ms": 60000,
-    }))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({
+        "group_id": right_id,
+        "target_nodes": [nodes[0].id, nodes[4].id, nodes[5].id],
+        "wait": true,
+        "wait_timeout_ms": 60000,
+      }))
+      .unwrap(),
+    )
     .send()
     .await
     .unwrap();
   assert_eq!(move1.status(), reqwest::StatusCode::OK);
-  assert_eq!(move1.json::<Value>().await.unwrap()["completed"], true);
+  assert_eq!(
+    move1.sonic_json::<Value>().await.unwrap()["completed"],
+    true
+  );
 
   let expected_v1 = id_set(&[
     nodes[0].id.to_string(),
@@ -760,17 +796,24 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   // 0.
   let move2 = http
     .post(nodes[3].url("/shards/move"))
-    .json(&json!({
-      "group_id": right2_id,
-      "target_nodes": [nodes[1].id, nodes[2].id, nodes[4].id],
-      "wait": true,
-      "wait_timeout_ms": 60000,
-    }))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({
+        "group_id": right2_id,
+        "target_nodes": [nodes[1].id, nodes[2].id, nodes[4].id],
+        "wait": true,
+        "wait_timeout_ms": 60000,
+      }))
+      .unwrap(),
+    )
     .send()
     .await
     .unwrap();
   assert_eq!(move2.status(), reqwest::StatusCode::OK);
-  assert_eq!(move2.json::<Value>().await.unwrap()["completed"], true);
+  assert_eq!(
+    move2.sonic_json::<Value>().await.unwrap()["completed"],
+    true
+  );
   let expected_v2 = id_set(&[
     nodes[1].id.to_string(),
     nodes[2].id.to_string(),
@@ -1043,11 +1086,11 @@ async fn gossip_discovers_unassigned_nodes_and_repairs_failed_replicas() {
     90,
     |topology| {
       topology["groups"].as_object().is_some_and(|groups| {
-        groups.values().any(|group| {
+        groups.iter().any(|(_, group)| {
           group["collection"] == "users"
             && group["replicas"]
               .as_object()
-              .is_some_and(|replicas| replicas.keys().any(|node| new_nodes.contains(node)))
+              .is_some_and(|replicas| replicas.iter().any(|(node, _)| new_nodes.contains(node)))
         })
       })
     },
@@ -1056,7 +1099,9 @@ async fn gossip_discovers_unassigned_nodes_and_repairs_failed_replicas() {
   assert_eq!(topology["placement_nodes"].as_array().unwrap().len(), 6);
   wait_migrations_quiet(&http, &cluster, 90).await;
   let topology = wait_topology(&http, &cluster, "settled topology", 10, |topology| {
-    topology["migrations"].as_array().is_some_and(Vec::is_empty)
+    topology["migrations"]
+      .as_array()
+      .is_some_and(|values| values.is_empty())
   })
   .await;
   let (group_id, group) = topology["groups"]
@@ -1067,16 +1112,16 @@ async fn gossip_discovers_unassigned_nodes_and_repairs_failed_replicas() {
       group["collection"] == "users"
         && group["replicas"]
           .as_object()
-          .is_some_and(|replicas| replicas.keys().any(|node| new_nodes.contains(node)))
+          .is_some_and(|replicas| replicas.iter().any(|(node, _)| new_nodes.contains(node)))
     })
     .unwrap();
-  let group_id = group_id.clone();
+  let group_id = group_id.to_owned();
   let replicas = group["replicas"].as_object().unwrap();
   let failed_index = cluster
     .iter()
     .enumerate()
     .find(|(_, node)| {
-      replicas.contains_key(node.id.as_str()) && new_nodes.contains(node.id.as_str())
+      replicas.contains_key(&node.id.as_str()) && new_nodes.contains(node.id.as_str())
     })
     .map(|(index, _)| index)
     .unwrap();
@@ -1170,7 +1215,7 @@ async fn auto_balance_moves_overloaded_replicas_and_preserves_data() {
       let replicas: BTreeSet<String> = group["replicas"]
         .as_object()
         .into_iter()
-        .flat_map(|m| m.keys().cloned())
+        .flat_map(|members| members.iter().map(|(node, _)| node.to_owned()))
         .collect();
       replicas != initial_static[*g]
     })
@@ -1280,15 +1325,19 @@ async fn online_split_preserves_concurrent_updates_deletes_and_empty_key() {
   started_rx.await.unwrap();
   let response = http
     .post(cluster[5].url("/shards/split"))
-    .json(&json!({
-      "group_id":"users", "key":"", "target_replicas":ids(&cluster[3..6]),
-      "wait":true, "wait_timeout_ms":60000,
-    }))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(
+      sonic_rs::to_vec(&json!({
+        "group_id":"users", "key":"", "target_replicas":ids(&cluster[3..6]),
+        "wait":true, "wait_timeout_ms":60000,
+      }))
+      .unwrap(),
+    )
     .send()
     .await
     .unwrap();
   let status = response.status();
-  let body: Value = response.json().await.unwrap();
+  let body: Value = response.sonic_json().await.unwrap();
   stop.store(true, std::sync::atomic::Ordering::SeqCst);
   let last_value = writer.await.unwrap();
   assert_eq!(status, reqwest::StatusCode::OK, "{body}");
@@ -1385,7 +1434,7 @@ async fn check_byte_auto_split(limit: Option<usize>) {
     .unwrap()
     .error_for_status()
     .unwrap()
-    .json()
+    .sonic_json()
     .await
     .unwrap();
   let shards: Vec<_> = snapshot
@@ -1483,14 +1532,12 @@ async fn auto_split_converges_and_preserves_data() {
 async fn merge_and_wait(http: &reqwest::Client, node: &Node, source: &str, target: &str) -> Value {
   let response = http
     .post(node.url("/shards/merge"))
-    .json(
-      &json!({"source_group":source, "target_group":target, "wait":true, "wait_timeout_ms":60000}),
-    )
+    .header(reqwest::header::CONTENT_TYPE, "application/json").body(sonic_rs::to_vec(&json!({"source_group":source, "target_group":target, "wait":true, "wait_timeout_ms":60000}),).unwrap())
     .send()
     .await
     .unwrap();
   let status = response.status();
-  let body: Value = response.json().await.unwrap();
+  let body: Value = response.sonic_json().await.unwrap();
   assert_eq!(status, reqwest::StatusCode::OK, "{body}");
   assert_eq!(body["completed"], true, "{body}");
   body
@@ -1542,8 +1589,10 @@ async fn merge_shrinks_groups_preserves_live_crud_and_survives_restart() {
   wait_topology(&http, &cluster, "split cleanup finished", 30, |topology| {
     topology["pending_cleanup"]
       .as_array()
-      .is_some_and(Vec::is_empty)
-      && topology["migrations"].as_array().is_some_and(Vec::is_empty)
+      .is_some_and(|values| values.is_empty())
+      && topology["migrations"]
+        .as_array()
+        .is_some_and(|values| values.is_empty())
   })
   .await;
   for (source, target) in [
@@ -1554,7 +1603,8 @@ async fn merge_shrinks_groups_preserves_live_crud_and_survives_restart() {
   ] {
     let response = http
       .post(cluster[4].url("/shards/merge"))
-      .json(&json!({"source_group":source,"target_group":target}))
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&json!({"source_group":source,"target_group":target})).unwrap())
       .send()
       .await
       .unwrap();
@@ -1617,7 +1667,8 @@ async fn merge_shrinks_groups_preserves_live_crud_and_survives_restart() {
     topology["groups"]
       .as_object()
       .unwrap()
-      .values()
+      .iter()
+      .map(|(_, value)| value)
       .filter(|group| group["collection"] == "users")
       .count(),
     1
@@ -1689,7 +1740,7 @@ async fn merge_recovers_when_control_and_source_leaders_fail() {
   wait_topology(&http, &cluster, "split idle", 30, |topology| {
     topology["pending_cleanup"]
       .as_array()
-      .is_some_and(Vec::is_empty)
+      .is_some_and(|values| values.is_empty())
   })
   .await;
   let control_leader = wait_group_leader(&http, &cluster, "tasks", 30).await;
@@ -1711,7 +1762,7 @@ async fn merge_recovers_when_control_and_source_leaders_fail() {
     }),
   )
   .await;
-  assert!(posted["migration_id"].is_string());
+  assert!(posted["migration_id"].is_str());
   cluster[control_index].stop();
   wait_topology(
     &http,
@@ -1720,10 +1771,12 @@ async fn merge_recovers_when_control_and_source_leaders_fail() {
     90,
     |topology| {
       topology["groups"].get("users").is_none()
-        && topology["migrations"].as_array().is_some_and(Vec::is_empty)
+        && topology["migrations"]
+          .as_array()
+          .is_some_and(|values| values.is_empty())
         && topology["pending_cleanup"]
           .as_array()
-          .is_some_and(Vec::is_empty)
+          .is_some_and(|values| values.is_empty())
     },
   )
   .await;
@@ -1763,13 +1816,14 @@ async fn unavailable_groups_time_out_without_reporting_missing_data() {
   let started = tokio::time::Instant::now();
   let unknown = http
     .post(cluster[0].url("/read"))
-    .json(&json!({"group_id":"missing-group", "key":"durable"}))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(&json!({"group_id":"missing-group", "key":"durable"})).unwrap())
     .send()
     .await
     .unwrap();
   assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
   assert_eq!(
-    unknown.json::<Value>().await.unwrap()["code"],
+    unknown.sonic_json::<Value>().await.unwrap()["code"],
     "GROUP_NOT_FOUND"
   );
   assert!(started.elapsed() < Duration::from_secs(2));
@@ -1787,7 +1841,8 @@ async fn unavailable_groups_time_out_without_reporting_missing_data() {
     let started = tokio::time::Instant::now();
     let response = http
       .post(cluster[gateway].url("/read"))
-      .json(&json!({"group_id":"users", "key":"durable"}))
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&json!({"group_id":"users", "key":"durable"})).unwrap())
       .send()
       .await
       .unwrap();
@@ -1796,7 +1851,7 @@ async fn unavailable_groups_time_out_without_reporting_missing_data() {
       response.status(),
       reqwest::StatusCode::GATEWAY_TIMEOUT | reqwest::StatusCode::SERVICE_UNAVAILABLE
     ));
-    let body: Value = response.json().await.unwrap();
+    let body: Value = response.sonic_json().await.unwrap();
     assert_eq!(body["ok"], false);
     assert_eq!(body["found"], false);
     assert_eq!(body["retryable"], true);
@@ -1806,13 +1861,14 @@ async fn unavailable_groups_time_out_without_reporting_missing_data() {
   let started = tokio::time::Instant::now();
   let response = http
     .post(cluster[0].url("/read"))
-    .json(&json!({"group_id":"users", "key":"durable"}))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(&json!({"group_id":"users", "key":"durable"})).unwrap())
     .send()
     .await
     .unwrap();
   assert!(started.elapsed() < Duration::from_secs(3));
   assert!(
-    !response.json::<Value>().await.unwrap()["ok"]
+    !response.sonic_json::<Value>().await.unwrap()["ok"]
       .as_bool()
       .unwrap()
   );

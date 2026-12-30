@@ -7,8 +7,10 @@ use std::{
 };
 
 use openraft::BasicNode;
-use openraft_libp2p_cluster::{NodeId, sharding::ShardLayout, tls_security::IdentityManifest};
-use serde_json::{Value, json};
+use openraft_libp2p_cluster::{
+  NodeId, http_client::JsonResponseExt, sharding::ShardLayout, tls_security::IdentityManifest,
+};
+use sonic_rs::{JsonValueTrait, Value, json};
 
 fn generate_bundle(path: &Path) -> IdentityManifest {
   let result = Command::new(env!("CARGO_BIN_EXE_olpc-tls-keygen"))
@@ -21,7 +23,7 @@ fn generate_bundle(path: &Path) -> IdentityManifest {
     "{}",
     String::from_utf8_lossy(&result.stderr)
   );
-  serde_json::from_slice(&result.stdout).unwrap()
+  sonic_rs::from_slice(&result.stdout).unwrap()
 }
 
 struct Node {
@@ -130,9 +132,14 @@ impl Drop for Node {
 async fn post_until(client: &reqwest::Client, node: &Node, path: &str, body: Value) -> Value {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
   loop {
-    if let Ok(response) = client.post(node.url(path)).json(&body).send().await
+    if let Ok(response) = client
+      .post(node.url(path))
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(sonic_rs::to_vec(&body).unwrap())
+      .send()
+      .await
       && response.status().is_success()
-      && let Ok(value) = response.json::<Value>().await
+      && let Ok(value) = response.sonic_json::<Value>().await
       && value["ok"] == true
     {
       return value;
@@ -169,7 +176,7 @@ async fn generated_tls_identities_support_tcp_and_websocket_raft_failover_and_cl
       groups: BTreeMap::from([("tasks".into(), members.clone()), ("users".into(), members)]),
     };
     let layout_path = directory.path().join("layout.json");
-    std::fs::write(&layout_path, serde_json::to_vec(&layout).unwrap()).unwrap();
+    std::fs::write(&layout_path, sonic_rs::to_vec(&layout).unwrap()).unwrap();
     drop(reservations);
     for node in &mut nodes {
       node.start(&layout_path);

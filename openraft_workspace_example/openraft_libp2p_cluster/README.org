@@ -2,6 +2,10 @@
 
 分片架构与源码流程说明见 [[file:OPENRAFT_SHARDING.org][当前项目的 OpenRaft 数据分片实现]]。
 
+JSON 编解码、动态值和 =json!= 宏统一使用 =sonic-rs=，保留 Serde 派生支持。
+HTTP 客户端显式编码请求体并设置 =application/json=，通过共享的
+=JsonResponseExt::sonic_json= 解码响应；本包不启用 reqwest 的 =json= feature。
+
 ** usage
 
 *** 并发批量 CRUD 与保留测试数据

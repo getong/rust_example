@@ -1,6 +1,7 @@
 use clap::Parser;
 use libp2p::{PeerId, identity};
 use openraft::BasicNode;
+use sonic_rs::JsonValueMutTrait;
 
 use super::*;
 
@@ -32,7 +33,7 @@ fn update() -> MetadataUpdate {
     settings: ShardSettings::from_opt(&opt),
     config: BTreeMap::from([(
       "schema".into(),
-      serde_json::json!({"users": {"primary_key": "id"}}),
+      sonic_rs::json!({"users": {"primary_key": "id"}}),
     )]),
   }
 }
@@ -42,9 +43,9 @@ fn shard_byte_threshold_defaults_and_survives_metadata_roundtrip() {
   let request = update();
   assert_eq!(request.settings.split_keys, 0);
   assert_eq!(request.settings.split_bytes, 536_870_912);
-  let mut legacy = serde_json::to_value(&request.settings).unwrap();
-  legacy.as_object_mut().unwrap().remove("split_bytes");
-  let settings: ShardSettings = serde_json::from_value(legacy).unwrap();
+  let mut legacy = sonic_rs::to_value(&request.settings).unwrap();
+  legacy.as_object_mut().unwrap().remove(&"split_bytes");
+  let settings: ShardSettings = sonic_rs::from_value(&legacy).unwrap();
   assert_eq!(settings.split_bytes, 536_870_912);
   let mut opt = Opt::try_parse_from([
     "node",
@@ -123,7 +124,7 @@ fn metadata_cas_rejects_stale_writers_and_topology_regressions() {
   let mut next = record.as_update();
   next
     .config
-    .insert("retention_days".into(), serde_json::json!(30));
+    .insert("retention_days".into(), sonic_rs::json!(30));
   let changed = next_record("shop", Some(&previous), next).unwrap();
   assert_eq!(changed.version, 3);
   assert_eq!(changed.config["retention_days"], 30);
@@ -168,7 +169,7 @@ fn metadata_bootstrap_keeps_newer_local_topology_and_checks_node_roles() {
   let mut conflicting = record.clone();
   conflicting
     .config
-    .insert("conflict".into(), serde_json::json!(true));
+    .insert("conflict".into(), sonic_rs::json!(true));
   assert!(persist_bootstrap(directory.path(), &conflicting).is_err());
   conflicting.cluster_id = "another-cluster".into();
   conflicting.version += 1;
@@ -193,7 +194,7 @@ async fn metadata_commands_apply_cas_atomically_and_survive_store_reopen() {
     .unwrap();
   let winner = update();
   let mut stale = winner.clone();
-  stale.config.insert("stale".into(), serde_json::json!(true));
+  stale.config.insert("stale".into(), sonic_rs::json!(true));
   let entries: Vec<_> = [winner, stale]
     .into_iter()
     .enumerate()

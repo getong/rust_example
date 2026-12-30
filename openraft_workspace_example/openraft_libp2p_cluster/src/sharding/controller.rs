@@ -739,7 +739,7 @@ async fn execute_range_migration(
       network,
       &migration.target_group,
       "ping",
-      &serde_json::json!({}),
+      &sonic_rs::json!({}),
     )
     .await
     .is_ok()
