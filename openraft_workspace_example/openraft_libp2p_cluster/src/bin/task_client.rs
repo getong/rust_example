@@ -227,8 +227,12 @@ struct Client {
 impl Client {
   fn new(addr: &str) -> anyhow::Result<Self> {
     Ok(Self {
-      base: format!("http://{addr}"),
-      http: reqwest::Client::builder()
+      base: if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.trim_end_matches('/').to_owned()
+      } else {
+        format!("http://{addr}")
+      },
+      http: openraft_libp2p_cluster::http_client::authenticated_client_builder()?
         .timeout(Duration::from_secs(10))
         .build()?,
     })

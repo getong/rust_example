@@ -182,7 +182,10 @@ pub(crate) fn handle_command(swarm: &mut Swarm<Behaviour>, cmd: Command, state: 
     Command::GossipsubPublish { topic, data } => {
       let topic = gossipsub::IdentTopic::new(topic);
       if let Err(err) = swarm.behaviour_mut().gossipsub.publish(topic, data) {
-        tracing::warn!("gossipsub publish failed: {err}");
+        tracing::warn!(
+          error = crate::network::logging::redacted(&err),
+          "gossipsub publish failed"
+        );
       }
     }
     Command::GetLibp2pInfo { resp } => {
@@ -225,11 +228,17 @@ pub(crate) fn publish_openraft_snapshot_partial(
         Ok(data) => {
           let topic = gossipsub::IdentTopic::new(OPENRAFT_SYNC_AVAILABLE_TOPIC);
           if let Err(err) = swarm.behaviour_mut().gossipsub.publish(topic, data) {
-            tracing::debug!(error = ?err, "publish snapshot-available announcement failed");
+            tracing::debug!(
+              error = crate::network::logging::redacted(&err),
+              "publish snapshot-available announcement failed"
+            );
           }
         }
         Err(err) => {
-          tracing::warn!(error = ?err, "encode snapshot-available announcement failed");
+          tracing::warn!(
+            error = crate::network::logging::redacted(&err),
+            "encode snapshot-available announcement failed"
+          );
         }
       }
       openraft_sync.insert_local(partial);

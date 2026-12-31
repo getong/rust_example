@@ -79,8 +79,8 @@ impl Client {
     for node in &nodes {
       let url = reqwest::Url::parse(node).context("无效的 --node 地址")?;
       ensure!(
-        url.scheme() == "http" && url.host_str().is_some(),
-        "--node 需要 http:// 地址"
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+        "--node 需要 http:// 或 https:// 地址"
       );
       ensure!(
         url.query().is_none() && url.fragment().is_none(),
@@ -88,7 +88,9 @@ impl Client {
       );
     }
     Ok(Self {
-      http: reqwest::Client::builder().timeout(timeout).build()?,
+      http: openraft_libp2p_cluster::http_client::authenticated_client_builder()?
+        .timeout(timeout)
+        .build()?,
       nodes,
     })
   }

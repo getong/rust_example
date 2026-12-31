@@ -93,7 +93,7 @@ async fn redial_pinned_peers(
       if now < until {
         tracing::debug!(
           peer = %peer_id,
-          addr = %addr,
+          addr = crate::network::logging::redacted(&addr),
           retry_in_ms = (until - now).as_millis(),
           "automatic reconnect backoff active"
         );
@@ -103,7 +103,7 @@ async fn redial_pinned_peers(
     }
     tracing::debug!(
       peer = %peer_id,
-      addr = %addr,
+      addr = crate::network::logging::redacted(&addr),
       "reconnecting to peer"
     );
     dial_peer_addr(swarm, addr.clone());
@@ -167,7 +167,7 @@ async fn maintain_overlay_floor(
   });
 
   for (peer, addr) in candidates.into_iter().take(want) {
-    tracing::debug!(peer = %peer, addr = %addr, "overlay floor dial");
+    tracing::debug!(peer = %peer, addr = crate::network::logging::redacted(&addr), "overlay floor dial");
     dial_peer_addr(swarm, addr.clone());
     add_kad_address_from_p2p(swarm, &addr);
   }

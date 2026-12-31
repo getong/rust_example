@@ -108,3 +108,56 @@ groups:
           description: >-
             Directed assignment RPCs to workers are slow or timing out;
             workers fall back to reconciliation polling, delaying tasks.
+
+      - alert: HttpAuthorizationRejections
+        expr: sum by (instance) (rate(authorization_reject_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP authentication or authorization failures on {{ $labels.instance }}"
+          description: "Check credential expiry, caller roles and unexpected management traffic."
+
+      - alert: HttpRateLimited
+        expr: sum by (instance) (rate(http_429_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP client budgets repeatedly exhausted on {{ $labels.instance }}"
+          description: "Inspect authorized caller traffic and proxy aggregation before raising budgets."
+
+      - alert: TopologyCasConflicts
+        expr: sum by (instance) (increase(topology_cas_conflict_total[10m])) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated shard topology CAS conflicts on {{ $labels.instance }}"
+          description: "Inspect competing topology operations and migration conflict domains."
+
+      - alert: RocksdbDurabilityDowngraded
+        expr: runtime_config_rocksdb_sync_writes_enabled == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RocksDB synchronous WAL writes disabled on {{ $labels.instance }}"
+          description: "Review recovery audit events and restore synchronous writes with a current configuration version."
+
+      - alert: GossipAuthorizationRejections
+        expr: sum by (instance) (rate(gossip_reject_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cluster gossip messages rejected on {{ $labels.instance }}"
+          description: "Check configured identities, current membership, clocks and upgrade compatibility."
+
+      - alert: MigrationCleanupActivity
+        expr: sum by (instance) (increase(migration_cleanup_bytes[5m])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Migrated logical data cleaned on {{ $labels.instance }}"
+          description: "Review migration cleanup history; logical deletion does not imply physical disk space has been reclaimed."

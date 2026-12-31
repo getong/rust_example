@@ -1,7 +1,11 @@
 #![allow(clippy::uninlined_format_args)]
 #![deny(unused_qualifications)]
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+  collections::BTreeMap,
+  path::{Path, PathBuf},
+  sync::Arc,
+};
 
 use arc_swap::ArcSwap;
 
@@ -79,6 +83,8 @@ pub struct GroupRegistry {
   groups: Arc<ArcSwap<GroupHandleMap>>,
   layout: Option<Arc<sharding::ShardLayout>>,
   shard_topology: Arc<arc_swap::ArcSwapOption<sharding::ShardTopology>>,
+  resource_lock: Arc<tokio::sync::Mutex<()>>,
+  storage_root: Option<Arc<PathBuf>>,
 }
 
 impl GroupRegistry {
@@ -97,6 +103,21 @@ impl GroupRegistry {
 
   pub fn layout(&self) -> Option<&sharding::ShardLayout> {
     self.layout.as_deref()
+  }
+
+  pub async fn lock_resources(&self) -> tokio::sync::OwnedMutexGuard<()> {
+    self.resource_lock.clone().lock_owned().await
+  }
+
+  pub(crate) fn with_storage_root(self, root: PathBuf) -> Self {
+    Self {
+      storage_root: Some(Arc::new(root)),
+      ..self
+    }
+  }
+
+  pub(crate) fn storage_root(&self) -> Option<&Path> {
+    self.storage_root.as_deref().map(PathBuf::as_path)
   }
 
   pub fn shard_topology(&self) -> Option<Arc<sharding::ShardTopology>> {

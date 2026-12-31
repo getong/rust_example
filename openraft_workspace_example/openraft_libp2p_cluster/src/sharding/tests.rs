@@ -212,6 +212,10 @@ fn shard_topology_tiles_and_builds_split_and_move_specs() {
     end: None,
     target_replicas: BTreeMap::from([(n3.clone(), b3.clone()), (n4.clone(), b4.clone())]),
     source_replicas: BTreeMap::new(),
+    generation: 0,
+    operation_id: None,
+    operation_fingerprint: None,
+    created_unix_ms: 0,
   });
   split_topo.validate(&layout).unwrap();
   let specs_n3 = split_topo.local_group_specs(&n3);
@@ -235,6 +239,10 @@ fn shard_topology_tiles_and_builds_split_and_move_specs() {
     end: None,
     target_replicas: BTreeMap::from([(n3.clone(), b3.clone()), (n4.clone(), b4.clone())]),
     source_replicas: BTreeMap::new(),
+    generation: 0,
+    operation_id: None,
+    operation_fingerprint: None,
+    created_unix_ms: 0,
   });
   move_topo.validate(&layout).unwrap();
   let move_specs_n3 = move_topo.local_group_specs(&n3);

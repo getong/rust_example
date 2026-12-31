@@ -32,7 +32,7 @@ pub(crate) fn handle_ping_event(
     Err(err) => {
       let failures = ping_failures.entry(connection).or_insert(0);
       *failures += 1;
-      tracing::warn!(peer = %peer, error = ?err, failures = *failures, "ping failed");
+      tracing::warn!(peer = %peer, error = crate::network::logging::redacted(&err), failures = *failures, "ping failed");
       if *failures >= PING_FAILURE_DISCONNECT_THRESHOLD {
         ping_failures.remove(&connection);
         tracing::warn!(

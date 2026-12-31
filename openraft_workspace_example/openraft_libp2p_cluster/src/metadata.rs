@@ -182,18 +182,18 @@ impl MetadataClient {
     for endpoint in endpoints {
       let url = reqwest::Url::parse(endpoint).context("invalid metadata HTTP endpoint")?;
       ensure!(
-        url.scheme() == "http"
+        matches!(url.scheme(), "http" | "https")
           && url.host_str().is_some()
           && url.query().is_none()
           && url.fragment().is_none()
           && url.path() == "/"
           && url.username().is_empty()
           && url.password().is_none(),
-        "metadata endpoint must be an HTTP origin, e.g. http://127.0.0.1:3100"
+        "metadata endpoint must be an HTTP(S) origin, e.g. https://127.0.0.1:3100"
       );
     }
     Ok(Self {
-      http: reqwest::Client::builder()
+      http: crate::http_client::authenticated_client_builder()?
         .timeout(Duration::from_secs(5))
         .build()?,
       endpoints: endpoints

@@ -25,6 +25,8 @@ advertise="/dns4/${POD_NAME}.${HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.cluster.lo
 args=(
   --id "$peer_id" --key "$IDENTITY_DIR/node.key" --db "$DB_DIR"
   --listen /ip4/0.0.0.0/tcp/4001 --advertise "$advertise" --http 0.0.0.0:3000
+  --http-auth-file /http-security/credentials.json
+  --http-tls-cert /http-security/tls.crt --http-tls-key /http-security/tls.key
   --tls-identity "$IDENTITY_DIR" --tls-require-post-quantum
   --disable-sqlite-cache --no-tokio-console --max-control-nodes 3
   --raft-keepalive-ms 1000 --raft-election-timeout-min-ms 3000
@@ -54,7 +56,7 @@ case "$NODE_ROLE" in
       args+=(--disable-shard-auto-balance)
     fi
     for ordinal in 0 1 2; do
-      args+=(--metadata-node "http://olpc-meta-${ordinal}.olpc-meta.${POD_NAMESPACE}.svc.cluster.local:3000")
+      args+=(--metadata-node "https://olpc-meta-${ordinal}.olpc-meta.${POD_NAMESPACE}.svc.cluster.local:3000")
     done
     if [[ ! -s "$DB_DIR/metadata-bootstrap.json" ]]; then
       args+=(--shard-layout /config/layout.json)
@@ -67,6 +69,8 @@ case "$NODE_ROLE" in
 esac
 
 export WASM_MODULES_DIR=/data/wasm_modules
+export OLPC_HTTP_TOKEN_FILE=/http-security/client.token
+export OLPC_HTTP_CA_FILE=/http-security/ca.crt
 export LIBP2P_SELF_NAME="$POD_NAME"
 echo "role=$NODE_ROLE peer_id=$peer_id advertise=$advertise"
 exec "$binary" "${args[@]}"

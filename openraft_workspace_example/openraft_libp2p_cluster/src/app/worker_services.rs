@@ -197,7 +197,8 @@ pub(crate) async fn run_worker_services_until_promotion(
     tasks::api::TaskFrontend::Worker {
       control_nodes: shared_control_nodes,
     },
-  );
+  )
+  .await?;
   let worker_name = format!("libp2p-task-worker-{}", runtime.opt.id);
   let _http_handle = spawn_http(&mut worker_shutdown, http_addr, http_state);
   let _task_worker_handle = spawn_task_worker(

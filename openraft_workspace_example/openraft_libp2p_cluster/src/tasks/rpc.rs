@@ -223,7 +223,7 @@ impl TaskRpc for TaskRpcService {
             continue;
           };
           let Ok(lease_epoch) = value.parse::<u64>() else {
-            tracing::warn!(%key, %value, "skipping assigned index entry with non-numeric epoch");
+            tracing::warn!(%key, value_bytes = value.len(), "skipping assigned index entry with non-numeric epoch");
             continue;
           };
           assigned.push(AssignedTask {

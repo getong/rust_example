@@ -38,7 +38,7 @@ impl RaftNetworkFactory<TypeConfig> for MultiRaftNetworkFactory {
       .register_node(target.clone(), &node.addr)
       .await
     {
-      tracing::warn!(%target, %error, "failed to register shard replica address");
+      tracing::warn!(%target, error = crate::network::logging::redacted(&error), "failed to register shard replica address");
     }
     GroupNetworkAdapter::new(self.0.factory.clone(), target, self.0.group_id.clone())
   }

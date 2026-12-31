@@ -256,8 +256,11 @@ pub struct Opt {
   pub listen: String,
 
   /// HTTP listen address for axum API.
-  #[arg(long, default_value = "0.0.0.0:3000")]
+  #[arg(long, default_value = "127.0.0.1:3000")]
   pub http: String,
+
+  #[command(flatten)]
+  pub http_security: http::security::HttpOptions,
 
   /// Directory for persistent storage data.
   #[arg(long)]
@@ -282,6 +285,18 @@ pub struct Opt {
   /// join the control membership while it has fewer than --max-control-nodes voters.
   #[arg(long = "bootstrap-node")]
   pub bootstrap_nodes: Vec<String>,
+
+  #[arg(
+    long = "gossip-chat-peer",
+    help = "Configured trusted PeerId allowed to publish chat; repeat per peer"
+  )]
+  pub gossip_chat_peers: Vec<String>,
+
+  #[arg(
+    long = "gossip-wasm-peer",
+    help = "Configured trusted PeerId allowed to publish WASM inventory; repeat per peer"
+  )]
+  pub gossip_wasm_peers: Vec<String>,
 
   #[arg(
     long,
@@ -507,19 +522,26 @@ pub(crate) enum StartupMode {
   Control,
 }
 
-pub(crate) fn build_http_state(
+pub(crate) async fn build_http_state(
   opt: &Opt,
   identity: &NodeIdentity,
   libp2p: &Libp2pHandles,
   registry: crate::GroupRegistry,
   sqlite_cache: Option<SqliteCache>,
   task_frontend: crate::tasks::api::TaskFrontend,
-) -> http::AppState {
+) -> anyhow::Result<http::AppState> {
   let default_group = default_openraft_group_id(&registry);
   let task_api =
     crate::tasks::api::TaskApi::new(libp2p.network.clone(), registry.clone(), task_frontend);
 
-  http::AppState {
+  let mut security = http::security::HttpSecurity::load(
+    opt.http_security.clone(),
+    opt.http.parse().context("invalid --http")?,
+  )
+  .await?;
+  security.node_id = opt.id.to_string();
+  Ok(http::AppState {
+    db_dir: opt.db.clone(),
     registry,
     node_id: opt.id.clone(),
     node_name: identity.node_name.clone(),
@@ -533,7 +555,8 @@ pub(crate) fn build_http_state(
     task_api,
     sqlite_cache,
     graph_cache: Default::default(),
-  }
+    security: std::sync::Arc::new(security),
+  })
 }
 
 pub(crate) fn spawn_http(
@@ -833,6 +856,7 @@ pub(crate) async fn run_node(mut opt: Opt, metadata_only: bool) -> anyhow::Resul
     ..crate::runtime_config::RuntimeConfig::default()
   });
   let http_addr: SocketAddr = opt.http.parse().context("invalid --http")?;
+  opt.http_security.validate(http_addr)?;
 
   std::fs::create_dir_all(&opt.db).context("create db dir")?;
 
@@ -940,7 +964,9 @@ pub(crate) async fn run_node(mut opt: Opt, metadata_only: bool) -> anyhow::Resul
   // Composition root: the one registry instance for this process. Created
   // before the swarm so the inbound-RPC dispatcher can hold it; filled with
   // the group handles once the raft groups are started below.
-  let registry = layout.map_or_else(crate::GroupRegistry::new, crate::GroupRegistry::with_layout);
+  let registry = layout
+    .map_or_else(crate::GroupRegistry::new, crate::GroupRegistry::with_layout)
+    .with_storage_root(opt.db.clone());
   if let Some(topology) = &cached_topology {
     registry.set_shard_topology(topology.clone());
   }
@@ -956,6 +982,25 @@ pub(crate) async fn run_node(mut opt: Opt, metadata_only: bool) -> anyhow::Resul
   );
 
   let members = register_members(&libp2p.network, &configured_nodes).await?;
+  let mut gossip_roles =
+    std::collections::HashMap::<PeerId, crate::network::transport::GossipTopicPermissions>::new();
+  for configured_peer in &opt.gossip_chat_peers {
+    let peer = configured_peer
+      .parse::<PeerId>()
+      .context("invalid --gossip-chat-peer")?;
+    gossip_roles.entry(peer).or_default().chat = true;
+  }
+  for configured_peer in &opt.gossip_wasm_peers {
+    let peer = configured_peer
+      .parse::<PeerId>()
+      .context("invalid --gossip-wasm-peer")?;
+    gossip_roles.entry(peer).or_default().wasm_inventory = true;
+  }
+  for (peer, permissions) in gossip_roles {
+    libp2p
+      .network
+      .set_gossip_topic_permissions(peer, permissions)?;
+  }
   libp2p.network.reconnect_discovered_peers().await;
   maybe_bootstrap(&libp2p.client, &configured_bootstrap_nodes, &opt.id).await;
 

@@ -81,7 +81,7 @@ pub(crate) fn dial_peer_addr(swarm: &mut Swarm<Behaviour>, addr: Multiaddr) {
   });
   if let Some(peer) = peer {
     if peer == *swarm.local_peer_id() {
-      tracing::debug!(peer = %peer, addr = %addr, "skip self dial");
+      tracing::debug!(peer = %peer, addr = crate::network::logging::redacted(&addr), "skip self dial");
       return;
     }
     dial_known_peer(swarm, peer, addr);
@@ -123,5 +123,8 @@ pub(crate) fn leave_kad(swarm: &mut Swarm<Behaviour>, provider_keys: &[String]) 
     swarm.behaviour_mut().kad.stop_providing(&record_key);
   }
   swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Client));
-  tracing::info!(provider_keys = ?provider_keys, "left kademlia provider mode");
+  tracing::info!(
+    provider_key_count = provider_keys.len(),
+    "left kademlia provider mode"
+  );
 }

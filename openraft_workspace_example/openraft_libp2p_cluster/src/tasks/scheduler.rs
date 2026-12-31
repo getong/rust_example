@@ -197,7 +197,7 @@ async fn scheduler_tick(
           task_id = %task_id,
           worker_node_id = %node_id,
           reason,
-          result = ?resp.data.value,
+          result_bytes = resp.data.value.as_ref().map_or(0, String::len),
           "requeued in-flight task"
         );
       }
@@ -309,7 +309,7 @@ async fn vacuum_expired_tasks(
       tracing::info!(
         group = %group_id,
         candidates = count,
-        result = ?resp.data.value,
+        result_bytes = resp.data.value.as_ref().map_or(0, String::len),
         "vacuumed expired terminal tasks"
       );
       Ok(())

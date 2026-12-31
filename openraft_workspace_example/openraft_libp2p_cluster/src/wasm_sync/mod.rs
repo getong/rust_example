@@ -200,10 +200,32 @@ pub struct WasmModuleSummary {
 
 /// Periodic per-node module inventory, JSON on the
 /// [`crate::network::swarm::WASM_MODULES_TOPIC`] gossipsub topic.
+///
+/// Security upgrade: receivers reject missing (default zero), expired or
+/// future timestamps. Upgrade publishers before relying on inventory gossip
+/// between mixed versions; legacy inventories do not trigger downloads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasmInventoryAnnouncement {
   pub node_id: String,
+  #[serde(default)]
+  pub ts_unix_ms: i64,
   pub modules: Vec<WasmModuleSummary>,
+}
+
+impl WasmInventoryAnnouncement {
+  pub(crate) fn valid_for(&self, source: &libp2p::PeerId) -> bool {
+    let mut names = std::collections::HashSet::new();
+    self.node_id == source.to_string()
+      && self.modules.len() <= crate::network::gossip_security::MAX_INVENTORY_MODULES
+      && self.modules.iter().all(|module| {
+        is_valid_module_name(&module.name)
+          && names.insert(&module.name)
+          && module.size > 0
+          && module.size <= MAX_WASM_SYNC_MODULE_BYTES
+          && module.sha256.len() == 64
+          && module.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+      })
+  }
 }
 
 /// Announcements decoded by the swarm loop are handed to the sync service
@@ -346,7 +368,7 @@ pub fn local_inventory(store: &WasmModuleStore) -> Vec<WasmModuleSummary> {
           size: manifest.size,
         }),
         Err(err) => {
-          tracing::warn!(module = %name, error = %err, "skip unreadable wasm module in inventory");
+          tracing::warn!(module = %name, error = crate::network::logging::redacted(&err), "skip unreadable wasm module in inventory");
           None
         }
       }
@@ -462,6 +484,42 @@ fn read_verified_chunk(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn inventory_upgrade_rejects_legacy_timestamps_and_invalid_offers() {
+    let source = libp2p::PeerId::random();
+    let legacy = sonic_rs::json!({ "node_id": source.to_string(), "modules": [] });
+    let legacy: WasmInventoryAnnouncement = sonic_rs::from_str(&legacy.to_string()).unwrap();
+    assert_eq!(legacy.ts_unix_ms, 0);
+    assert!(!crate::network::gossip_security::fresh(
+      legacy.ts_unix_ms,
+      crate::network::gossip_security::unix_ms()
+    ));
+    let mut inventory = WasmInventoryAnnouncement {
+      node_id: source.to_string(),
+      ts_unix_ms: crate::network::gossip_security::unix_ms(),
+      modules: vec![WasmModuleSummary {
+        name: "safe.wasm".into(),
+        sha256: "a".repeat(64),
+        size: 1,
+      }],
+    };
+    assert!(inventory.valid_for(&source));
+    assert!(!inventory.valid_for(&libp2p::PeerId::random()));
+    inventory.modules[0].sha256 = "token-secret".into();
+    assert!(!inventory.valid_for(&source));
+    inventory.modules[0].sha256 = "a".repeat(64);
+    inventory.modules[0].size = MAX_WASM_SYNC_MODULE_BYTES + 1;
+    assert!(!inventory.valid_for(&source));
+    inventory.modules[0].size = 1;
+    inventory.modules.push(inventory.modules[0].clone());
+    assert!(!inventory.valid_for(&source));
+    inventory.modules = vec![
+      inventory.modules[0].clone();
+      crate::network::gossip_security::MAX_INVENTORY_MODULES + 1
+    ];
+    assert!(!inventory.valid_for(&source));
+  }
 
   #[test]
   fn manifest_chunk_math_covers_short_tail() {

@@ -14,11 +14,27 @@ use crate::{
 pub(crate) mod admin;
 pub(crate) mod controller;
 pub(crate) mod merge;
+pub mod operations;
+pub mod pagination;
 pub(crate) mod placement;
+mod pressure;
+mod raft_pressure;
 pub(crate) mod routing;
+mod routing_index;
+pub mod scheduling;
 pub(crate) use routing::{refresh_topology_from_remote, route_kv_request};
 
 pub const SHARD_TOPOLOGY_FILE: &str = "shard-topology.json";
+
+pub(crate) async fn node_pressure_payload(
+  registry: &crate::GroupRegistry,
+) -> Result<String, String> {
+  let root = registry
+    .storage_root()
+    .ok_or("node storage root unavailable")?;
+  let sample = pressure::node_pressure(registry, root).await;
+  sonic_rs::to_string(&sample).map_err(|_| "encode node pressure failed".to_owned())
+}
 pub const DEFAULT_SHARD_SPLIT_BYTES: u64 = 512 * 1024 * 1024;
 
 pub fn default_shard_split_bytes() -> u64 {
@@ -62,6 +78,14 @@ pub struct MigrationTask {
   pub target_replicas: BTreeMap<NodeId, BasicNode>,
   #[serde(default)]
   pub source_replicas: BTreeMap<NodeId, BasicNode>,
+  #[serde(default)]
+  pub generation: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub operation_id: Option<String>,
+  #[serde(default)]
+  pub created_unix_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub operation_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +103,14 @@ pub struct ShardTopology {
   pub retired_groups: BTreeSet<GroupId>,
   #[serde(default)]
   pub last_migration_unix_ms: u64,
+  #[serde(default)]
+  pub migration_policy: scheduling::MigrationPolicy,
+  #[serde(default)]
+  pub scheduling_policy: scheduling::SchedulingPolicy,
+  #[serde(default)]
+  pub collection_last_migration_unix_ms: BTreeMap<GroupId, u64>,
+  #[serde(default)]
+  pub cleanup_history: Vec<operations::CleanupRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +145,10 @@ impl ShardTopology {
       retired_groups: BTreeSet::new(),
       last_migration_unix_ms: 0,
       placement_nodes: layout.nodes().into_iter().collect(),
+      migration_policy: scheduling::MigrationPolicy::default(),
+      scheduling_policy: scheduling::SchedulingPolicy::default(),
+      collection_last_migration_unix_ms: BTreeMap::new(),
+      cleanup_history: Vec::new(),
     }
   }
 
@@ -132,18 +168,7 @@ impl ShardTopology {
         && layout.groups.get(groups::TASKS) == Some(&self.groups[groups::TASKS].replicas),
       "tasks placement must match the configured control group"
     );
-    ensure!(
-      self.migrations.len() <= 1,
-      "at most one active migration allowed"
-    );
-    ensure!(
-      self.pending_cleanup.len() <= 1,
-      "at most one pending cleanup allowed"
-    );
-    ensure!(
-      self.migrations.is_empty() || self.pending_cleanup.is_empty(),
-      "cleanup must finish before another migration"
-    );
+    self.validate_scheduling()?;
     let mut collections = BTreeMap::<GroupId, Vec<&TopologyGroup>>::new();
     for retired in &self.retired_groups {
       ensure!(

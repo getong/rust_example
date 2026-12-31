@@ -37,6 +37,48 @@ pub struct SplitHttpRequest {
   pub wait_timeout_ms: Option<u64>,
 }
 
+pub async fn update_policy(
+  State(state): State<Arc<AppState>>,
+  Json(request): Json<crate::sharding::admin::SchedulingPolicyRequest>,
+) -> Response {
+  if state.registry.layout().is_none() {
+    return (
+      StatusCode::CONFLICT,
+      "node is not running in --shard-layout mode",
+    )
+      .into_response();
+  }
+  let result: Result<crate::sharding::admin::TopologyCasResponse, String> = call_group_admin(
+    &state.registry,
+    &state.network,
+    groups::TASKS,
+    "set_scheduling_policy",
+    &request,
+  )
+  .await;
+  match result {
+    Ok(response) => {
+      let status = if response.applied {
+        StatusCode::OK
+      } else {
+        StatusCode::CONFLICT
+      };
+      tracing::info!(
+        expected_version = request.expected_version,
+        topology_version = response.version,
+        applied = response.applied,
+        "shard scheduling policy update completed"
+      );
+      (status, Json(response)).into_response()
+    }
+    Err(error) => (
+      admin_failure_status(&error),
+      Json(sonic_rs::json!({ "ok": false, "error": error })),
+    )
+      .into_response(),
+  }
+}
+
 pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
   let topology = match fetch_fresh_topology(&state).await {
     Ok(topology) => topology,
@@ -54,6 +96,7 @@ pub async fn get_capacity(State(state): State<Arc<AppState>>) -> Response {
     |(group_id, group)| {
       let state = state.clone();
       async move {
+        let _permit = state.security.acquire_probe().await?;
         let stats: crate::sharding::admin::SplitPointResponse = call_group_admin(
           &state.registry,
           &state.network,
@@ -141,6 +184,7 @@ pub struct MergeHttpRequest {
 
 pub async fn request_merge(
   State(state): State<Arc<AppState>>,
+  axum::Extension(operation): axum::Extension<super::security::MigrationOperation>,
   Query(query): Query<HashMap<String, String>>,
   Json(body): Json<MergeHttpRequest>,
 ) -> Response {
@@ -161,6 +205,7 @@ pub async fn request_merge(
     &RequestMergeRequest {
       source_group: body.source_group.clone(),
       target_group: body.target_group.clone(),
+      operation_id: Some(operation.0),
     },
   )
   .await
@@ -289,6 +334,7 @@ pub async fn get_topology(State(state): State<Arc<AppState>>) -> Response {
 
 pub async fn request_split(
   State(state): State<Arc<AppState>>,
+  axum::Extension(operation): axum::Extension<super::security::MigrationOperation>,
   Query(query): Query<HashMap<String, String>>,
   Json(body): Json<SplitHttpRequest>,
 ) -> Response {
@@ -303,7 +349,9 @@ pub async fn request_split(
     group_id: body.group_id.clone(),
     key: body.key.clone(),
     target_replicas: body.target_replicas.clone(),
+    operation_id: Some(operation.0),
   };
+  tracing::info!(source_group = %payload.group_id, operation_id = ?payload.operation_id, "shard split requested");
   let requested: RequestSplitResponse = match call_group_admin(
     &state.registry,
     &state.network,
@@ -373,6 +421,7 @@ pub async fn request_split(
 
 pub async fn request_move(
   State(state): State<Arc<AppState>>,
+  axum::Extension(operation): axum::Extension<super::security::MigrationOperation>,
   Query(query): Query<HashMap<String, String>>,
   Json(body): Json<MoveHttpRequest>,
 ) -> Response {
@@ -387,7 +436,9 @@ pub async fn request_move(
   let payload = RequestMoveRequest {
     group_id: body.group_id.clone(),
     target_nodes: body.target_nodes.clone(),
+    operation_id: Some(operation.0),
   };
+  tracing::info!(source_group = %payload.group_id, operation_id = ?payload.operation_id, "shard move requested");
   let requested: RequestMoveResponse = match call_group_admin(
     &state.registry,
     &state.network,

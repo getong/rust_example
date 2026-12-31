@@ -2,15 +2,20 @@
 import argparse
 import atexit
 import functools
+import hashlib
 import json
 import os
 import pathlib
 import re
 import select
+import ssl
 import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
+
+from k8s_http import forwarded_port, invalidate_forward, open_url, security
 
 
 COLLECTIONS = ("users", "orders", "products")
@@ -42,20 +47,44 @@ def api_url():
     return f"http://127.0.0.1:{address.group(1)}"
 
 
-def request(namespace, pod, path, body=None, timeout=15):
-    endpoint = f"/api/v1/namespaces/{namespace}/pods/{pod}:3000/proxy{path}"
+def request(namespace, pod, path, body=None, timeout=15, idempotency_key=None):
+    credentials = security(namespace)
+    scheme = "https" if credentials else "http"
+    endpoint = f"{scheme}://127.0.0.1:{forwarded_port(namespace, pod)}{path}"
+    headers = {"Content-Type": "application/json"}
+    if credentials:
+        headers["Authorization"] = f"Bearer {credentials[0]}"
+    if body is not None and path in ("/shards/split", "/shards/move", "/shards/merge"):
+        headers["Idempotency-Key"] = idempotency_key or str(uuid.uuid4())
+        headers["X-Operation-Timestamp"] = str(int(time.time()))
     query = urllib.request.Request(
-        api_url() + endpoint,
+        endpoint,
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
-        with urllib.request.urlopen(query, timeout=timeout) as response:
+        with open_url(query, timeout, credentials[1] if credentials else None) as response:
             return json.load(response)
-    except urllib.error.HTTPError as error:
-        raise subprocess.CalledProcessError(
-            error.code, [query.get_method(), endpoint], stderr=error.read().decode()
-        ) from error
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, ssl.SSLCertVerificationError):
+            raise ValueError("HTTPS certificate validation failed; check the HTTP security Secret and CA") from error
+        if (body is None and os.environ.get("OLPC_K8S_ALLOW_LEGACY_HTTP") == "1"
+                and isinstance(error.reason, ssl.SSLError)
+                and not isinstance(error.reason, ssl.SSLCertVerificationError)):
+            legacy = urllib.request.Request(endpoint.replace("https://", "http://", 1))
+            try:
+                with open_url(legacy, timeout) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as legacy_error:
+                raise subprocess.CalledProcessError(
+                    legacy_error.code, [legacy.get_method(), path], stderr=legacy_error.read().decode()
+                ) from legacy_error
+        if isinstance(error, urllib.error.HTTPError):
+            raise subprocess.CalledProcessError(
+                error.code, [query.get_method(), path], stderr=error.read().decode()
+            ) from error
+        invalidate_forward(namespace, pod)
+        raise
 
 
 def metadata_request(namespace, cluster, body=None):
@@ -71,6 +100,8 @@ def metadata_request(namespace, cluster, body=None):
                         return None
                 except (KeyError, OSError, subprocess.SubprocessError):
                     pass
+            last_error = error
+        except (OSError, subprocess.TimeoutExpired) as error:
             last_error = error
     raise last_error
 
@@ -143,6 +174,7 @@ def configure(options):
     settings = shard_settings()
     deadline = time.monotonic() + options.timeout
     last_error = "waiting for the upgraded metadata leader"
+    next_report = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
             record = metadata_request(options.namespace, options.cluster)
@@ -163,6 +195,9 @@ def configure(options):
             last_error = error.stderr or str(error)
         except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
             last_error = str(error)
+        if time.monotonic() >= next_report:
+            print(f"Waiting for metadata configuration: {last_error}", flush=True)
+            next_report = time.monotonic() + 15
         time.sleep(2)
     raise SystemExit(f"Metadata settings update timed out: {last_error}")
 
@@ -202,6 +237,7 @@ def reconcile(options):
     boundaries = shard_boundaries()
     deadline = time.monotonic() + options.timeout
     last_error = "waiting for node discovery and committed topology"
+    next_report = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
             current = topology(options.namespace)
@@ -216,12 +252,22 @@ def reconcile(options):
             if operation:
                 path, body = operation
                 body.update(wait=True, wait_timeout_ms=45000)
-                response = request(options.namespace, "olpc-data-0", path, body, timeout=55)
+                fingerprint = hashlib.sha256(json.dumps([path, body], sort_keys=True).encode()).hexdigest()
+                operation_key = f"k8s-{current['version']}-{fingerprint}"
+                response = request(options.namespace, "olpc-data-0", path, body, timeout=55,
+                                   idempotency_key=operation_key)
                 if not response.get("ok"):
                     raise ValueError(str(response))
                 print(f"{path}: group={body['group_id']}; completed={response.get('completed')}", flush=True)
+        except subprocess.CalledProcessError as error:
+            if error.returncode not in (409, 429, 500, 502, 503, 504):
+                raise
+            last_error = error.stderr or str(error)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             last_error = getattr(error, "stderr", None) or str(error)
+        if time.monotonic() >= next_report:
+            print(f"Waiting for shard reconciliation: {last_error}", flush=True)
+            next_report = time.monotonic() + 15
         time.sleep(2)
     raise SystemExit(f"Shard reconciliation timed out: {last_error}")
 

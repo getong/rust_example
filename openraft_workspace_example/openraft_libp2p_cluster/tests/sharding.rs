@@ -35,6 +35,7 @@ impl Node {
           &format!("/ip4/127.0.0.1/tcp/{}", self.port),
           "--http",
           &format!("127.0.0.1:{}", self.http_port),
+          "--http-insecure-development",
           "--disable-sqlite-cache",
           "--no-tokio-console",
         ])

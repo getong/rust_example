@@ -124,7 +124,7 @@ pub async fn run_leader_controller(
         tracing::info!("stopping openraft leader controller");
         break;
       }
-      joined = group_tasks.join_next() => {
+      joined = group_tasks.join_next(), if !group_tasks.is_empty() || registry.layout().is_none() => {
         let Some(joined) = joined else {
           return Ok(());
         };

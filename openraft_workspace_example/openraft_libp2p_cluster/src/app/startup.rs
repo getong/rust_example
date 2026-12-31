@@ -475,7 +475,7 @@ pub(crate) async fn register_members(
 ) -> anyhow::Result<BTreeMap<NodeId, BasicNode>> {
   let mut members: BTreeMap<NodeId, BasicNode> = BTreeMap::new();
   for (id, addr, permanent) in nodes {
-    network.register_node(id.clone(), &addr).await?;
+    network.register_trusted_node(id.clone(), addr).await?;
     if let Ok((peer, _)) = parse_p2p_addr(addr) {
       if *permanent {
         // Explicit --node members are the small static set the reconnect

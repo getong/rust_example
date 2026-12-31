@@ -121,15 +121,22 @@ async fn announce_local_inventory(self_id: &NodeId, network: &Libp2pNetworkFacto
   }
   let announcement = WasmInventoryAnnouncement {
     node_id: self_id.to_string(),
+    ts_unix_ms: crate::network::gossip_security::unix_ms(),
     modules,
   };
   match sonic_rs::to_vec(&announcement) {
     Ok(data) => {
       if let Err(err) = network.publish_gossipsub(WASM_MODULES_TOPIC, data).await {
-        tracing::debug!(error = ?err, "publish wasm inventory failed");
+        tracing::debug!(
+          error = crate::network::logging::redacted(&err),
+          "publish wasm inventory failed"
+        );
       }
     }
-    Err(err) => tracing::warn!(error = ?err, "encode wasm inventory failed"),
+    Err(err) => tracing::warn!(
+      error = crate::network::logging::redacted(&err),
+      "encode wasm inventory failed"
+    ),
   }
 }
 
@@ -137,6 +144,13 @@ fn record_announcement(
   providers: &mut HashMap<String, ProviderEntry>,
   announcement: WasmInventoryAnnouncement,
 ) {
+  if !crate::network::gossip_security::fresh(
+    announcement.ts_unix_ms,
+    crate::network::gossip_security::unix_ms(),
+  ) {
+    crate::network::gossip_security::reject("queued_wasm_timestamp");
+    return;
+  }
   let now = tokio::time::Instant::now();
   let node = NodeId::new(&announcement.node_id);
   for module in announcement.modules {
@@ -301,7 +315,7 @@ async fn sync_missing_modules(
         tracing::warn!(
           module = %summary.name,
           sha256 = %summary.sha256,
-          error = %err,
+          error = crate::network::logging::redacted(&err),
           "wasm module download failed"
         );
       }
@@ -416,7 +430,7 @@ async fn download_module(
               tracing::debug!(
                 source = %source,
                 chunk = chunk_index,
-                error = %err,
+                error = crate::network::logging::redacted(&err),
                 "wasm chunk rejected; trying next provider"
               );
             }
@@ -429,7 +443,7 @@ async fn download_module(
           tracing::debug!(source = %source, chunk = chunk_index, response = ?variant_name(&other), "unexpected wasm sync response");
         }
         Err(err) => {
-          tracing::debug!(source = %source, chunk = chunk_index, error = %err, "wasm chunk request failed");
+          tracing::debug!(source = %source, chunk = chunk_index, error = crate::network::logging::redacted(&err), "wasm chunk request failed");
         }
       }
     }
@@ -508,6 +522,7 @@ mod tests {
 
   fn announcement(node: &str, modules: &[(&str, &str, u64)]) -> WasmInventoryAnnouncement {
     WasmInventoryAnnouncement {
+      ts_unix_ms: crate::network::gossip_security::unix_ms(),
       node_id: node.to_string(),
       modules: modules
         .iter()
@@ -518,6 +533,17 @@ mod tests {
         })
         .collect(),
     }
+  }
+
+  #[test]
+  fn stale_queued_inventory_cannot_refresh_a_provider() {
+    let mut providers = HashMap::new();
+    let mut inventory = announcement("peer", &[("m.wasm", "hash", 3)]);
+    inventory.ts_unix_ms = crate::network::gossip_security::unix_ms()
+      - crate::network::gossip_security::MAX_AGE_MS
+      - 1000;
+    record_announcement(&mut providers, inventory);
+    assert!(providers.is_empty());
   }
 
   #[tokio::test]

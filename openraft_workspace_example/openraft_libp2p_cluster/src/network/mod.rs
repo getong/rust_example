@@ -27,6 +27,8 @@ pub mod libp2p {
 
 pub(crate) mod discovery;
 pub mod dispatcher;
+pub(crate) mod gossip_security;
+pub(crate) mod logging;
 pub mod multi_raft;
 pub mod openraft_dispatcher;
 pub mod openraft_sync;

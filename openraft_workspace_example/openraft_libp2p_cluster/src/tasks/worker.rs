@@ -478,7 +478,7 @@ async fn claim_and_execute(ctx: &WorkerCtx, task_id: &str, lease_epoch: u64) -> 
         task_id = %record.id,
         attempts = record.attempts,
         retry_at,
-        error = %error,
+        error_bytes = error.len(),
         "task execution failed"
       );
       StateCommand::TaskFail {

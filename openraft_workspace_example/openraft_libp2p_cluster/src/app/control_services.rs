@@ -88,7 +88,8 @@ pub(crate) async fn run_control_services(
     runtime.registry.clone(),
     sqlite_cache.clone(),
     task_frontend,
-  );
+  )
+  .await?;
 
   let mut shutdown = linked_shutdown(shutdown_rx_for_ordering.clone());
   let _http_handle = spawn_http(&mut shutdown, http_addr, http_state);

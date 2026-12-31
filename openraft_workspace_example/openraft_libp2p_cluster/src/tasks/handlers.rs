@@ -316,7 +316,7 @@ impl TaskHandler for EmailHandler {
     // Sending is irreversible: declare the commit point first, abort on loss.
     ctx.mark_committed(record).await?;
 
-    tracing::info!(task_id = %record.id, to = %email.to, "sending email");
+    tracing::info!(task_id = %record.id, "sending email");
     let result = sonic_rs::to_string(&sonic_rs::json!({
       "delivered_to": email.to,
       "attempt": record.attempts,
@@ -368,7 +368,7 @@ impl TaskHandler for WebhookHandler {
     // point first, abort on loss.
     ctx.mark_committed(record).await?;
 
-    tracing::info!(task_id = %record.id, url = %webhook.url, "delivering webhook");
+    tracing::info!(task_id = %record.id, "delivering webhook");
     let response = webhook_client()
       .post(&webhook.url)
       .header(reqwest::header::CONTENT_TYPE, "application/json")

@@ -41,7 +41,7 @@ pub(crate) fn handle_kad_event(
       }
       tracing::debug!(
         peer = %peer,
-        addresses = ?addresses,
+        addresses = crate::network::logging::redacted(&addresses),
         "kad routing updated"
       );
       if connected_peers.is_some_and(|peers| peers.contains(&peer)) {
@@ -54,11 +54,17 @@ pub(crate) fn handle_kad_event(
           if ok.peers.is_empty() {
             tracing::debug!("kad get_closest_peers complete: no peers");
           } else {
-            tracing::debug!(peers = ?ok.peers, "kad get_closest_peers complete");
+            tracing::debug!(
+              peer_count = ok.peers.len(),
+              "kad get_closest_peers complete"
+            );
           }
         }
         Err(err) => {
-          tracing::debug!(error = ?err, "kad get_closest_peers failed");
+          tracing::debug!(
+            error = crate::network::logging::redacted(&err),
+            "kad get_closest_peers failed"
+          );
         }
       },
       kad::QueryResult::StartProviding(result) => {
@@ -98,8 +104,8 @@ pub(crate) fn handle_kad_event(
       },
       _ => {}
     },
-    other => {
-      tracing::debug!("kad event: {:?}", other);
+    _ => {
+      tracing::debug!("kad control event received");
     }
   }
 }

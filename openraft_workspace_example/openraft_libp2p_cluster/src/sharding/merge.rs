@@ -31,6 +31,10 @@ pub(super) fn build_merge_task(
     end: source.end.clone(),
     source_replicas: source.replicas.clone(),
     target_replicas: target.replicas.clone(),
+    generation: topology.version.saturating_add(1),
+    operation_id: None,
+    operation_fingerprint: None,
+    created_unix_ms: super::admin::now_unix_ms(),
   })
 }
 

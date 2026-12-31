@@ -28,11 +28,14 @@ use crate::{
 };
 
 pub mod browser;
+pub mod cleanup;
 pub mod cluster;
 pub mod graph;
 pub mod kv;
 pub mod membership;
 pub mod metadata;
+pub mod scan;
+pub mod security;
 pub mod shards;
 pub mod task;
 
@@ -61,10 +64,10 @@ where
 
     let bytes = to_bytes(req.into_body(), HTTP_JSON_BODY_LIMIT)
       .await
-      .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()).into_response())?;
+      .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "JSON body exceeds limit").into_response())?;
     sonic_rs::from_slice(&bytes)
       .map(Self)
-      .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()).into_response())
+      .map_err(|_| (StatusCode::BAD_REQUEST, "invalid JSON body").into_response())
   }
 }
 
@@ -113,6 +116,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 
 #[derive(Clone)]
 pub struct AppState {
+  pub db_dir: std::path::PathBuf,
   pub node_id: NodeId,
   pub node_name: String,
   pub peer_id: String,
@@ -133,6 +137,7 @@ pub struct AppState {
   /// Short-TTL cache for `/graph*` snapshots (bounds the remote-probe RPC
   /// fan-out under auto-refresh).
   pub graph_cache: Arc<graph::GraphSnapshotCache>,
+  pub security: Arc<security::HttpSecurity>,
 }
 
 pub async fn serve(
@@ -141,7 +146,9 @@ pub async fn serve(
   mut shutdown_rx: ShutdownRx,
 ) -> anyhow::Result<()> {
   let sharded = state.registry.layout().is_some();
+  let security = state.security.clone();
   let app = Router::new()
+    .route("/health", get(|| async { StatusCode::NO_CONTENT }))
     .route("/metadata", get(metadata::list))
     .route(
       "/metadata/{cluster_id}",
@@ -183,6 +190,7 @@ pub async fn serve(
     .route("/tasks/{id}/replay", post(task::replay_task))
     .route("/write", post(kv::set_value))
     .route("/read", post(kv::get_value))
+    .route("/scan", post(scan::scan))
     .route("/update", post(kv::update_value))
     .route("/delete", post(kv::delete_value))
     .route("/cache/write", post(kv::write_cached_value))
@@ -196,6 +204,9 @@ pub async fn serve(
     .route("/groups", get(cluster::list_groups))
     .route("/shards/topology", get(shards::get_topology))
     .route("/shards/capacity", get(shards::get_capacity))
+    .route("/shards/policy", post(shards::update_policy))
+    .route("/shards/resources", get(cleanup::get_resources))
+    .route("/shards/cleanup", post(cleanup::post_cleanup))
     .route("/shards/split", post(shards::request_split))
     .route("/shards/move", post(shards::request_move))
     .route("/shards/merge", post(shards::request_merge))
@@ -212,17 +223,45 @@ pub async fn serve(
         next.run(request).await
       },
     ))
+    .layer(axum::middleware::from_fn_with_state(
+      security.clone(),
+      security::guard,
+    ))
     .with_state(Arc::new(state));
 
+  if let (Some(cert), Some(key)) = (
+    &security.options.http_tls_cert,
+    &security.options.http_tls_key,
+  ) {
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+      .await
+      .context("load HTTP TLS certificate/key")?;
+    let handle = axum_server::Handle::new();
+    let server = axum_server::bind_rustls(addr, config)
+      .handle(handle.clone())
+      .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+    tokio::pin!(server);
+    tokio::select! {
+      result = &mut server => result.context("serve HTTPS")?,
+      _ = shutdown_rx.changed() => {
+        handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+        server.await.context("shutdown HTTPS")?;
+      }
+    }
+    return Ok(());
+  }
   let listener = tokio::net::TcpListener::bind(addr)
     .await
     .context("bind http")?;
-  axum::serve(listener, app)
-    .with_graceful_shutdown(async move {
-      let _ = shutdown_rx.changed().await;
-    })
-    .await
-    .context("serve http")?;
+  axum::serve(
+    listener,
+    app.into_make_service_with_connect_info::<SocketAddr>(),
+  )
+  .with_graceful_shutdown(async move {
+    let _ = shutdown_rx.changed().await;
+  })
+  .await
+  .context("serve http")?;
   Ok(())
 }
 
@@ -270,16 +309,15 @@ async fn fetch_remote_metrics(
       tracing::debug!(
         group = group_id,
         node_id = %node_id,
-        error = %message,
+        error_bytes = message.len(),
         "remote openraft metrics request returned error"
       );
       None
     }
-    Ok(other) => {
+    Ok(_) => {
       tracing::debug!(
         group = group_id,
         node_id = %node_id,
-        response = ?other,
         "unexpected remote openraft metrics response"
       );
       None

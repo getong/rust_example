@@ -83,6 +83,18 @@ impl SwarmRequestDispatcher for OpenRaftDispatcher {
   }
 
   async fn handle_kv(&self, request: RaftKvRequest) -> RaftKvResponse {
+    if let Some(KvRequestOp::ShardAdmin(admin)) = &request.op
+      && admin.method == "node_pressure"
+    {
+      return match crate::sharding::node_pressure_payload(&self.registry).await {
+        Ok(payload) => RaftKvResponse {
+          op: Some(KvResponseOp::ShardAdmin(
+            crate::proto::raft_kv::ShardAdminResponse { payload },
+          )),
+        },
+        Err(error) => kv_error_response(error),
+      };
+    }
     let group_id = request.group_id.clone();
     if group_id.is_empty() {
       return kv_error_response("missing group_id");
@@ -812,7 +824,7 @@ async fn handle_join_cluster(raft: Raft, req: JoinClusterRequest) -> JoinCluster
     Ok(response) => {
       tracing::info!(
         node_id = %req.node_id,
-        response = ?response,
+        response = crate::network::logging::redacted(&response),
         "joined openraft control membership"
       );
       JoinClusterResponse {

@@ -12,6 +12,7 @@ use axum::{
   },
   response::{IntoResponse, Response},
 };
+use futures::StreamExt;
 use openraft::async_runtime::WatchReceiver;
 
 use super::{AppState, ClusterQuery, openraft_group_ids, remote_server_state};
@@ -94,7 +95,19 @@ pub(super) async fn cluster_graph_svg_response(
   Query(query): Query<ClusterQuery>,
 ) -> Response {
   let snapshot = cluster_graph_snapshot(state.as_ref(), query).await;
-  match tokio::task::spawn_blocking(move || cluster_graph_svg(&snapshot)).await {
+  let Ok(permit) = state.security.renders.clone().try_acquire_owned() else {
+    return (
+      StatusCode::SERVICE_UNAVAILABLE,
+      "graph renderer concurrency budget exhausted",
+    )
+      .into_response();
+  };
+  match tokio::task::spawn_blocking(move || {
+    let _permit = permit;
+    cluster_graph_svg(&snapshot)
+  })
+  .await
+  {
     Ok(Ok(svg)) => (
       StatusCode::OK,
       [(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"))],
@@ -180,24 +193,39 @@ async fn cluster_graph_snapshot(state: &AppState, query: ClusterQuery) -> Cluste
   // Live server states of remote nodes, fetched per (group, node) pair in
   // parallel so the page pays one RPC round-trip, not groups x nodes.
   let mut probes = Vec::new();
-  for group in &groups {
+  'group_probes: for group in &groups {
     if group.metrics.is_none() {
       continue;
     }
     for (index, node) in nodes.iter().enumerate() {
+      if probes.len() >= 128 {
+        metrics::counter!("http_probe_budget_exhausted_total").increment(1);
+        break 'group_probes;
+      }
       if node.node_id == state.node_id || !node.connected {
         continue;
       }
       let group_id = group.group_id.clone();
       let node_id = node.node_id.clone();
       let network = state.network.clone();
+      let security = state.security.clone();
       probes.push(async move {
+        let Ok(_permit) = security.acquire_probe().await else {
+          return (index, group_id, None);
+        };
         let server_state = remote_server_state(&group_id, &node_id, &network).await;
         (index, group_id, server_state)
       });
     }
   }
-  match tokio::time::timeout(GRAPH_PROBE_TIMEOUT, futures::future::join_all(probes)).await {
+  match tokio::time::timeout(
+    GRAPH_PROBE_TIMEOUT,
+    futures::stream::iter(probes)
+      .buffer_unordered(8)
+      .collect::<Vec<_>>(),
+  )
+  .await
+  {
     Ok(results) => {
       for (index, group_id, server_state) in results {
         if let Some(server_state) = server_state {

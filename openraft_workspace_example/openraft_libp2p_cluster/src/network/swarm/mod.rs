@@ -21,7 +21,7 @@ pub use client::{
   CommandSenders, KvClient, Libp2pClient, SqliteSyncClient, TaskRpcClient, WasmSyncClient,
 };
 pub use commands::{Command, GossipTopicReport, Libp2pSwarmReport};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use libp2p::{
   gossipsub,
   kad::{self, store::MemoryStore},
@@ -136,6 +136,7 @@ const SWARM_EVENT_BATCH: usize = 32;
 ///     metadata/bitmap) with generous headroom.
 pub fn build_gossipsub_config() -> Result<gossipsub::Config, gossipsub::ConfigBuilderError> {
   gossipsub::ConfigBuilder::default()
+    .validation_mode(gossipsub::ValidationMode::Strict)
     .heartbeat_interval(Duration::from_secs(1))
     // Low mesh degree: see GOSSIPSUB_MESH_N_LOW — with ~10 subscribed
     // topics the mesh UNION is the real per-node connection floor.
@@ -257,7 +258,7 @@ pub async fn run_swarm(ctx: SwarmContext) {
   // O(cluster size) and registration takes address-book locks. The processor
   // task ends by itself when the swarm loop drops `announce_tx`.
   let (announce_tx, announce_rx) = mpsc::channel(NODE_ANNOUNCE_QUEUE);
-  tokio::spawn(run_node_announce_processor(network.clone(), announce_rx));
+  tokio::spawn(run_node_announce_processor(network.clone(), registry.clone(), announce_rx).boxed());
 
   let mut cmd_batch_high: Vec<Command> = Vec::with_capacity(SWARM_CMD_BATCH);
   let mut cmd_batch_low: Vec<Command> = Vec::with_capacity(SWARM_CMD_BATCH);
@@ -461,7 +462,8 @@ pub async fn run_swarm_client_with_shutdown(
           },
 
           SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(event)) => {
-            tracing::debug!("gossipsub event: {:?}", event);
+            let _ = event;
+            tracing::debug!("gossipsub event received by client");
           }
 
           SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {

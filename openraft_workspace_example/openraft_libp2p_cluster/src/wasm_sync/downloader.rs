@@ -76,7 +76,7 @@ impl PartialDownload {
       Err(err) => {
         tracing::warn!(
           part = %download.part_path.display(),
-          error = %err,
+          error = crate::network::logging::redacted(&err),
           "partial download state unusable; restarting from zero"
         );
       }

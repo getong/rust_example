@@ -3,8 +3,10 @@ use std::{
   time::Duration,
 };
 
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use openraft::{BasicNode, async_runtime::WatchReceiver};
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use super::{MigrationKind, MigrationTask, ShardTopology, routing::route_to_physical_group};
 use crate::{
@@ -66,6 +68,13 @@ pub struct ListPrefixSliceResponse {
 pub struct TopologyCasRequest {
   pub expected_version: u64,
   pub topology: ShardTopology,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+pub struct SchedulingPolicyRequest {
+  pub expected_version: u64,
+  pub migration_policy: super::scheduling::MigrationPolicy,
+  pub scheduling_policy: super::scheduling::SchedulingPolicy,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -175,6 +184,8 @@ pub struct RequestSplitRequest {
   pub key: Option<String>,
   #[serde(default)]
   pub target_replicas: Option<Vec<NodeId>>,
+  #[serde(default)]
+  pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -189,6 +200,8 @@ pub struct RequestSplitResponse {
 pub struct RequestMoveRequest {
   pub group_id: GroupId,
   pub target_nodes: Vec<NodeId>,
+  #[serde(default)]
+  pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -201,6 +214,8 @@ pub struct RequestMoveResponse {
 pub struct RequestMergeRequest {
   pub source_group: GroupId,
   pub target_group: GroupId,
+  #[serde(default)]
+  pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -213,6 +228,24 @@ pub struct RequestMergeResponse {
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub struct PingResponse {
   pub ok: bool,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+pub struct CompleteMigrationResponse {
+  pub ok: bool,
+  #[serde(default)]
+  pub cleanup_bytes: Option<u64>,
+}
+
+fn operation_fingerprint(method: &str, request: &impl Serialize) -> Result<String, String> {
+  let encoded = sonic_rs::to_vec(&(method, request)).map_err(|error| error.to_string())?;
+  let digest = Sha256::digest(encoded);
+  let mut fingerprint = String::with_capacity(digest.len() * 2);
+  for byte in digest {
+    use std::fmt::Write;
+    write!(&mut fingerprint, "{byte:02x}").map_err(|error| error.to_string())?;
+  }
+  Ok(fingerprint)
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -259,27 +292,35 @@ fn parse_payload<T: DeserializeOwned>(payload: &str) -> Result<T, String> {
   sonic_rs::from_str(payload).map_err(|err| format!("invalid admin payload: {err}"))
 }
 
-pub(crate) async fn handle_shard_admin(
+pub(crate) fn handle_shard_admin(
   registry: &GroupRegistry,
   network: Option<&Libp2pNetworkFactory>,
   physical_group: &str,
   group: GroupHandle,
   admin: ShardAdminRequest,
-) -> RaftKvResponse {
-  let timeout = admin_timeout(&admin.method);
-  let request = Box::pin(handle_shard_admin_inner(
-    registry,
-    network,
-    physical_group,
-    group,
-    admin,
-  ));
-  match super::routing::with_request_timeout(physical_group, timeout, async { Ok(request.await) })
+) -> BoxFuture<'static, RaftKvResponse> {
+  let registry = registry.clone();
+  let network = network.cloned();
+  let physical_group = physical_group.to_owned();
+  async move {
+    let timeout = admin_timeout(&admin.method);
+    let request = Box::pin(handle_shard_admin_inner(
+      &registry,
+      network.as_ref(),
+      &physical_group,
+      group,
+      admin,
+    ));
+    match super::routing::with_request_timeout(&physical_group, timeout, async {
+      Ok(request.await)
+    })
     .await
-  {
-    Ok(response) => response,
-    Err(error) => admin_err(error),
+    {
+      Ok(response) => response,
+      Err(error) => admin_err(error),
+    }
   }
+  .boxed()
 }
 
 async fn handle_shard_admin_inner(
@@ -289,9 +330,19 @@ async fn handle_shard_admin_inner(
   group: GroupHandle,
   admin: ShardAdminRequest,
 ) -> RaftKvResponse {
+  if admin.method == "node_pressure" {
+    return admin_ok(
+      &super::pressure::node_pressure(registry, group.kv_data.primary_db().path()).await,
+    );
+  }
   if matches!(
     admin.method.as_str(),
-    "get_topology" | "topology_cas" | "request_split" | "request_move" | "request_merge"
+    "get_topology"
+      | "topology_cas"
+      | "set_scheduling_policy"
+      | "request_split"
+      | "request_move"
+      | "request_merge"
   ) && physical_group != groups::TASKS
   {
     return admin_err("topology administration requires the tasks group");
@@ -305,7 +356,34 @@ async fn handle_shard_admin_inner(
     };
   }
 
+  if admin.method == "list_prefix_page" {
+    return super::pagination::handle_page(registry, network, physical_group, group, admin).await;
+  }
   match admin.method.as_str() {
+    "set_scheduling_policy" => {
+      let req: SchedulingPolicyRequest = match parse_payload(&admin.payload) {
+        Ok(request) => request,
+        Err(error) => return admin_err(error),
+      };
+      if let Err(error) = ensure_linearizable_read(&group.raft).await {
+        return admin_err(format!("linearizable read failed: {error:?}"));
+      }
+      let mut topology = match read_topology_for_tasks_group(registry, &group.kv_data).await {
+        Ok(topology) => topology,
+        Err(error) => return admin_err(error),
+      };
+      topology.migration_policy = req.migration_policy;
+      topology.scheduling_policy = req.scheduling_policy;
+      handle_topology_cas(
+        registry,
+        &group,
+        TopologyCasRequest {
+          expected_version: req.expected_version,
+          topology,
+        },
+      )
+      .await
+    }
     "activate_import" => {
       let req: CompleteMigrationRequest = match parse_payload(&admin.payload) {
         Ok(req) => req,
@@ -455,20 +533,29 @@ async fn handle_shard_admin_inner(
         Ok(topology) => topology,
         Err(err) => return admin_err(err),
       };
-      if !topology
+      let cleanup = topology
         .pending_cleanup
         .iter()
-        .any(|task| task.id == req.id && task.source_group == physical_group)
-      {
+        .find(|task| task.id == req.id && task.source_group == physical_group);
+      let Some(cleanup) = cleanup else {
         return admin_err("migration cleanup is not pending");
-      }
+      };
+      let cleanup_bytes = group
+        .kv_data
+        .user_range_size_stats(&cleanup.start, &cleanup.end, false)
+        .await
+        .ok()
+        .map(|(_, bytes, _)| bytes);
       match group
         .raft
         .client_write(KvWriteRequest::CompleteRangeMigration { id: req.id })
         .await
       {
         Ok(resp) if resp.data.value.as_deref() != Some(MIGRATION_REJECTED_RESPONSE) => {
-          admin_ok(&PingResponse { ok: true })
+          admin_ok(&CompleteMigrationResponse {
+            ok: true,
+            cleanup_bytes,
+          })
         }
         Ok(_) => admin_err("migration cleanup rejected"),
         Err(err) => admin_err(format!("migration cleanup client_write failed: {err:?}")),
@@ -718,7 +805,7 @@ async fn handle_shard_admin_inner(
         Ok(req) => req,
         Err(err) => return admin_err(err),
       };
-      match request_move_topology(registry, &group, req).await {
+      match request_move_topology(registry, network, &group, req).await {
         Ok(response) => admin_ok(&response),
         Err(err) => admin_err(err),
       }
@@ -823,6 +910,7 @@ async fn handle_topology_cas(
           topology,
         })
       } else {
+        metrics::counter!("topology_cas_conflict_total").increment(1);
         match read_topology_for_tasks_group(registry, &group.kv_data).await {
           Ok(current) => admin_ok(&TopologyCasResponse {
             applied: false,
@@ -985,6 +1073,7 @@ where
         return Ok(resp.topology);
       }
       Ok(resp) => {
+        metrics::counter!("topology_cas_conflict_total").increment(1);
         last_err = format!("topology CAS conflict at version {}", resp.version);
         registry.set_shard_topology(resp.topology);
       }
@@ -1024,6 +1113,24 @@ pub(crate) fn select_split_target_replicas(
   source_group: &str,
   rf: usize,
 ) -> BTreeMap<NodeId, BasicNode> {
+  select_split_target_replicas_with_pressure(
+    candidates,
+    topology,
+    collection,
+    source_group,
+    rf,
+    &BTreeMap::new(),
+  )
+}
+
+pub(super) fn select_split_target_replicas_with_pressure(
+  candidates: &BTreeMap<NodeId, BasicNode>,
+  topology: &ShardTopology,
+  collection: &str,
+  source_group: &str,
+  rf: usize,
+  pressure: &BTreeMap<NodeId, super::pressure::NodePressure>,
+) -> BTreeMap<NodeId, BasicNode> {
   let mut global_load: BTreeMap<NodeId, usize> =
     candidates.keys().map(|k| (k.clone(), 0)).collect();
   let mut collection_load: BTreeMap<NodeId, usize> =
@@ -1048,6 +1155,10 @@ pub(crate) fn select_split_target_replicas(
     .collect();
   ordered.sort_by_key(|nid| {
     (
+      pressure
+        .get(*nid)
+        .map(super::pressure::NodePressure::rank)
+        .unwrap_or((1000, u64::MAX)),
       collection_load.get(*nid).copied().unwrap_or(0),
       global_load.get(*nid).copied().unwrap_or(0),
       already_in_source.contains(*nid) as usize,
@@ -1176,6 +1287,10 @@ pub(crate) fn build_split_migration_with_mid(
     end: source.end.clone(),
     target_replicas,
     source_replicas: source.replicas.clone(),
+    generation: topology.version.saturating_add(1),
+    operation_id: None,
+    operation_fingerprint: None,
+    created_unix_ms: now_unix_ms(),
   })
 }
 
@@ -1188,6 +1303,7 @@ pub(crate) async fn request_split_topology(
   if req.group_id == groups::TASKS {
     return Err("tasks group cannot be split".to_string());
   }
+  let fingerprint = operation_fingerprint("split", &req)?;
   const MAX_ATTEMPTS: usize = 20;
   for attempt in 0 .. MAX_ATTEMPTS {
     if let Err(err) = ensure_linearizable_read(&group.raft).await {
@@ -1198,31 +1314,37 @@ pub(crate) async fn request_split_topology(
       continue;
     }
     let current = read_topology_for_tasks_group(registry, &group.kv_data).await?;
-    if let Some(active) = current
-      .migrations
-      .first()
-      .or(current.pending_cleanup.first())
-    {
-      if attempt + 1 >= MAX_ATTEMPTS {
-        return Err(format!(
-          "another migration {} is already in progress",
-          active.id
-        ));
-      }
-      tokio::time::sleep(Duration::from_millis(150)).await;
-      continue;
+    if let Some(previous) = current.replay_operation(req.operation_id.as_deref(), |task| {
+      task.operation_fingerprint.as_deref() == Some(&fingerprint)
+    })? {
+      return Ok(RequestSplitResponse {
+        migration_id: previous.id,
+        source_group: previous.source_group,
+        target_group: previous.target_group,
+        mid_key: previous.start.ok_or("recorded split key missing")?,
+      });
     }
     let mid_key =
       split_mid_key(registry, network, &current, &req.group_id, req.key.clone()).await?;
     let mut next = current.clone();
     let candidates = candidate_nodes(registry, &current);
-    let migration = build_split_migration_with_mid(
+    let mut migration = build_split_migration_with_mid(
       &current,
       &req.group_id,
       mid_key.clone(),
       req.target_replicas.clone(),
       &candidates,
     )?;
+    migration.operation_id = req.operation_id.clone();
+    migration.operation_fingerprint = req.operation_id.as_ref().map(|_| fingerprint.clone());
+    if let Err(error) = current.can_enqueue(&migration) {
+      if attempt + 1 >= MAX_ATTEMPTS {
+        return Err(error);
+      }
+      tokio::time::sleep(Duration::from_millis(150)).await;
+      continue;
+    }
+    validate_manual_target_pressure(registry, Some(network), &current, &migration).await?;
     next.next_group_seq = seq_after_migration(&current, &migration);
     next.next_group_seq = next.next_group_seq.max(1);
     next.migrations.push(migration.clone());
@@ -1259,6 +1381,7 @@ pub(crate) async fn request_split_topology(
             mid_key,
           });
         }
+        metrics::counter!("topology_cas_conflict_total").increment(1);
       }
       Err(err) => return Err(format!("topology CAS write failed: {err:?}")),
     }
@@ -1307,17 +1430,28 @@ pub(crate) fn build_move_task(
     end: group.end.clone(),
     target_replicas,
     source_replicas: group.replicas.clone(),
+    generation: topology.version.saturating_add(1),
+    operation_id: None,
+    operation_fingerprint: None,
+    created_unix_ms: now_unix_ms(),
   })
 }
 
 pub(crate) async fn request_move_topology(
   registry: &GroupRegistry,
+  network: Option<&Libp2pNetworkFactory>,
   group: &GroupHandle,
   req: RequestMoveRequest,
 ) -> Result<RequestMoveResponse, String> {
-  let task = enqueue_migration(registry, group, |current| {
-    build_move_task(registry, current, &req.group_id, &req.target_nodes)
-  })
+  let fingerprint = operation_fingerprint("move", &req)?;
+  let task = enqueue_migration(
+    registry,
+    network,
+    group,
+    req.operation_id.as_deref(),
+    &fingerprint,
+    |current| build_move_task(registry, current, &req.group_id, &req.target_nodes),
+  )
   .await?;
   Ok(RequestMoveResponse {
     migration_id: task.id,
@@ -1330,9 +1464,15 @@ async fn request_merge_topology(
   group: &GroupHandle,
   req: RequestMergeRequest,
 ) -> Result<RequestMergeResponse, String> {
-  let task = enqueue_migration(registry, group, |current| {
-    super::merge::build_merge_task(current, &req.source_group, &req.target_group)
-  })
+  let fingerprint = operation_fingerprint("merge", &req)?;
+  let task = enqueue_migration(
+    registry,
+    None,
+    group,
+    req.operation_id.as_deref(),
+    &fingerprint,
+    |current| super::merge::build_merge_task(current, &req.source_group, &req.target_group),
+  )
   .await?;
   Ok(RequestMergeResponse {
     migration_id: task.id,
@@ -1343,7 +1483,10 @@ async fn request_merge_topology(
 
 async fn enqueue_migration(
   registry: &GroupRegistry,
+  network: Option<&Libp2pNetworkFactory>,
   group: &GroupHandle,
+  operation_id: Option<&str>,
+  fingerprint: &str,
   build: impl Fn(&ShardTopology) -> Result<MigrationTask, String>,
 ) -> Result<MigrationTask, String> {
   const MAX_ATTEMPTS: usize = 20;
@@ -1356,21 +1499,24 @@ async fn enqueue_migration(
       continue;
     }
     let current = read_topology_for_tasks_group(registry, &group.kv_data).await?;
-    if let Some(active) = current
-      .migrations
-      .first()
-      .or(current.pending_cleanup.first())
-    {
+    if let Some(previous) = current.replay_operation(operation_id, |task| {
+      task.operation_fingerprint.as_deref() == Some(fingerprint)
+    })? {
+      return Ok(previous);
+    }
+    let mut task = build(&current)?;
+    task.operation_id = operation_id.map(str::to_owned);
+    task.operation_fingerprint = operation_id.map(|_| fingerprint.to_owned());
+    if let Err(error) = current.can_enqueue(&task) {
       if attempt + 1 >= MAX_ATTEMPTS {
-        return Err(format!(
-          "another migration {} is already in progress",
-          active.id
-        ));
+        return Err(error);
       }
       tokio::time::sleep(Duration::from_millis(150)).await;
       continue;
     }
-    let mut task = build(&current)?;
+    if matches!(task.kind, MigrationKind::Move) {
+      validate_manual_target_pressure(registry, network, &current, &task).await?;
+    }
     let seq = current.next_group_seq.max(1);
     task.id = format!("mig-{seq}");
     let mut next = current.clone();
@@ -1404,12 +1550,136 @@ async fn enqueue_migration(
           registry.set_shard_topology(committed);
           return Ok(task);
         }
+        metrics::counter!("topology_cas_conflict_total").increment(1);
       }
       Err(err) => return Err(format!("topology CAS write failed: {err:?}")),
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
   Err("topology CAS retries exhausted while requesting migration".to_string())
+}
+
+async fn validate_manual_target_pressure(
+  registry: &GroupRegistry,
+  network: Option<&Libp2pNetworkFactory>,
+  topology: &ShardTopology,
+  migration: &MigrationTask,
+) -> Result<(), String> {
+  let policy = &topology.scheduling_policy;
+  let disk_limits = policy.min_disk_free_bytes > 0 || policy.min_disk_free_per_mille > 0;
+  if !disk_limits
+    && policy.max_pending_compaction_bytes == 0
+    && policy.max_raft_log_growth_per_sec == 0
+    && policy.max_recent_leader_changes == 0
+    && policy.max_recent_leaderless_events == 0
+  {
+    return Ok(());
+  }
+  let local_group = registry
+    .get(groups::TASKS)
+    .ok_or("target pressure check requires the local tasks group")?;
+  let local_node = local_group.raft.metrics().borrow_watched().id.clone();
+  let reserve_bytes = if disk_limits {
+    let network = network.ok_or("target disk pressure check requires network transport")?;
+    let stats: SplitPointResponse = call_group_admin(
+      registry,
+      network,
+      &migration.source_group,
+      "split_point",
+      &SplitPointRequest {
+        start: migration.start.clone(),
+        end: migration.end.clone(),
+        by_bytes: false,
+      },
+    )
+    .await
+    .map_err(|error| format!("target disk pressure check cannot measure source range: {error}"))?;
+    stats.bytes
+  } else {
+    0
+  };
+  let mut checks = Vec::new();
+  for node in migration.target_replicas.keys().cloned() {
+    let local_node = local_node.clone();
+    let local_group = local_group.clone();
+    let check = async move {
+      let sample = if node == local_node {
+        Some(
+          super::pressure::node_pressure(registry, local_group.kv_data.primary_db().path()).await,
+        )
+      } else if let Some(network) = network {
+        let group_id = topology
+          .groups
+          .iter()
+          .find(|(_, group)| group.replicas.contains_key(&node))
+          .map(|(group_id, _)| group_id.clone())
+          .unwrap_or_else(|| groups::TASKS.to_string());
+        let request = RaftKvRequest {
+          group_id,
+          local_physical: true,
+          op: Some(KvRequestOp::ShardAdmin(ShardAdminRequest {
+            method: "node_pressure".into(),
+            payload: "{}".into(),
+          })),
+        };
+        let response = tokio::time::timeout(
+          Duration::from_secs(2),
+          network.request_kv(node.clone(), request),
+        )
+        .await;
+        let (sample, reason) = match response {
+          Err(_) => (None, "timeout"),
+          Ok(Err(error)) => {
+            let error = error.to_string();
+            let reason = if error.contains("unknown target") {
+              "unknown_route"
+            } else if error.contains("circuit") {
+              "circuit_open"
+            } else {
+              "transport"
+            };
+            (None, reason)
+          }
+          Ok(Ok(response)) => match response.op {
+            Some(KvResponseOp::ShardAdmin(response)) => (
+              sonic_rs::from_str::<super::pressure::NodePressure>(&response.payload).ok(),
+              "decode",
+            ),
+            _ => (None, "response"),
+          },
+        };
+        if sample.is_none() {
+          tracing::warn!(%node, reason, "manual target pressure probe failed");
+        }
+        sample
+      } else {
+        None
+      };
+      let sample = sample.ok_or_else(|| format!("target pressure unknown for node {node}"))?;
+      let reserve = if matches!(migration.kind, MigrationKind::Move)
+        && migration.source_replicas.contains_key(&node)
+      {
+        0
+      } else {
+        reserve_bytes
+      };
+      if !sample.accepts(policy, reserve) {
+        return Err(format!(
+          "target disk or compaction pressure rejected for node {node}"
+        ));
+      }
+      Ok(())
+    };
+    checks.push(check.boxed());
+  }
+  let results = futures::stream::iter(checks)
+    .buffer_unordered(8)
+    .collect::<Vec<Result<(), String>>>()
+    .await;
+  for result in results {
+    result?;
+  }
+  Ok(())
 }
 
 async fn execute_cutover_range(

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use once_cell::sync::OnceCell;
 use openraft::{ServerState, async_runtime::WatchReceiver};
 use redis::{AsyncCommands, aio::ConnectionManager};
@@ -48,11 +48,11 @@ impl SqliteCache {
       .await
       .with_context(|| format!("connect sqlite: {sqlite_url}"))?;
 
-    let redis_client =
-      redis::Client::open(redis_url).with_context(|| format!("open redis: {redis_url}"))?;
+    let redis_client = redis::Client::open(redis_url)
+      .map_err(|_| anyhow!("open Redis cache failed: invalid connection settings"))?;
     let redis = ConnectionManager::new(redis_client)
       .await
-      .with_context(|| format!("connect redis: {redis_url}"))?;
+      .map_err(|_| anyhow!("connect Redis cache failed"))?;
 
     let cache = Self {
       sqlite,
@@ -722,5 +722,21 @@ mod tests {
     );
 
     assert!(assignments.is_empty());
+  }
+
+  #[tokio::test]
+  async fn redis_connection_errors_do_not_expose_url_credentials() {
+    let secret = "cache-password-must-stay-private";
+    let result = SqliteCache::connect(
+      "sqlite::memory:",
+      &format!("invalid-scheme://user:{secret}@localhost/"),
+    )
+    .await;
+    let Err(error) = result else {
+      panic!("invalid Redis settings must fail");
+    };
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("invalid connection settings"));
+    assert!(!diagnostic.contains(secret));
   }
 }

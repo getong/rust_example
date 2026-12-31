@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,7 +10,104 @@ TAG="${TAG:-0.1}"
 LOAD_MODE="${LOAD_MODE:-auto}"
 STATE_DIR="${STATE_DIR:-/tmp/olpc-k8s-clusters/$NS}"
 TIMEOUT="${TIMEOUT:-600s}"
+META_TIMEOUT="${META_TIMEOUT:-$TIMEOUT}"
+DATA_TIMEOUT="${DATA_TIMEOUT:-$TIMEOUT}"
+CONTROL_TIMEOUT="${CONTROL_TIMEOUT:-600}"
+REQUEST_TIMEOUT="${REQUEST_TIMEOUT:-30s}"
+DIAGNOSTIC_REQUEST_TIMEOUT="${DIAGNOSTIC_REQUEST_TIMEOUT:-5s}"
 METADATA_CLUSTER="${METADATA_CLUSTER:-shop}"
+stage=preflight
+diagnostic_selector='app in (olpc-meta,olpc-data)'
+namespace_ready=0
+
+kubectl() {
+  command kubectl --request-timeout="$REQUEST_TIMEOUT" "$@"
+}
+
+diagnostic_command() {
+  local output="$1"
+  shift
+  if ! command kubectl --request-timeout="$DIAGNOSTIC_REQUEST_TIMEOUT" -n "$NS" "$@" >"$output" 2>&1; then
+    echo "Diagnostic command failed; continuing: kubectl $*" >&2
+  fi
+  tail -n 80 "$output" >&2
+}
+
+collect_diagnostics() {
+  local directory pod_names pod
+  directory="$STATE_DIR/diagnostics/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  if ! mkdir -p "$directory"; then
+    echo "Cannot create diagnostic directory: $directory" >&2
+    return 0
+  fi
+  echo "Collecting diagnostics in $directory (each Kubernetes request: $DIAGNOSTIC_REQUEST_TIMEOUT)." >&2
+  diagnostic_command "$directory/statefulsets.txt" get statefulsets -o wide
+  diagnostic_command "$directory/pods.txt" get pods -l "$diagnostic_selector" -o wide
+  diagnostic_command "$directory/pvc.txt" get pvc
+  diagnostic_command "$directory/events.txt" get events --sort-by=.metadata.creationTimestamp
+  if command kubectl --request-timeout="$DIAGNOSTIC_REQUEST_TIMEOUT" -n "$NS" \
+    get pods -l "$diagnostic_selector" -o json >"$directory/pods.json" 2>"$directory/pods-error.txt"; then
+    pod_names="$(python3 - "$directory/pods.json" <<'PY'
+import json
+import pathlib
+import sys
+
+pods = json.loads(pathlib.Path(sys.argv[1]).read_text())["items"]
+def ready(pod):
+    return any(condition.get("type") == "Ready" and condition.get("status") == "True"
+               for condition in pod.get("status", {}).get("conditions", []))
+for pod in sorted(pods, key=lambda pod: (ready(pod), pod["metadata"]["name"]))[:3]:
+    print(pod["metadata"]["name"])
+PY
+    )" || pod_names=""
+    for pod in $pod_names; do
+      diagnostic_command "$directory/$pod.describe.txt" describe pod "$pod"
+      diagnostic_command "$directory/$pod.log" logs "$pod" -c node \
+        --tail=100 --limit-bytes=16384 --timestamps --pod-running-timeout=5s
+      diagnostic_command "$directory/$pod.previous.log" logs "$pod" -c node --previous \
+        --tail=100 --limit-bytes=16384 --timestamps --pod-running-timeout=5s
+    done
+  else
+    cat "$directory/pods-error.txt" >&2
+  fi
+  echo "Diagnostics saved: $directory" >&2
+}
+
+handle_error() {
+  local status="$1" line="$2"
+  trap - ERR EXIT
+  if (( BASH_SUBSHELL > 0 )); then
+    exit "$status"
+  fi
+  set +e
+  echo "Deployment failed: stage=$stage namespace=$NS line=$line exit=$status" >&2
+  if [[ "$namespace_ready" == 1 ]]; then
+    collect_diagnostics
+  fi
+  echo "Deployment stopped; existing resources, identity Secrets and PVCs are preserved." >&2
+  exit "$status"
+}
+
+handle_exit() {
+  if (( $1 != 0 )); then
+    handle_error "$1" "$2"
+  fi
+}
+
+trap 'handle_error "$?" "$LINENO"' ERR
+trap 'handle_exit "$?" "$LINENO"' EXIT
+
+for setting in TIMEOUT META_TIMEOUT DATA_TIMEOUT REQUEST_TIMEOUT DIAGNOSTIC_REQUEST_TIMEOUT; do
+  value="${!setting}"
+  if [[ ! "$value" =~ ^([0-9]+([.][0-9]+)?(h|m|s))+$ || ! "$value" =~ [1-9] ]]; then
+    echo "$setting must be a positive duration, for example 600s, 20m or 1h30m (got: $value)." >&2
+    exit 2
+  fi
+done
+if [[ ! "$CONTROL_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CONTROL_TIMEOUT must be a positive number of seconds (got: $CONTROL_TIMEOUT)." >&2
+  exit 2
+fi
 export SHARD_SPLIT_KEYS="${SHARD_SPLIT_KEYS:-0}"
 export SHARD_SPLIT_BYTES="${SHARD_SPLIT_BYTES:-536870912}"
 export SHARD_MAX_GROUPS_PER_COLLECTION="${SHARD_MAX_GROUPS_PER_COLLECTION:-0}"
@@ -22,16 +119,20 @@ if [[ -z "${SHARD_BOUNDARIES:-}" ]]; then
   SHARD_BOUNDARIES='{"users":["m"],"orders":["m"],"products":["m"]}'
 fi
 export SHARD_BOUNDARIES
-python3 "$SCRIPT_DIR/k8s_shards.py" validate --cluster "$METADATA_CLUSTER"
-
-for dependency in docker kubectl python3; do
-  command -v "$dependency" >/dev/null
+for dependency in docker kubectl python3 openssl; do
+  if ! type -P "$dependency" >/dev/null; then
+    echo "Missing required command: $dependency" >&2
+    exit 127
+  fi
 done
+python3 "$SCRIPT_DIR/k8s_shards.py" validate --cluster "$METADATA_CLUSTER"
 kubectl cluster-info >/dev/null
 if [[ "${SKIP_BUILD:-0}" != 1 ]]; then
+  stage=build-image
   IMAGE="$IMAGE" TAG="$TAG" "$SCRIPT_DIR/build-docker.sh"
 fi
 
+stage=load-image
 if [[ "$LOAD_MODE" == auto ]]; then
   case "$(kubectl config current-context)" in
     docker-desktop) LOAD_MODE=docker-desktop ;;
@@ -58,7 +159,9 @@ case "$LOAD_MODE" in
 esac
 
 mkdir -p "$STATE_DIR/keys"
+stage=prepare-identities
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+namespace_ready=1
 for role in meta data; do
   kubectl -n "$NS" get secret "olpc-${role}-keys" --ignore-not-found -o json >"$STATE_DIR/${role}-secret.json"
   if [[ -s "$STATE_DIR/${role}-secret.json" ]]; then
@@ -132,7 +235,13 @@ peer = peers["olpc-meta-0"]
     for name in (f"olpc-meta-{ordinal}" for ordinal in range(3))
 ))
 PY
-python3 "$SCRIPT_DIR/k8s_shards.py" prepare --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR"
+stage=prepare-http-security
+python3 "$SCRIPT_DIR/k8s_http.py" --namespace "$NS" --directory "$STATE_DIR/http-security"
+export OLPC_HTTP_TOKEN_FILE="$STATE_DIR/http-security/client.token"
+export OLPC_HTTP_CA_FILE="$STATE_DIR/http-security/ca.crt"
+stage=prepare-bootstrap-layout
+OLPC_K8S_ALLOW_LEGACY_HTTP=1 python3 "$SCRIPT_DIR/k8s_shards.py" prepare --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR"
+stage=apply-config
 kubectl -n "$NS" create configmap olpc-clusters-config \
   --from-file=entrypoint.sh="$ROOT_DIR/k8s/clusters-entrypoint.sh" \
   --from-file=layout.json="$STATE_DIR/layout.json" \
@@ -153,16 +262,35 @@ kubectl -n "$NS" create configmap olpc-clusters-config \
 
 config_checksum="$(kubectl -n "$NS" get configmap olpc-clusters-config -o json | python3 -c 'import hashlib,json,sys; print(hashlib.sha256(json.dumps(json.load(sys.stdin)["data"], sort_keys=True).encode()).hexdigest())')"
 image_checksum="$(docker image inspect "${IMAGE}:${TAG}" --format '{{json .Config}} {{json .RootFS.Layers}} {{.Os}} {{.Architecture}}' | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+http_checksum="$(python3 - "$STATE_DIR/http-security" <<'PY'
+import hashlib
+import pathlib
+import sys
+directory = pathlib.Path(sys.argv[1])
+print(hashlib.sha256(b"".join((directory / name).read_bytes() for name in ("credentials.json", "ca.crt", "tls.crt", "tls.key"))).hexdigest())
+PY
+)"
 kubectl -n "$NS" create --dry-run=client -f "$ROOT_DIR/k8s/metadata-business.yaml" \
   -o yaml | sed -e "s|image: openraft-libp2p-cluster:0.1|image: ${IMAGE}:${TAG}|g" \
     -e "s|managed-by-k8s-run-clusters|${config_checksum}|g" \
+    -e "s|managed-by-k8s-http|${http_checksum}|g" \
     -e "s|managed-by-k8s-image|${image_checksum}|g" >"$STATE_DIR/metadata-business.yaml"
 kubectl -n "$NS" apply -f "$STATE_DIR/metadata-business.yaml" -l 'app!=olpc-data'
-kubectl -n "$NS" rollout status statefulset/olpc-meta --timeout="$TIMEOUT"
-python3 "$SCRIPT_DIR/k8s_shards.py" configure --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR"
+stage=rollout-metadata
+diagnostic_selector=app=olpc-meta
+echo "Waiting for metadata rollout (timeout: $META_TIMEOUT)."
+kubectl -n "$NS" rollout status statefulset/olpc-meta --timeout="$META_TIMEOUT" --request-timeout="$META_TIMEOUT"
+stage=configure-metadata
+python3 "$SCRIPT_DIR/k8s_shards.py" configure --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR" --timeout "$CONTROL_TIMEOUT"
+stage=apply-data
+diagnostic_selector=app=olpc-data
 kubectl -n "$NS" apply -f "$STATE_DIR/metadata-business.yaml" -l app=olpc-data
-kubectl -n "$NS" rollout status statefulset/olpc-data --timeout="$TIMEOUT"
-python3 "$SCRIPT_DIR/k8s_shards.py" reconcile --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR"
+stage=rollout-data
+echo "Waiting for data rollout (timeout: $DATA_TIMEOUT)."
+kubectl -n "$NS" rollout status statefulset/olpc-data --timeout="$DATA_TIMEOUT" --request-timeout="$DATA_TIMEOUT"
+stage=reconcile-shards
+python3 "$SCRIPT_DIR/k8s_shards.py" reconcile --namespace "$NS" --cluster "$METADATA_CLUSTER" --state-dir "$STATE_DIR" --timeout "$CONTROL_TIMEOUT"
 echo "Deployed 3 metadata nodes and 9 data nodes (3 business replica pools) in $NS."
 echo "Inspect: kubectl -n $NS get pods,pvc,pdb"
-echo "API: kubectl -n $NS port-forward svc/olpc-api 3000:3000"
+echo "API (HTTPS): kubectl -n $NS port-forward svc/olpc-api 3000:3000"
+echo "Client files: OLPC_HTTP_TOKEN_FILE=$OLPC_HTTP_TOKEN_FILE OLPC_HTTP_CA_FILE=$OLPC_HTTP_CA_FILE"

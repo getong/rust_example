@@ -70,6 +70,7 @@ impl Node {
         &format!("/ip4/127.0.0.1/tcp/{}", self.port),
         "--http",
         &format!("127.0.0.1:{}", self.http_port),
+        "--http-insecure-development",
         "--disable-sqlite-cache",
         "--no-tokio-console",
         "--raft-keepalive-ms",
@@ -165,9 +166,17 @@ async fn get_until(
 
 async fn post_until(client: &reqwest::Client, node: &Node, path: &str, body: Value) -> Value {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+  let operation_key = uuid::Uuid::now_v7().to_string();
+  let timestamp = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs()
+    .to_string();
   loop {
     if let Ok(response) = client
       .post(node.url(path))
+      .header("idempotency-key", &operation_key)
+      .header("x-operation-timestamp", &timestamp)
       .header(reqwest::header::CONTENT_TYPE, "application/json")
       .body(sonic_rs::to_vec(&body).unwrap())
       .send()

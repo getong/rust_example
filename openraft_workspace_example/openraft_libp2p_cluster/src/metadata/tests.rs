@@ -137,6 +137,7 @@ fn metadata_validates_ids_layouts_and_endpoint_origins() {
   request.topology.groups.remove("users");
   assert!(request.validate("shop").is_err());
   assert!(MetadataClient::new(&["http://127.0.0.1:3100".into()]).is_ok());
+  assert!(MetadataClient::new(&["https://127.0.0.1:3100".into()]).is_ok());
   for endpoint in [
     "file:///etc",
     "http://localhost/metadata",

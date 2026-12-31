@@ -3,6 +3,30 @@ use std::future::Future;
 use anyhow::Context;
 use serde::de::DeserializeOwned;
 
+pub fn authenticated_client_builder() -> anyhow::Result<reqwest::ClientBuilder> {
+  let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+  if let Some(file) = std::env::var_os("OLPC_HTTP_TOKEN_FILE") {
+    let token = std::fs::read_to_string(file).context("read OLPC_HTTP_TOKEN_FILE")?;
+    let token = token.trim();
+    anyhow::ensure!(
+      (32 ..= 256).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic()),
+      "HTTP credential file must contain a 32..256 byte token"
+    );
+    let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+      .map_err(|_| anyhow::anyhow!("invalid HTTP credential"))?;
+    authorization.set_sensitive(true);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, authorization);
+    builder = builder.default_headers(headers);
+  }
+  if let Some(file) = std::env::var_os("OLPC_HTTP_CA_FILE") {
+    let pem = std::fs::read(file).context("read OLPC_HTTP_CA_FILE")?;
+    let certificate = reqwest::Certificate::from_pem(&pem).context("parse OLPC_HTTP_CA_FILE")?;
+    builder = builder.add_root_certificate(certificate);
+  }
+  Ok(builder)
+}
+
 pub trait JsonResponseExt {
   fn sonic_json<T: DeserializeOwned>(self) -> impl Future<Output = anyhow::Result<T>> + Send;
 }

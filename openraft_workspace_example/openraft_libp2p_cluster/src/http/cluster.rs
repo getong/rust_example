@@ -44,6 +44,7 @@ pub(super) struct ClusterInfoResponse {
   #[serde(skip_serializing_if = "Option::is_none")]
   leader_raft_metrics: Option<sonic_rs::Value>,
   kv_data: Vec<KvPairResponse>,
+  kv_data_truncated: bool,
   error: Option<String>,
 }
 
@@ -173,9 +174,14 @@ pub(super) async fn openraft_nodes(
 
   // The libp2p address book is group-independent; resolve it once.
   let known_nodes = known_nodes_by_id(&state.network).await;
+  let mut probe_budget = 128;
+  let probe_permit = state.security.acquire_probe().await.ok();
+  if probe_permit.is_none() {
+    probe_budget = 0;
+  }
   let mut groups = Vec::with_capacity(group_ids.len());
   for group_id in group_ids {
-    groups.push(openraft_group_nodes(&state, group_id, &known_nodes).await);
+    groups.push(openraft_group_nodes(&state, group_id, &known_nodes, &mut probe_budget).await);
   }
 
   let ok = groups.iter().all(|group| group.ok);
@@ -194,6 +200,7 @@ async fn openraft_group_nodes(
   state: &AppState,
   group_id: String,
   known_nodes: &BTreeMap<NodeId, (PeerId, Multiaddr)>,
+  probe_budget: &mut usize,
 ) -> OpenRaftGroupNodesResponse {
   let Some(group) = state.registry.get(&group_id) else {
     return OpenRaftGroupNodesResponse {
@@ -238,7 +245,8 @@ async fn openraft_group_nodes(
     let is_local = node_id == &state.node_id;
     let raft_state = if is_local {
       Some(server_state_name(metrics.state))
-    } else if connected {
+    } else if connected && *probe_budget > 0 {
+      *probe_budget -= 1;
       remote_server_state(&group_id, node_id, &state.network)
         .await
         .map(server_state_name)
@@ -562,6 +570,7 @@ pub(super) async fn cluster_info(
       raft_metrics: sonic_rs::Value::from_static_str("openraft groups are not initialized"),
       leader_raft_metrics: None,
       kv_data: Vec::new(),
+      kv_data_truncated: false,
       error: Some("openraft groups are not initialized".to_string()),
     });
   };
@@ -580,6 +589,7 @@ pub(super) async fn cluster_info(
       raft_metrics: sonic_rs::Value::from_static_str("unknown group"),
       leader_raft_metrics: None,
       kv_data: Vec::new(),
+      kv_data_truncated: false,
       error: Some("unknown group_id".to_string()),
     });
   };
@@ -591,9 +601,13 @@ pub(super) async fn cluster_info(
   // `heartbeat`, `replication`, and `last_quorum_acked` are leader-only
   // metrics in OpenRaft; on a follower they are always null. Fetch the
   // leader's metrics so any node can serve the full picture.
-  let leader_raft_metrics = fetch_leader_metrics_value(&group_id, &metrics, &state.network).await;
+  let leader_raft_metrics = match state.security.acquire_probe().await {
+    Ok(_permit) => fetch_leader_metrics_value(&group_id, &metrics, &state.network).await,
+    Err(_) => None,
+  };
 
   let mut kv_data = Vec::new();
+  let mut kv_data_truncated = false;
   let allow_local_read = match tokio::time::timeout(
     Duration::from_millis(300),
     ensure_linearizable_read(&group.raft),
@@ -617,8 +631,13 @@ pub(super) async fn cluster_info(
     }
   };
   if allow_local_read {
-    match group.kv_data.entries().await {
-      Ok(entries) => {
+    match group
+      .kv_data
+      .entries_in_range(None, None, None, 100, 1024 * 1024)
+      .await
+    {
+      Ok((entries, done)) => {
+        kv_data_truncated = !done;
         for (key, value) in entries {
           kv_data.push(KvPairResponse { key, value });
         }
@@ -642,6 +661,7 @@ pub(super) async fn cluster_info(
     raft_metrics,
     leader_raft_metrics,
     kv_data,
+    kv_data_truncated,
     error: None,
   })
 }
@@ -812,18 +832,208 @@ pub(super) async fn get_runtime_config() -> Json<RuntimeConfigResponse> {
 /// config untouched. This node only — cluster-wide changes are a matter of
 /// POSTing to every node.
 pub(super) async fn update_runtime_config(
+  State(state): State<Arc<AppState>>,
+  axum::Extension(principal): axum::Extension<super::security::Principal>,
   body: Json<crate::runtime_config::RuntimeConfigPatch>,
-) -> Json<RuntimeConfigResponse> {
-  match crate::runtime_config::apply_patch(body.0) {
-    Ok(config) => Json(RuntimeConfigResponse {
-      ok: true,
-      config: (*config).clone(),
-      error: None,
-    }),
-    Err(err) => Json(RuntimeConfigResponse {
-      ok: false,
-      config: (*crate::runtime_config::current()).clone(),
-      error: Some(err),
-    }),
+) -> (axum::http::StatusCode, Json<RuntimeConfigResponse>) {
+  use axum::http::StatusCode;
+
+  let patch = body.0;
+  if let Err(reason) = authorize_runtime_config_patch(
+    &principal,
+    state.security.options.allow_durability_downgrade,
+    &patch,
+  ) {
+    metrics::counter!("runtime_config_update_total", "outcome" => "forbidden").increment(1);
+    tracing::warn!(
+      subject = %principal.subject,
+      role = ?principal.role,
+      expected_version = patch.expected_version,
+      reason,
+      "runtime config update rejected"
+    );
+    return (
+      StatusCode::FORBIDDEN,
+      Json(RuntimeConfigResponse {
+        ok: false,
+        config: (*crate::runtime_config::current()).clone(),
+        error: Some(reason.to_owned()),
+      }),
+    );
+  }
+  match crate::runtime_config::apply_patch_with_previous(patch) {
+    Ok(change) => {
+      metrics::counter!("runtime_config_update_total", "outcome" => "accepted").increment(1);
+      metrics::counter!("config_update_total").increment(1);
+      tracing::info!(
+        subject = %principal.subject,
+        role = ?principal.role,
+        durability_downgrade = change.before.rocksdb_sync_writes && !change.after.rocksdb_sync_writes,
+        before = ?runtime_config_audit_summary(&change.before),
+        after = ?runtime_config_audit_summary(&change.after),
+        "runtime config updated"
+      );
+      (
+        StatusCode::OK,
+        Json(RuntimeConfigResponse {
+          ok: true,
+          config: (*change.after).clone(),
+          error: None,
+        }),
+      )
+    }
+    Err(err) => {
+      let status = runtime_config_error_status(&err);
+      metrics::counter!("runtime_config_update_total", "outcome" => status.as_str().to_owned())
+        .increment(1);
+      tracing::warn!(
+        subject = %principal.subject,
+        role = ?principal.role,
+        status = status.as_u16(),
+        error = %err,
+        "runtime config update rejected"
+      );
+      (
+        status,
+        Json(RuntimeConfigResponse {
+          ok: false,
+          config: (*crate::runtime_config::current()).clone(),
+          error: Some(err.to_string()),
+        }),
+      )
+    }
+  }
+}
+
+fn authorize_runtime_config_patch(
+  principal: &super::security::Principal,
+  allow_durability_downgrade: bool,
+  patch: &crate::runtime_config::RuntimeConfigPatch,
+) -> Result<(), &'static str> {
+  if patch.rocksdb_sync_writes == Some(false) {
+    if principal.role != super::security::Role::Recovery {
+      return Err("disabling rocksdb_sync_writes requires recovery credentials");
+    }
+    if !allow_durability_downgrade {
+      return Err("disabling rocksdb_sync_writes requires --allow-durability-downgrade at startup");
+    }
+  }
+  Ok(())
+}
+
+fn runtime_config_error_status(
+  error: &crate::runtime_config::RuntimeConfigError,
+) -> axum::http::StatusCode {
+  use crate::runtime_config::RuntimeConfigError;
+  match error {
+    RuntimeConfigError::Invalid(_) => axum::http::StatusCode::BAD_REQUEST,
+    RuntimeConfigError::Conflict { .. } => axum::http::StatusCode::CONFLICT,
+    RuntimeConfigError::VersionExhausted => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+  }
+}
+
+fn runtime_config_audit_summary(config: &crate::runtime_config::RuntimeConfig) -> sonic_rs::Value {
+  sonic_rs::json!({
+    "version": config.version,
+    "kv_request_timeout_ms": config.kv_request_timeout_ms,
+    "node_announce_interval_secs": config.node_announce_interval_secs,
+    "voter_replace_timeout_secs": config.voter_replace_timeout_secs,
+    "rocksdb_sync_writes": config.rocksdb_sync_writes,
+    "worker_lease_ttl_secs": config.worker_lease_ttl_secs,
+    "worker_lease_interval_secs": config.worker_lease_interval_secs,
+    "task_stuck_requeue_secs": config.task_stuck_requeue_secs,
+    "wasm_sync_announce_interval_secs": config.wasm_sync_announce_interval_secs,
+  })
+}
+
+#[cfg(test)]
+mod runtime_config_tests {
+  use super::*;
+  use crate::{
+    http::security::{Principal, Role},
+    runtime_config::{RuntimeConfig, RuntimeConfigError, RuntimeConfigPatch},
+  };
+
+  #[test]
+  fn durability_downgrade_requires_recovery_and_startup_opt_in() {
+    let patch = RuntimeConfigPatch {
+      rocksdb_sync_writes: Some(false),
+      ..Default::default()
+    };
+    for role in [
+      Role::Reader,
+      Role::Writer,
+      Role::Tasks,
+      Role::Admin,
+      Role::Recovery,
+    ] {
+      let principal = Principal {
+        role,
+        subject: "operator".to_owned(),
+      };
+      for allow in [false, true] {
+        assert_eq!(
+          authorize_runtime_config_patch(&principal, allow, &patch).is_ok(),
+          role == Role::Recovery && allow,
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn normal_admin_can_restore_sync_writes_without_startup_opt_in() {
+    let principal = Principal {
+      role: Role::Admin,
+      subject: "operator".to_owned(),
+    };
+    for sync in [None, Some(true)] {
+      let patch = RuntimeConfigPatch {
+        rocksdb_sync_writes: sync,
+        ..Default::default()
+      };
+      assert!(authorize_runtime_config_patch(&principal, false, &patch).is_ok());
+    }
+  }
+
+  #[test]
+  fn configuration_failures_have_distinct_http_statuses() {
+    use axum::http::StatusCode;
+    assert_eq!(
+      runtime_config_error_status(&RuntimeConfigError::Invalid("invalid lease".to_owned())),
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      runtime_config_error_status(&RuntimeConfigError::Conflict {
+        expected_version: 0,
+        current_version: 1
+      }),
+      StatusCode::CONFLICT
+    );
+    assert_eq!(
+      runtime_config_error_status(&RuntimeConfigError::VersionExhausted),
+      StatusCode::SERVICE_UNAVAILABLE
+    );
+  }
+
+  #[test]
+  fn audit_summary_contains_only_allowlisted_scalar_fields() {
+    let config = RuntimeConfig {
+      version: 7,
+      rocksdb_sync_writes: false,
+      ..Default::default()
+    };
+    let summary = runtime_config_audit_summary(&config);
+    let fields = sonic_rs::from_value::<BTreeMap<String, sonic_rs::Value>>(&summary)
+      .expect("audit summary object");
+    assert_eq!(fields.len(), 9);
+    assert_eq!(fields["version"], sonic_rs::json!(7));
+    assert_eq!(fields["rocksdb_sync_writes"], sonic_rs::json!(false));
+    for (field, value) in fields {
+      if field == "rocksdb_sync_writes" {
+        sonic_rs::from_value::<bool>(&value).expect("boolean audit field");
+      } else {
+        sonic_rs::from_value::<u64>(&value).expect("numeric audit field");
+      }
+    }
   }
 }

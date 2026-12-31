@@ -3,16 +3,16 @@ use std::{
   time::{Duration, Instant},
 };
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use openraft::async_runtime::WatchReceiver;
 
 use super::{
   LocalGroupSpec, MigrationKind, MigrationTask, ShardTopology, TopologyGroup,
   admin::{
-    CompleteMigrationRequest, CutoverRangeRequest, CutoverRangeResponse, MigrateMembershipRequest,
-    MigrateMembershipResponse, PingResponse, SplitPointRequest, SplitPointResponse,
-    build_move_task, build_split_migration_with_mid, call_group_admin, candidate_nodes,
-    cas_topology, now_unix_ms, read_topology_for_tasks_group,
+    CompleteMigrationRequest, CompleteMigrationResponse, CutoverRangeRequest, CutoverRangeResponse,
+    MigrateMembershipRequest, MigrateMembershipResponse, PingResponse, SplitPointRequest,
+    SplitPointResponse, build_move_task, build_split_migration_with_mid, call_group_admin,
+    candidate_nodes, cas_topology, now_unix_ms, read_topology_for_tasks_group,
   },
   routing::refresh_topology_from_remote,
 };
@@ -39,6 +39,7 @@ struct NodeHealth {
   unavailable_since: BTreeMap<NodeId, Instant>,
   alive: BTreeSet<NodeId>,
   last_check: Option<Instant>,
+  pressure: BTreeMap<NodeId, super::pressure::NodePressure>,
 }
 
 pub(crate) async fn run_shard_supervisor(
@@ -58,19 +59,33 @@ pub(crate) async fn run_shard_supervisor(
     .unwrap_or(0);
   let mut removal_since: HashMap<GroupId, Instant> = HashMap::new();
   let mut last_init_attempt: HashMap<GroupId, Instant> = HashMap::new();
+  let mut stopping_groups = BTreeSet::new();
   let migration_lock = std::sync::Arc::new(tokio::sync::Mutex::new(NodeHealth::default()));
   let mut tick = tokio::time::interval(Duration::from_millis(SUPERVISOR_TICK_MS));
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut tick_count: u64 = 0;
+  let mut workers = tokio::task::JoinSet::new();
+  let mut running = BTreeSet::new();
+  let mut worker_ids = HashMap::new();
 
   loop {
     tokio::select! {
       _ = shutdown_rx.changed() => {
+        workers.abort_all();
         return;
       }
       _ = tick.tick() => {}
     }
     tick_count = tick_count.wrapping_add(1);
+    while let Some(result) = workers.try_join_next_with_id() {
+      let worker_id = match result {
+        Ok((worker_id, ())) => worker_id,
+        Err(error) => error.id(),
+      };
+      if let Some(migration_id) = worker_ids.remove(&worker_id) {
+        running.remove(&migration_id);
+      }
+    }
 
     if let Some(tasks_handle) = registry.get(groups::TASKS)
       && let Ok(topology) = read_topology_for_tasks_group(&registry, &tasks_handle.kv_data).await
@@ -99,10 +114,10 @@ pub(crate) async fn run_shard_supervisor(
       &opt,
       &registry,
       &network,
-      &topology,
       &local_node_id,
       &mut removal_since,
       &mut last_init_attempt,
+      &mut stopping_groups,
     )
     .await;
 
@@ -110,6 +125,34 @@ pub(crate) async fn run_shard_supervisor(
       MembershipView::from_metrics(&handle.raft.metrics().borrow_watched()).is_local_leader()
     });
     if is_tasks_leader {
+      for (migration, cleanup) in topology
+        .pending_cleanup
+        .iter()
+        .map(|task| (task, true))
+        .chain(topology.migrations.iter().map(|task| (task, false)))
+      {
+        if running.len() >= topology.migration_limit() {
+          break;
+        }
+        if !running.insert(migration.id.clone()) {
+          continue;
+        }
+        let migration = migration.clone();
+        let migration_id = migration.id.clone();
+        let registry = registry.clone();
+        let network = network.clone();
+        let worker = workers.spawn(async move {
+          let result = if cleanup {
+            execute_cleanup(&registry, &network, &migration).await
+          } else {
+            execute_migration(&registry, &network, &migration).await
+          };
+          if let Err(error) = result {
+            tracing::warn!(migration = %migration.id, %error, "shard migration will retry");
+          }
+        });
+        worker_ids.insert(worker.id(), migration_id);
+      }
       let Ok(guard) = migration_lock.clone().try_lock_owned() else {
         continue;
       };
@@ -120,8 +163,11 @@ pub(crate) async fn run_shard_supervisor(
         let mut health = guard;
         run_tasks_leader_shard_work(&opt_c, &registry_c, &network_c, &mut health).await;
       });
-    } else if let Ok(mut health) = migration_lock.try_lock() {
-      *health = NodeHealth::default();
+    } else {
+      workers.abort_all();
+      if let Ok(mut health) = migration_lock.try_lock() {
+        *health = NodeHealth::default();
+      }
     }
   }
 }
@@ -130,18 +176,41 @@ async fn reconcile_local_groups(
   opt: &Opt,
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
-  topology: &ShardTopology,
   local_node_id: &NodeId,
   removal_since: &mut HashMap<GroupId, Instant>,
   last_init_attempt: &mut HashMap<GroupId, Instant>,
+  stopping_groups: &mut BTreeSet<GroupId>,
 ) {
   if registry.layout().is_none() {
     return;
   }
+  let _resources_guard = registry.lock_resources().await;
+  let Some(topology) = registry.shard_topology() else {
+    return;
+  };
   let desired: BTreeMap<GroupId, LocalGroupSpec> = topology.local_group_specs(local_node_id);
   let desired_ids: BTreeSet<GroupId> = desired.keys().cloned().collect();
 
+  for group_id in stopping_groups.iter().cloned().collect::<Vec<_>>() {
+    if let Some(handle) = registry.get(&group_id) {
+      let Some(result) = handle.raft.try_shutdown().now_or_never() else {
+        continue;
+      };
+      if let Err(error) = result {
+        tracing::warn!(group = %group_id, %error, "local replica core failed while stopping");
+      }
+      registry.remove_group(&group_id);
+      tracing::info!(group = %group_id, "closed local replica no longer in desired shard placement");
+    }
+    stopping_groups.remove(&group_id);
+    removal_since.remove(&group_id);
+    last_init_attempt.remove(&group_id);
+  }
+
   for (group_id, spec) in &desired {
+    if stopping_groups.contains(group_id) {
+      continue;
+    }
     if registry.get(group_id).is_none() {
       match app::start_single_openraft_group(
         opt,
@@ -193,6 +262,9 @@ async fn reconcile_local_groups(
 
   if let Some(local_groups) = registry.all() {
     for (group_id, handle) in local_groups.iter() {
+      if stopping_groups.contains(group_id) {
+        continue;
+      }
       if desired_ids.contains(group_id) || group_id == groups::TASKS {
         if removal_since.remove(group_id).is_some() {
           handle.raft.runtime_config().elect(true);
@@ -219,10 +291,7 @@ async fn reconcile_local_groups(
         group = %group_id,
         "shutting down local replica no longer in desired shard placement"
       );
-      let _ = handle.raft.shutdown().await;
-      registry.remove_group(group_id);
-      removal_since.remove(group_id);
-      last_init_attempt.remove(group_id);
+      stopping_groups.insert(group_id.clone());
     }
   }
 }
@@ -249,21 +318,7 @@ async fn run_tasks_leader_shard_work(
   };
   registry.set_shard_topology(topology.clone());
 
-  if let Some(cleanup) = topology.pending_cleanup.first() {
-    if let Err(err) = execute_cleanup(registry, network, cleanup).await {
-      tracing::warn!(migration = %cleanup.id, %err, "split cleanup will retry");
-    }
-    return;
-  }
-
-  if let Some(migration) = topology.migrations.first().cloned() {
-    if let Err(err) = execute_migration(registry, network, &migration).await {
-      tracing::warn!(
-        migration = %migration.id,
-        error = %err,
-        "shard migration attempt failed; will retry"
-      );
-    }
+  if topology.migrations.len() + topology.pending_cleanup.len() >= topology.migration_limit() {
     return;
   }
 
@@ -297,11 +352,13 @@ async fn run_tasks_leader_shard_work(
   }
 
   let now_ms = now_unix_ms();
-  if now_ms.saturating_sub(topology.last_migration_unix_ms) < opt.shard_migration_cooldown_ms {
+  if topology.migration_policy.mode == super::scheduling::MigrationMode::Serial
+    && now_ms.saturating_sub(topology.last_migration_unix_ms) < opt.shard_migration_cooldown_ms
+  {
     return;
   }
 
-  if !opt.disable_shard_auto_balance {
+  {
     let all_nodes = candidate_nodes(registry, &topology);
     if health
       .last_check
@@ -327,6 +384,52 @@ async fn run_tasks_leader_shard_work(
         }
       }
       health.last_check = Some(Instant::now());
+      let samples = futures::stream::iter(all_nodes.keys().cloned().map(|node| {
+        let topology = &topology;
+        async move {
+          let group_id = topology
+            .groups
+            .iter()
+            .find(|(_, group)| group.replicas.contains_key(&node))
+            .map(|(group_id, _)| group_id.clone())
+            .unwrap_or_else(|| groups::TASKS.to_string());
+          let request = crate::proto::raft_kv::RaftKvRequest {
+            group_id,
+            local_physical: true,
+            op: Some(crate::proto::raft_kv::raft_kv_request::Op::ShardAdmin(
+              crate::proto::raft_kv::ShardAdminRequest {
+                method: "node_pressure".into(),
+                payload: "{}".into(),
+              },
+            )),
+          };
+          let response = if node == opt.id {
+            Some(super::pressure::node_pressure(registry, &opt.db).await)
+          } else {
+            tokio::time::timeout(
+              Duration::from_secs(2),
+              network.request_kv(node.clone(), request),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|response| match response.op {
+              Some(crate::proto::raft_kv::raft_kv_response::Op::ShardAdmin(response)) => {
+                sonic_rs::from_str(&response.payload).ok()
+              }
+              _ => None,
+            })
+          };
+          (node, response)
+        }
+      }))
+      .buffer_unordered(8)
+      .collect::<Vec<_>>()
+      .await;
+      health.pressure = samples
+        .into_iter()
+        .filter_map(|(node, sample)| sample.map(|sample| (node, sample)))
+        .collect();
     }
     let unavailable: BTreeSet<_> = health
       .unavailable_since
@@ -337,12 +440,23 @@ async fn run_tasks_leader_shard_work(
     let available = eligible_nodes
       .iter()
       .filter(|(node, _)| health.alive.contains(*node))
+      .filter(|(node, _)| accepts_placement(&topology, &health.pressure, node, 0))
       .map(|(node, address)| (node.clone(), address.clone()))
       .collect();
-    if let Some((group_id, targets)) = repair_candidates(&topology, &available, &unavailable)
-      .into_iter()
-      .next()
+    if !opt.disable_shard_auto_balance
+      && let Some((group_id, targets)) = repair_candidates(&topology, &available, &unavailable)
+        .into_iter()
+        .find(|(group_id, _)| {
+          can_schedule_collection(opt, &topology, &topology.groups[group_id].collection)
+        })
     {
+      trace_placement_decision(
+        &topology,
+        &group_id,
+        targets.iter(),
+        &health.pressure,
+        "replica_repair",
+      );
       if let Err(err) = commit_proposed_migration(registry, network, move |current| {
         build_move_task(registry, current, &group_id, &targets)
       })
@@ -354,14 +468,22 @@ async fn run_tasks_leader_shard_work(
     }
   }
 
-  if let Some((group_id, mid_key)) = propose_auto_split(opt, registry, network, &topology).await {
-    let candidates = eligible_nodes.clone();
+  if let Some((group_id, mid_key, bytes)) =
+    propose_auto_split(opt, registry, network, &topology, &health.pressure).await
+  {
+    let candidates: BTreeMap<_, _> = eligible_nodes
+      .iter()
+      .filter(|(node, _)| accepts_placement(&topology, &health.pressure, node, bytes))
+      .map(|(node, address)| (node.clone(), address.clone()))
+      .collect();
     let checks = candidates.into_iter().map(|(node_id, node)| async move {
       is_node_alive(network, &node_id, &opt.id)
         .await
         .then_some((node_id, node))
     });
-    let candidates: BTreeMap<_, _> = futures::future::join_all(checks)
+    let candidates: BTreeMap<_, _> = futures::stream::iter(checks)
+      .buffer_unordered(8)
+      .collect::<Vec<_>>()
       .await
       .into_iter()
       .flatten()
@@ -378,7 +500,28 @@ async fn run_tasks_leader_shard_work(
       if collection_limit_reached(cur, collection, opt.shard_max_groups_per_collection) {
         return Err("automatic split group limit reached".into());
       }
-      build_split_migration_with_mid(cur, &group_id, mid_key.clone(), None, &candidates)
+      let targets = super::admin::select_split_target_replicas_with_pressure(
+        &candidates,
+        cur,
+        collection,
+        &group_id,
+        cur.groups[&group_id].replicas.len(),
+        &health.pressure,
+      );
+      trace_placement_decision(
+        cur,
+        &group_id,
+        targets.keys(),
+        &health.pressure,
+        "split_pressure",
+      );
+      build_split_migration_with_mid(
+        cur,
+        &group_id,
+        mid_key.clone(),
+        Some(targets.into_keys().collect()),
+        &candidates,
+      )
     })
     .await;
     if let Err(err) = result {
@@ -392,12 +535,20 @@ async fn run_tasks_leader_shard_work(
       registry,
       network,
       &topology,
-      &opt.id,
       &eligible_nodes,
       &health.alive,
+      &health.pressure,
+      opt,
     )
     .await
   {
+    trace_placement_decision(
+      &topology,
+      &group_id,
+      target_nodes.iter(),
+      &health.pressure,
+      "replica_balance",
+    );
     let result = commit_proposed_migration(registry, network, move |cur| {
       build_move_task(registry, cur, &group_id, &target_nodes)
     })
@@ -405,6 +556,30 @@ async fn run_tasks_leader_shard_work(
     if let Err(err) = result {
       tracing::debug!(%err, "auto-balance proposal did not commit");
     }
+  }
+}
+
+fn trace_placement_decision<'target>(
+  topology: &ShardTopology,
+  group_id: &str,
+  targets: impl IntoIterator<Item = &'target NodeId>,
+  pressure: &BTreeMap<NodeId, super::pressure::NodePressure>,
+  reason: &'static str,
+) {
+  metrics::counter!("shard_placement_decision_total", "reason" => reason).increment(1);
+  for node in targets {
+    let sample = pressure.get(node);
+    tracing::info!(
+      group = group_id,
+      topology_version = topology.version,
+      target_node = %node,
+      reason,
+      disk_free_bytes = ?sample.and_then(|sample| sample.disk_free_bytes),
+      pending_compaction_bytes = ?sample.map(|sample| sample.pending_compaction_bytes),
+      log_growth_per_sec = ?sample.and_then(|sample| sample.raft.log_growth_per_sec),
+      leader_count = ?sample.and_then(|sample| sample.raft.leader_count),
+      "automatic placement candidate pressure snapshot"
+    );
   }
 }
 
@@ -427,10 +602,8 @@ where
     .cloned()
     .ok_or_else(|| "missing shard layout".to_string())?;
   cas_topology(registry, network, 6, |cur| {
-    if !cur.migrations.is_empty() || !cur.pending_cleanup.is_empty() {
-      return Err("another migration is already pending".to_string());
-    }
     let task = build_task(cur)?;
+    cur.can_enqueue(&task)?;
     let mut next = cur.clone();
     next.next_group_seq = super::admin::seq_after_migration(cur, &task)
       .max(cur.next_group_seq.max(1).saturating_add(1));
@@ -442,11 +615,6 @@ where
   })
   .await?;
 
-  if let Some(topology) = registry.shard_topology()
-    && let Some(pending) = topology.migrations.first().cloned()
-  {
-    execute_migration(registry, network, &pending).await?;
-  }
   Ok(())
 }
 
@@ -455,14 +623,24 @@ async fn propose_auto_split(
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
   topology: &ShardTopology,
-) -> Option<(GroupId, String)> {
-  if (opt.shard_split_keys == 0 && opt.shard_split_bytes == 0) || !topology.migrations.is_empty() {
+  nodes: &BTreeMap<NodeId, super::pressure::NodePressure>,
+) -> Option<(GroupId, String, u64)> {
+  let policy = &topology.scheduling_policy;
+  if opt.shard_split_keys == 0
+    && opt.shard_split_bytes == 0
+    && policy.read_qps_limit == 0
+    && policy.write_qps_limit == 0
+    && policy.hot_key_qps_limit == 0
+  {
     return None;
   }
   let mut largest = None;
   let mut largest_pressure = 0u128;
   for (group_id, tg) in &topology.groups {
     if group_id == groups::TASKS || tg.collection == groups::TASKS {
+      continue;
+    }
+    if !can_schedule_collection(opt, topology, &tg.collection) {
       continue;
     }
     if collection_limit_reached(
@@ -487,13 +665,23 @@ async fn propose_auto_split(
     else {
       continue;
     };
-    let pressure = split_pressure(&stats, opt.shard_split_keys, opt.shard_split_bytes);
+    let mut activity = super::pressure::Activity::default();
+    for node in nodes.values() {
+      if let Some(sample) = node.activity.get(group_id) {
+        activity.merge(sample);
+      }
+    }
+    let pressure = split_pressure(&stats, opt.shard_split_keys, opt.shard_split_bytes)
+      .max(activity.pressure(policy));
     if pressure == 0 || pressure <= largest_pressure {
       continue;
     }
     if let Some(mid_key) = stats.split_key {
       largest_pressure = pressure;
-      largest = Some((group_id.clone(), mid_key));
+      tracing::info!(group = %group_id, pressure = %pressure, bytes = stats.bytes, keys = stats.count,
+        write_qps_milli = activity.write_qps_milli, read_qps_milli = activity.read_qps_milli,
+        hot_key_qps_milli = activity.hot_key_qps_milli, "automatic split pressure snapshot");
+      largest = Some((group_id.clone(), mid_key, stats.bytes));
     }
   }
   largest
@@ -523,19 +711,24 @@ async fn propose_auto_balance(
   registry: &GroupRegistry,
   network: &Libp2pNetworkFactory,
   topology: &ShardTopology,
-  local_node_id: &NodeId,
   all_nodes: &BTreeMap<NodeId, openraft::BasicNode>,
   alive: &BTreeSet<NodeId>,
+  pressure: &BTreeMap<NodeId, super::pressure::NodePressure>,
+  opt: &Opt,
 ) -> Option<(GroupId, Vec<NodeId>)> {
-  if !topology.migrations.is_empty() {
-    return None;
-  }
   if all_nodes.len() < 2 {
     return None;
   }
 
   let mut alive_nodes = BTreeMap::new();
   for (group_id, target_nodes) in balance_candidates(topology, all_nodes) {
+    if !can_schedule_collection(opt, topology, &topology.groups[&group_id].collection)
+      || target_nodes
+        .iter()
+        .any(|node| !accepts_placement(topology, pressure, node, 0))
+    {
+      continue;
+    }
     if topology.groups[&group_id]
       .replicas
       .keys()
@@ -549,7 +742,7 @@ async fn propose_auto_balance(
     let alive = match alive_nodes.get(target) {
       Some(alive) => *alive,
       None => {
-        let alive = is_node_alive(network, target, local_node_id).await;
+        let alive = is_node_alive(network, target, &opt.id).await;
         alive_nodes.insert(target.clone(), alive);
         alive
       }
@@ -821,7 +1014,7 @@ async fn execute_range_migration(
       }
       next.migrations.retain(|m| m.id != migration_id);
       next.pending_cleanup.push(migration_c.clone());
-      next.last_migration_unix_ms = now_unix_ms();
+      next.mark_migration_completed(&migration_c.collection, now_unix_ms());
       next
         .validate(&layout)
         .map_err(|err| format!("post-migration topology invalid: {err}"))?;
@@ -849,7 +1042,7 @@ async fn execute_cleanup(
     },
   )
   .await?;
-  let _: PingResponse = call_group_admin(
+  let response: CompleteMigrationResponse = call_group_admin(
     registry,
     network,
     &migration.source_group,
@@ -859,12 +1052,26 @@ async fn execute_cleanup(
     },
   )
   .await?;
+  let mut recorded = false;
   cas_topology(registry, network, 10, |current| {
     let mut next = current.clone();
+    recorded = next
+      .pending_cleanup
+      .iter()
+      .any(|task| task.id == migration.id);
+    if recorded {
+      next.remember_completed(migration, now_unix_ms());
+    }
     next.pending_cleanup.retain(|task| task.id != migration.id);
     Ok(next)
   })
   .await?;
+  if recorded {
+    record_migration_duration(migration);
+    if let Some(bytes) = response.cleanup_bytes {
+      metrics::counter!("migration_cleanup_bytes").increment(bytes);
+    }
+  }
   Ok(())
 }
 
@@ -926,7 +1133,8 @@ async fn execute_move(
       };
       group.replicas = migration_c.target_replicas.clone();
       next.migrations.retain(|m| m.id != migration_id);
-      next.last_migration_unix_ms = now_unix_ms();
+      next.mark_migration_completed(&migration_c.collection, now_unix_ms());
+      next.remember_completed(&migration_c, now_unix_ms());
       next
         .validate(&layout)
         .map_err(|err| format!("post-move topology invalid: {err}"))?;
@@ -934,7 +1142,38 @@ async fn execute_move(
     Ok(next)
   })
   .await?;
+  record_migration_duration(migration);
   Ok(())
+}
+
+fn record_migration_duration(migration: &MigrationTask) {
+  if migration.created_unix_ms > 0 {
+    metrics::histogram!("migration_duration_seconds")
+      .record(now_unix_ms().saturating_sub(migration.created_unix_ms) as f64 / 1000.0);
+  }
+}
+
+fn can_schedule_collection(opt: &Opt, topology: &ShardTopology, collection: &str) -> bool {
+  !topology.collection_busy(collection)
+    && now_unix_ms().saturating_sub(
+      topology
+        .collection_last_migration_unix_ms
+        .get(collection)
+        .copied()
+        .unwrap_or(0),
+    ) >= opt.shard_migration_cooldown_ms
+}
+
+fn accepts_placement(
+  topology: &ShardTopology,
+  nodes: &BTreeMap<NodeId, super::pressure::NodePressure>,
+  node: &NodeId,
+  reserve: u64,
+) -> bool {
+  match nodes.get(node) {
+    Some(sample) => sample.accepts(&topology.scheduling_policy, reserve),
+    None => super::pressure::NodePressure::default().accepts(&topology.scheduling_policy, reserve),
+  }
 }
 
 #[cfg(test)]

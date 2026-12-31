@@ -157,6 +157,7 @@ pub(crate) struct SwarmState {
   pub(crate) pending_connect: PendingConnectTable,
   pub(crate) pending_kad: PendingKadTable,
   pub(crate) openraft_sync: OpenRaftSyncState,
+  pub(crate) gossip_security: crate::network::gossip_security::GossipSecurity,
   pub(crate) connected_peers: HashSet<PeerId>,
   /// Last RPC message (or connection establishment) per peer. Consulted by
   /// the connection janitor: peers active within its protect window are
@@ -177,6 +178,7 @@ impl Default for SwarmState {
       pending_connect: PendingConnectTable::default(),
       pending_kad: PendingKadTable::default(),
       openraft_sync: OpenRaftSyncState::default(),
+      gossip_security: crate::network::gossip_security::GossipSecurity::default(),
       connected_peers: HashSet::new(),
       last_peer_activity: HashMap::new(),
       dial_backoff_until: HashMap::new(),

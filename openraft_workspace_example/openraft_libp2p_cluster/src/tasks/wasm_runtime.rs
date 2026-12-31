@@ -613,7 +613,7 @@ pub trait TaskHostOps {
 
 impl TaskHostOps for WasmHostState {
   fn log(&mut self, message: &str) {
-    tracing::info!(target: "wasm_guest", task_id = self.task_id.as_deref().unwrap_or(""), "{message}");
+    tracing::info!(target: "wasm_guest", task_id = self.task_id.as_deref().unwrap_or(""), message_bytes = message.len(), "guest diagnostic received");
   }
 
   fn report_progress(&mut self, progress: u32, total: u32) {

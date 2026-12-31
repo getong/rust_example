@@ -8,6 +8,7 @@ use std::{
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use futures::{FutureExt, future::BoxFuture};
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use openraft::BasicNode;
 
@@ -15,6 +16,7 @@ use crate::{
   GroupId, NodeId, Unreachable,
   network::{
     discovery::{DiscoveredNode, DiscoveryStore},
+    logging::redacted,
     peer_guard::{PeerRpcGuard, RpcKind},
     raft_bridge::{P2PNetworkFactory, P2PRaftNetwork},
     rpc::{RaftRpcRequest, RaftRpcResponse},
@@ -71,6 +73,15 @@ pub struct GossipMembership {
 
 pub type GossipMembershipMap = HashMap<GroupId, GossipMembership>;
 
+/// Extra publication rights assigned by local configuration or an
+/// authenticated administrator. Trusted-node registration grants neither.
+/// Task gossip has no accepted topic and cannot inherit these permissions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GossipTopicPermissions {
+  pub chat: bool,
+  pub wasm_inventory: bool,
+}
+
 #[derive(Clone)]
 pub struct Libp2pNetworkFactory {
   client: Libp2pClient,
@@ -85,6 +96,8 @@ pub struct Libp2pNetworkFactory {
   /// liveness check, mutated only on (rare) registrations. `ArcSwap` makes
   /// the reads lock-free; writers copy-on-write via `rcu`.
   node_peers: Arc<ArcSwap<HashMap<NodeId, (PeerId, Multiaddr)>>>,
+  trusted_gossip_peers: Arc<ArcSwap<HashSet<PeerId>>>,
+  gossip_topic_permissions: Arc<ArcSwap<HashMap<PeerId, GossipTopicPermissions>>>,
   /// Same trade-off: read per request / liveness probe, written only on
   /// connection establish/close events.
   connected_peers: Arc<ArcSwap<HashSet<PeerId>>>,
@@ -129,6 +142,8 @@ impl Libp2pNetworkFactory {
       discovered_nodes: Arc::new(ArcSwap::from_pointee(std::collections::BTreeMap::new())),
       shard_peer_since: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
       node_peers: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+      trusted_gossip_peers: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+      gossip_topic_permissions: Arc::new(ArcSwap::from_pointee(HashMap::new())),
       connected_peers: Arc::new(ArcSwap::from_pointee(HashSet::new())),
       pinned_peers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
       peer_last_announce: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -154,6 +169,8 @@ impl Libp2pNetworkFactory {
       discovered_nodes: self.discovered_nodes.clone(),
       shard_peer_since: self.shard_peer_since.clone(),
       node_peers: self.node_peers.clone(),
+      trusted_gossip_peers: self.trusted_gossip_peers.clone(),
+      gossip_topic_permissions: self.gossip_topic_permissions.clone(),
       connected_peers: self.connected_peers.clone(),
       pinned_peers: self.pinned_peers.clone(),
       peer_last_announce: self.peer_last_announce.clone(),
@@ -196,7 +213,7 @@ impl Libp2pNetworkFactory {
       tracing::warn!(
         node_id = %node_id,
         peer = %peer,
-        addr = %maddr,
+        addr = redacted(&maddr),
         "skip self dial in register_node"
       );
       return Ok(());
@@ -205,6 +222,60 @@ impl Libp2pNetworkFactory {
       self.client.dial(maddr).await;
     }
     Ok(())
+  }
+
+  /// Authorize an explicitly configured peer for node discovery gossip.
+  /// Call only for local configuration or an authenticated administrator's
+  /// decision. Discovery, gossip and RPC redirects must use `register_node`.
+  /// Group membership and snapshot authority are checked separately.
+  pub async fn register_trusted_node(&self, node_id: NodeId, addr: &str) -> anyhow::Result<()> {
+    let (peer, _) = parse_p2p_addr(addr)?;
+    anyhow::ensure!(
+      node_id.as_str() == peer.to_string(),
+      "configured node id must match peer id"
+    );
+    self.register_node(node_id, addr).await?;
+    self.trusted_gossip_peers.rcu(|current| {
+      let mut next = HashSet::clone(current);
+      next.insert(peer);
+      next
+    });
+    Ok(())
+  }
+
+  pub(crate) fn is_trusted_gossip_peer(&self, peer: &PeerId) -> bool {
+    self.trusted_gossip_peers.load().contains(peer)
+  }
+
+  /// Set explicit topic rights after establishing the trusted peer identity.
+  /// This must never be called from network self-announcements or discovery.
+  pub fn set_gossip_topic_permissions(
+    &self,
+    peer: PeerId,
+    permissions: GossipTopicPermissions,
+  ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+      self.is_trusted_gossip_peer(&peer),
+      "topic permissions require an explicitly trusted peer"
+    );
+    self.gossip_topic_permissions.rcu(|current| {
+      let mut next = HashMap::clone(current);
+      next.insert(peer, permissions);
+      next
+    });
+    Ok(())
+  }
+
+  pub(crate) fn gossip_topic_permissions(&self, peer: &PeerId) -> GossipTopicPermissions {
+    if !self.is_trusted_gossip_peer(peer) {
+      return GossipTopicPermissions::default();
+    }
+    self
+      .gossip_topic_permissions
+      .load()
+      .get(peer)
+      .copied()
+      .unwrap_or_default()
   }
 
   async fn register_configured_node_addr(
@@ -241,15 +312,15 @@ impl Libp2pNetworkFactory {
       Some((stored_peer, stored_addr)) => tracing::info!(
         node_id = %node_id,
         peer = %peer,
-        addr = %addr,
+        addr = redacted(&addr),
         stored_peer = %stored_peer,
-        stored_addr = %stored_addr,
+        stored_addr = redacted(&stored_addr),
         "registered configured libp2p node address"
       ),
       None => tracing::info!(
         node_id = %node_id,
         peer = %peer,
-        addr = %addr,
+        addr = redacted(&addr),
         "registered configured libp2p node"
       ),
     }
@@ -267,7 +338,7 @@ impl Libp2pNetworkFactory {
       tracing::debug!(
         node_id = %node_id,
         peer = %peer,
-        addr = %addr,
+        addr = redacted(&addr),
         "ignore undialable discovered peer address"
       );
       return false;
@@ -312,7 +383,7 @@ impl Libp2pNetworkFactory {
         tracing::debug!(
           node_id = %node_id,
           peer = %peer,
-          addr = %addr,
+          addr = redacted(&addr),
           "ignoring discovered peer address"
         );
         false
@@ -321,7 +392,7 @@ impl Libp2pNetworkFactory {
         tracing::info!(
           node_id = %node_id,
           peer = %peer,
-          addr = %addr,
+          addr = redacted(&addr),
           "updating unspecified peer address from discovery"
         );
         true
@@ -362,7 +433,7 @@ impl Libp2pNetworkFactory {
         tracing::debug!(
           node_id = %node_id,
           peer = %peer,
-          addr = %addr,
+          addr = redacted(&addr),
           "ignore loopback addr because a non-loopback addr is already known"
         );
         false
@@ -371,7 +442,7 @@ impl Libp2pNetworkFactory {
         tracing::info!(
           node_id = %node_id,
           peer = %peer,
-          addr = %addr,
+          addr = redacted(&addr),
           "registered libp2p node"
         );
         true
@@ -418,7 +489,7 @@ impl Libp2pNetworkFactory {
       Outcome::Ignore => {
         tracing::debug!(
           peer = %peer,
-          addr = %candidate,
+          addr = redacted(&candidate),
           "ignoring discovered peer address"
         );
         false
@@ -426,7 +497,7 @@ impl Libp2pNetworkFactory {
       Outcome::Updated => {
         tracing::info!(
           peer = %peer,
-          addr = %candidate,
+          addr = redacted(&candidate),
           "updating unspecified peer address from mdns"
         );
         true
@@ -738,6 +809,16 @@ impl Libp2pNetworkFactory {
     let Some((peer, _)) = removed.into_inner() else {
       return false;
     };
+    self.trusted_gossip_peers.rcu(|current| {
+      let mut next = HashSet::clone(current);
+      next.remove(&peer);
+      next
+    });
+    self.gossip_topic_permissions.rcu(|current| {
+      let mut next = HashMap::clone(current);
+      next.remove(&peer);
+      next
+    });
     self.pinned_peers.write().await.remove(&peer);
     self.peer_last_announce.write().await.remove(&peer);
     self.shard_peer_since.write().await.remove(node_id);
@@ -754,7 +835,10 @@ impl Libp2pNetworkFactory {
         .context("forget peer discovery task")
         .and_then(|result| result)
       {
-        tracing::warn!(%err, "failed to remove persistent discovered peer");
+        tracing::warn!(
+          error = redacted(&err),
+          "failed to remove persistent discovered peer"
+        );
       }
     }
     true
@@ -809,6 +893,33 @@ impl Libp2pNetworkFactory {
     self.request_ref(&node_id, req).await
   }
 
+  pub(crate) fn request_authenticated_peer(
+    &self,
+    source: PeerId,
+    request: RaftRpcRequest,
+  ) -> BoxFuture<'_, Result<RaftRpcResponse, Unreachable>> {
+    async move {
+      let (peer, addr) = self.peer_addr_for(&NodeId::from(source)).await?;
+      if peer != source || source == self.local_peer_id {
+        return Err(Unreachable::new(&ClusterError::Network(
+          "gossip publisher route identity mismatch".into(),
+        )));
+      }
+      self
+        .guarded(
+          RpcKind::Raft,
+          source,
+          async move {
+            self.client.connect(source, addr).await?;
+            self.client.request(source, request).await
+          }
+          .boxed(),
+        )
+        .await
+    }
+    .boxed()
+  }
+
   async fn request_ref(
     &self,
     node_id: &NodeId,
@@ -833,8 +944,8 @@ impl Libp2pNetworkFactory {
           tracing::warn!(
             node_id = %node_id,
             peer = %peer,
-            addr = %addr,
-            error = %err,
+            addr = redacted(&addr),
+            error = redacted(&err),
             "connect with configured address failed, trying any known address"
           );
           self.client.connect_any(peer).await?;
@@ -888,8 +999,8 @@ impl Libp2pNetworkFactory {
           tracing::warn!(
             node_id = %node_id,
             peer = %peer,
-            addr = %addr,
-            error = %err,
+            addr = redacted(&addr),
+            error = redacted(&err),
             "connect with configured address failed, trying any known address for sqlite sync"
           );
           self.sqlite_sync_client.connect_any(peer).await?;
@@ -919,8 +1030,8 @@ impl Libp2pNetworkFactory {
           tracing::warn!(
             node_id = %node_id,
             peer = %peer,
-            addr = %addr,
-            error = %err,
+            addr = redacted(&addr),
+            error = redacted(&err),
             "connect with configured address failed, trying any known address for task rpc"
           );
           self.task_rpc_client.connect_any(peer).await?;
@@ -950,8 +1061,8 @@ impl Libp2pNetworkFactory {
           tracing::warn!(
             node_id = %node_id,
             peer = %peer,
-            addr = %addr,
-            error = %err,
+            addr = redacted(&addr),
+            error = redacted(&err),
             "connect with configured address failed, trying any known address for wasm sync"
           );
           self.wasm_sync_client.connect_any(peer).await?;
@@ -981,8 +1092,8 @@ impl Libp2pNetworkFactory {
           tracing::warn!(
             node_id = %node_id,
             peer = %peer,
-            addr = %addr,
-            error = %err,
+            addr = redacted(&addr),
+            error = redacted(&err),
             "connect with configured address failed, trying any known address for kv"
           );
           self.kv_client.connect_any(peer).await?;
@@ -1183,6 +1294,114 @@ mod tests {
       wasm_sync_client,
       local_peer,
     )
+  }
+
+  #[tokio::test]
+  async fn network_learned_identities_cannot_authorize_themselves() {
+    let network = test_network(peer_id());
+    let peer = peer_id();
+    let node_id = NodeId::from(peer);
+    let address = format!("/ip4/127.0.0.1/tcp/4101/p2p/{peer}");
+    network
+      .register_node(node_id.clone(), &address)
+      .await
+      .unwrap();
+    network
+      .register_discovered_peer(peer, "/ip4/127.0.0.1/tcp/4101".parse().unwrap())
+      .await;
+    network
+      .register_node_announcement(crate::proto::raft_kv::NodeAnnouncement {
+        node_id: peer.to_string(),
+        addr: address.clone(),
+        ..Default::default()
+      })
+      .await
+      .unwrap();
+    network.apply_gossip_membership(
+      "tasks".into(),
+      GossipMembership {
+        voters: HashSet::from([node_id.clone()]),
+        leader_id: node_id.clone(),
+        log_index: 100,
+      },
+    );
+    assert!(!network.is_trusted_gossip_peer(&peer));
+    assert!(!crate::network::gossip_security::cluster_peer(
+      &network,
+      &crate::GroupRegistry::new(),
+      &peer
+    ));
+    assert!(
+      network
+        .set_gossip_topic_permissions(
+          peer,
+          GossipTopicPermissions {
+            chat: true,
+            wasm_inventory: true
+          }
+        )
+        .is_err()
+    );
+    assert!(
+      network
+        .register_trusted_node(NodeId::from(peer_id()), &address)
+        .await
+        .is_err()
+    );
+    network
+      .register_trusted_node(node_id.clone(), &address)
+      .await
+      .unwrap();
+    assert!(
+      network
+        .with_group("tasks".into())
+        .is_trusted_gossip_peer(&peer)
+    );
+    assert!(!network.gossip_topic_permissions(&peer).chat);
+    assert!(!network.gossip_topic_permissions(&peer).wasm_inventory);
+    network
+      .set_gossip_topic_permissions(
+        peer,
+        GossipTopicPermissions {
+          chat: true,
+          wasm_inventory: false,
+        },
+      )
+      .unwrap();
+    assert!(network.gossip_topic_permissions(&peer).chat);
+    assert!(!network.gossip_topic_permissions(&peer).wasm_inventory);
+    assert!(network.remove_known_node(&node_id).await);
+    assert!(!network.is_trusted_gossip_peer(&peer));
+    assert!(!network.gossip_topic_permissions(&peer).chat);
+  }
+
+  #[tokio::test]
+  async fn publisher_probe_cannot_follow_an_address_book_identity_redirect() {
+    let network = test_network(peer_id());
+    let source = peer_id();
+    let redirected_peer = peer_id();
+    network
+      .register_node(
+        NodeId::from(source),
+        &format!("/ip4/127.0.0.1/tcp/4101/p2p/{redirected_peer}"),
+      )
+      .await
+      .unwrap();
+    let result = network
+      .request_authenticated_peer(
+        source,
+        RaftRpcRequest {
+          group_id: "tasks".into(),
+          op: crate::network::rpc::RaftRpcOp::GetMetrics,
+        },
+      )
+      .await;
+    assert!(
+      result
+        .unwrap_err()
+        .to_string()
+        .contains("identity mismatch")
+    );
   }
 
   #[tokio::test(start_paused = true)]

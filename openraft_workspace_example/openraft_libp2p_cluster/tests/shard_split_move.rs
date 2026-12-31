@@ -16,6 +16,7 @@ struct Node {
   port: u16,
   http_port: u16,
   directory: PathBuf,
+  trusted_peer_args: Vec<String>,
   child: Option<Child>,
 }
 
@@ -35,6 +36,7 @@ impl Node {
         &format!("/ip4/127.0.0.1/tcp/{}", self.port),
         "--http",
         &format!("127.0.0.1:{}", self.http_port),
+        "--http-insecure-development",
         "--disable-sqlite-cache",
         "--no-tokio-console",
       ])
@@ -44,6 +46,7 @@ impl Node {
       .arg(self.directory.join("key"))
       .arg("--shard-layout")
       .arg(layout)
+      .args(&self.trusted_peer_args)
       .args(extra_args)
       .env("RUST_LOG", "error,openraft_libp2p_cluster::sharding=info")
       .stdout(Stdio::from(log.try_clone().unwrap()))
@@ -142,9 +145,23 @@ async fn spawn_cluster(
       port: listen.local_addr().unwrap().port(),
       http_port: http.local_addr().unwrap().port(),
       directory: node_directory,
+      trusted_peer_args: Vec::new(),
       child: None,
     });
     reservations.push((listen, http));
+  }
+  let peers: Vec<_> = nodes
+    .iter()
+    .map(|node| (node.id.clone(), node.multiaddr()))
+    .collect();
+  for node in &mut nodes {
+    for (peer_id, address) in &peers {
+      if peer_id != &node.id {
+        node
+          .trusted_peer_args
+          .extend(["--node".to_string(), format!("{peer_id}={address}")]);
+      }
+    }
   }
   let layout = ShardLayout {
     groups: layout_spec
@@ -193,16 +210,24 @@ fn client() -> reqwest::Client {
     .unwrap()
 }
 
+fn migration_post(client: &reqwest::Client, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+  let timestamp = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .unwrap()
+    .as_secs();
+  client
+    .post(url)
+    .header("Idempotency-Key", uuid::Uuid::now_v7().to_string())
+    .header("X-Operation-Timestamp", timestamp.to_string())
+}
+
 async fn post_until_ok(client: &reqwest::Client, url: &str, body: &Value) -> Value {
   let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+  let request = migration_post(client, url)
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(body).unwrap());
   loop {
-    let last_detail = match client
-      .post(url)
-      .header(reqwest::header::CONTENT_TYPE, "application/json")
-      .body(sonic_rs::to_vec(body).unwrap())
-      .send()
-      .await
-    {
+    let last_detail = match request.try_clone().unwrap().send().await {
       Ok(resp) => {
         let status = resp.status();
         match resp.text().await {
@@ -581,8 +606,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
     json!({"group_id":"users","key":"\u{0}bad","wait":false}),
     json!({"group_id":"nonexistent","key":"m","wait":false}),
   ] {
-    let status = http
-      .post(nodes[1].url("/shards/split"))
+    let status = migration_post(&http, nodes[1].url("/shards/split"))
       .header(reqwest::header::CONTENT_TYPE, "application/json")
       .body(sonic_rs::to_vec(&body).unwrap())
       .send()
@@ -594,8 +618,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
       "expected 4xx for {body}, got {status}"
     );
   }
-  let move_tasks_status = http
-    .post(nodes[1].url("/shards/move"))
+  let move_tasks_status = migration_post(&http, nodes[1].url("/shards/move"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({"group_id":"tasks","target_nodes":ids(&nodes[1..4]),"wait":false}))
@@ -607,8 +630,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
     .status();
   assert!(move_tasks_status.is_client_error());
 
-  let no_op_move_status = http
-    .post(nodes[1].url("/shards/move"))
+  let no_op_move_status = migration_post(&http, nodes[1].url("/shards/move"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({"group_id":"users","target_nodes":ids(&nodes[0..3]),"wait":false}))
@@ -621,8 +643,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   assert_eq!(no_op_move_status, reqwest::StatusCode::CONFLICT);
 
   // First split: users [None, k30) stays on 0..3; right half [k30, None) goes to 3..6.
-  let split_resp = http
-    .post(nodes[4].url("/shards/split"))
+  let split_resp = migration_post(&http, nodes[4].url("/shards/split"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({
@@ -714,8 +735,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   assert_eq!(list3, expected);
 
   // Second split of the right sub-group: [k60, None) -> new group on [0, 1, 5].
-  let subsplit_resp = http
-    .post(nodes[2].url("/shards/split"))
+  let subsplit_resp = migration_post(&http, nodes[2].url("/shards/split"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({
@@ -751,8 +771,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   assert_eq!(cli_list_prefix(&nodes[0], "users", "k3").await.len(), 11); // k30..=k39 plus k30a
 
   // Move right_id (currently 3,4,5) to [0,4,5], dropping node 3.
-  let move1 = http
-    .post(nodes[1].url("/shards/move"))
+  let move1 = migration_post(&http, nodes[1].url("/shards/move"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({
@@ -794,8 +813,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
 
   // Move right2_id from [0,1,5] to [1,2,4], exercising add of non-member node 2 and removal of node
   // 0.
-  let move2 = http
-    .post(nodes[3].url("/shards/move"))
+  let move2 = migration_post(&http, nodes[3].url("/shards/move"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({
@@ -1323,8 +1341,7 @@ async fn online_split_preserves_concurrent_updates_deletes_and_empty_key() {
     format!("concurrent-{}", iteration - 1)
   });
   started_rx.await.unwrap();
-  let response = http
-    .post(cluster[5].url("/shards/split"))
+  let response = migration_post(&http, cluster[5].url("/shards/split"))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(
       sonic_rs::to_vec(&json!({
@@ -1530,8 +1547,7 @@ async fn auto_split_converges_and_preserves_data() {
 }
 
 async fn merge_and_wait(http: &reqwest::Client, node: &Node, source: &str, target: &str) -> Value {
-  let response = http
-    .post(node.url("/shards/merge"))
+  let response = migration_post(http, node.url("/shards/merge"))
     .header(reqwest::header::CONTENT_TYPE, "application/json").body(sonic_rs::to_vec(&json!({"source_group":source, "target_group":target, "wait":true, "wait_timeout_ms":60000}),).unwrap())
     .send()
     .await
@@ -1601,8 +1617,7 @@ async fn merge_shrinks_groups_preserves_live_crud_and_survives_restart() {
     ("users", right.as_str()),
     ("users", "users"),
   ] {
-    let response = http
-      .post(cluster[4].url("/shards/merge"))
+    let response = migration_post(&http, cluster[4].url("/shards/merge"))
       .header(reqwest::header::CONTENT_TYPE, "application/json")
       .body(sonic_rs::to_vec(&json!({"source_group":source,"target_group":target})).unwrap())
       .send()
@@ -1828,10 +1843,18 @@ async fn unavailable_groups_time_out_without_reporting_missing_data() {
   );
   assert!(started.elapsed() < Duration::from_secs(2));
   for index in [0, 3] {
+    let current: Value = http
+      .get(cluster[index].url("/config"))
+      .send()
+      .await
+      .unwrap()
+      .sonic_json()
+      .await
+      .unwrap();
     post_until_ok(
       &http,
       &cluster[index].url("/config"),
-      &json!({"kv_request_timeout_ms":750}),
+      &json!({"expected_version":current["config"]["version"], "kv_request_timeout_ms":750}),
     )
     .await;
   }
@@ -1884,6 +1907,318 @@ async fn unavailable_groups_time_out_without_reporting_missing_data() {
     read_kv(&http, &cluster[0], "users", "durable").await["value"],
     "kept"
   );
+}
+
+async fn set_parallel_policy(http: &reqwest::Client, nodes: &[Node], min_disk_free_bytes: u64) {
+  let topology = wait_topology(http, nodes, "topology before policy update", 30, |_| true).await;
+  let response = http.post(nodes[0].url("/shards/policy"))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(&json!({
+      "expected_version":topology["version"],
+      "migration_policy":{"mode":"conflict_domains", "max_concurrent":2, "isolate_target_replicas":false},
+      "scheduling_policy":{"min_disk_free_bytes":min_disk_free_bytes},
+    })).unwrap())
+    .send().await.unwrap();
+  let status = response.status();
+  let body: Value = response.sonic_json().await.unwrap();
+  assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+  assert_eq!(body["applied"], true, "{body}");
+}
+
+async fn assert_migration_rejected(
+  http: &reqwest::Client,
+  node: &Node,
+  path: &str,
+  body: &Value,
+  reason: &str,
+) {
+  let response = migration_post(http, node.url(path))
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(body).unwrap())
+    .send()
+    .await
+    .unwrap();
+  let status = response.status();
+  let body: Value = response.sonic_json().await.unwrap();
+  assert!(
+    status.is_client_error(),
+    "expected rejection, got {status}: {body}"
+  );
+  assert!(
+    body["error"]
+      .as_str()
+      .is_some_and(|error| error.contains(reason)),
+    "{body}"
+  );
+}
+
+#[tokio::test]
+#[ignore = "starts six real nodes and stops migration peers to observe concurrent tasks"]
+async fn different_collections_migrate_concurrently_and_manual_targets_enforce_disk_limits() {
+  let extra = vec![
+    "--disable-shard-auto-balance".into(),
+    "--shard-split-keys".into(),
+    "0".into(),
+    "--shard-split-bytes".into(),
+    "0".into(),
+  ];
+  let (mut cluster, layout_path, _) = spawn_cluster(
+    &[
+      ("tasks", &[0, 1, 2]),
+      ("users", &[0, 1, 2]),
+      ("orders", &[3, 4, 5]),
+    ],
+    &extra,
+  )
+  .await;
+  let http = client();
+  for collection in ["users", "orders"] {
+    for (key, value) in [("a", "left-durable"), ("z", "right-durable")] {
+      write_kv(&http, &cluster[0], collection, key, value).await;
+    }
+  }
+  let original_users = ids(&cluster[.. 3]);
+  let original_orders = ids(&cluster[3 ..]);
+  let split = post_until_ok(
+    &http,
+    &cluster[0].url("/shards/split"),
+    &json!({
+      "group_id":"users", "key":"m", "target_replicas":original_users,
+      "wait":true, "wait_timeout_ms":60000,
+    }),
+  )
+  .await;
+  assert_eq!(split["completed"], true, "{split}");
+  let users_right = split["target_group"].as_str().unwrap().to_string();
+  wait_topology(
+    &http,
+    &cluster,
+    "initial split cleanup completed",
+    30,
+    |topology| {
+      topology["migrations"]
+        .as_array()
+        .is_some_and(|tasks| tasks.is_empty())
+        && topology["pending_cleanup"]
+          .as_array()
+          .is_some_and(|tasks| tasks.is_empty())
+    },
+  )
+  .await;
+
+  set_parallel_policy(&http, &cluster, u64::MAX).await;
+  assert_migration_rejected(
+    &http,
+    &cluster[0],
+    "/shards/move",
+    &json!({
+      "group_id":"users", "target_nodes":original_orders, "wait":false,
+    }),
+    "pressure rejected",
+  )
+  .await;
+  assert_migration_rejected(
+    &http,
+    &cluster[0],
+    "/shards/split",
+    &json!({
+      "group_id":"orders", "key":"m", "target_replicas":original_users, "wait":false,
+    }),
+    "pressure rejected",
+  )
+  .await;
+  let unchanged = wait_topology(
+    &http,
+    &cluster,
+    "disk rejection leaves topology idle",
+    10,
+    |topology| {
+      topology["migrations"]
+        .as_array()
+        .is_some_and(|tasks| tasks.is_empty())
+        && topology["pending_cleanup"]
+          .as_array()
+          .is_some_and(|tasks| tasks.is_empty())
+    },
+  )
+  .await;
+  assert_eq!(unchanged["groups"].as_object().unwrap().len(), 4);
+
+  set_parallel_policy(&http, &cluster, 1).await;
+  for node in &mut cluster[3 ..] {
+    node.stop();
+  }
+  assert_migration_rejected(
+    &http,
+    &cluster[0],
+    "/shards/move",
+    &json!({
+      "group_id":"users", "target_nodes":original_orders, "wait":false,
+    }),
+    "pressure unknown",
+  )
+  .await;
+  assert_migration_rejected(
+    &http,
+    &cluster[0],
+    "/shards/split",
+    &json!({
+      "group_id":"users", "key":"b", "target_replicas":original_orders, "wait":false,
+    }),
+    "pressure unknown",
+  )
+  .await;
+
+  set_parallel_policy(&http, &cluster[.. 3], 0).await;
+  let users_move = post_until_ok(
+    &http,
+    &cluster[0].url("/shards/move"),
+    &json!({
+      "group_id":"users", "target_nodes":original_orders, "wait":false,
+    }),
+  )
+  .await;
+  let users_migration = users_move["migration_id"].as_str().unwrap().to_string();
+  wait_topology(
+    &http,
+    &cluster[.. 3],
+    "first move blocked on stopped targets",
+    10,
+    |topology| {
+      topology["migrations"]
+        .as_array()
+        .is_some_and(|tasks| tasks.len() == 1 && tasks[0]["id"] == users_migration)
+    },
+  )
+  .await;
+  assert_migration_rejected(&http, &cluster[0], "/shards/move", &json!({
+    "group_id":"users", "target_nodes":[cluster[0].id, cluster[1].id, cluster[3].id], "wait":false,
+  }), "migration conflicts with").await;
+  assert_migration_rejected(
+    &http,
+    &cluster[0],
+    "/shards/merge",
+    &json!({
+      "source_group":users_right, "target_group":"users", "wait":false,
+    }),
+    "migration conflicts with",
+  )
+  .await;
+  let orders_move = post_until_ok(
+    &http,
+    &cluster[1].url("/shards/move"),
+    &json!({
+      "group_id":"orders", "target_nodes":original_users, "wait":false,
+    }),
+  )
+  .await;
+  let orders_migration = orders_move["migration_id"].as_str().unwrap().to_string();
+  assert_ne!(users_migration, orders_migration);
+  let concurrent = wait_topology(
+    &http,
+    &cluster[.. 3],
+    "two different collections migrating together",
+    10,
+    |topology| {
+      let tasks: Vec<_> = topology["migrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(topology["pending_cleanup"].as_array().unwrap())
+        .collect();
+      tasks.len() == 2
+        && tasks
+          .iter()
+          .any(|task| task["id"] == users_migration && task["collection"] == "users")
+        && tasks
+          .iter()
+          .any(|task| task["id"] == orders_migration && task["collection"] == "orders")
+    },
+  )
+  .await;
+  assert_eq!(
+    concurrent["migration_policy"]["max_concurrent"].as_u64(),
+    Some(2)
+  );
+  for node in &mut cluster[3 ..] {
+    node.start(&layout_path, &extra);
+  }
+  let users_targets = id_set(
+    &original_orders
+      .iter()
+      .map(ToString::to_string)
+      .collect::<Vec<_>>(),
+  );
+  let orders_targets = id_set(
+    &original_users
+      .iter()
+      .map(ToString::to_string)
+      .collect::<Vec<_>>(),
+  );
+  wait_topology(
+    &http,
+    &cluster,
+    "both moves committed and cleaned",
+    120,
+    |topology| {
+      topology["migrations"]
+        .as_array()
+        .is_some_and(|tasks| tasks.is_empty())
+        && topology["pending_cleanup"]
+          .as_array()
+          .is_some_and(|tasks| tasks.is_empty())
+        && topology["groups"]["users"]["replicas"]
+          .as_object()
+          .is_some_and(|replicas| {
+            replicas
+              .iter()
+              .map(|(node, _)| node.to_string())
+              .collect::<BTreeSet<_>>()
+              == users_targets
+          })
+        && topology["groups"]["orders"]["replicas"]
+          .as_object()
+          .is_some_and(|replicas| {
+            replicas
+              .iter()
+              .map(|(node, _)| node.to_string())
+              .collect::<BTreeSet<_>>()
+              == orders_targets
+          })
+    },
+  )
+  .await;
+  set_parallel_policy(&http, &cluster, 1).await;
+  let orders_split = post_until_ok(
+    &http,
+    &cluster[0].url("/shards/split"),
+    &json!({
+      "group_id":"orders", "key":"m", "target_replicas":original_orders,
+      "wait":true, "wait_timeout_ms":60000,
+    }),
+  )
+  .await;
+  assert_eq!(orders_split["completed"], true, "{orders_split}");
+  for collection in ["users", "orders"] {
+    for (key, value) in [("a", "left-durable"), ("z", "right-durable")] {
+      for gateway in [0, 4] {
+        assert_eq!(
+          read_kv(&http, &cluster[gateway], collection, key).await["value"],
+          value
+        );
+      }
+    }
+    write_kv(&http, &cluster[0], collection, "a-new", "left-after-move").await;
+    write_kv(&http, &cluster[4], collection, "z-new", "right-after-move").await;
+    assert_eq!(
+      read_kv(&http, &cluster[4], collection, "a-new").await["value"],
+      "left-after-move"
+    );
+    assert_eq!(
+      read_kv(&http, &cluster[0], collection, "z-new").await["value"],
+      "right-after-move"
+    );
+  }
 }
 
 fn now_unix_ms() -> u64 {

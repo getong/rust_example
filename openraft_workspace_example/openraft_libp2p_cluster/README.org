@@ -2,6 +2,11 @@
 
 分片架构与源码流程说明见 [[file:OPENRAFT_SHARDING.org][当前项目的 OpenRaft 数据分片实现]]。
 
+安全入口、角色凭据、HTTPS、配置 CAS、迁移幂等与资源封存的操作方法见
+[[file:SECURITY_OPERATIONS.org][安全与运维操作约定]]。HTTP 默认绑定 =127.0.0.1:3000=，
+启动时必须提供 =--http-auth-file=；本机演示可显式使用
+=--http-insecure-development=。旧脚本的 HTTP 请求需要同步补充认证信息。
+
 JSON 编解码、动态值和 =json!= 宏统一使用 =sonic-rs=，保留 Serde 派生支持。
 HTTP 客户端显式编码请求体并设置 =application/json=，通过共享的
 =JsonResponseExt::sonic_json= 解码响应；本包不启用 reqwest 的 =json= feature。
@@ -873,6 +878,9 @@ bash ./script/k8s-run-clusters.sh
 # 已构建镜像时；也支持 NS、IMAGE、TAG、STATE_DIR、TIMEOUT、METADATA_CLUSTER
 SKIP_BUILD=1 bash ./script/k8s-run-clusters.sh
 LOAD_MODE=kind KIND_CLUSTER=dev bash ./script/k8s-run-clusters.sh
+# 分别设置中心、业务滚动更新时间；CONTROL_TIMEOUT 是配置/分片协调各阶段的秒数
+META_TIMEOUT=20m DATA_TIMEOUT=30m CONTROL_TIMEOUT=1200 \
+  SKIP_BUILD=1 bash ./script/k8s-run-clusters.sh
 # 远程集群先推送镜像；本机仍需 Docker 运行身份生成工具
 LOAD_MODE=none IMAGE=myrepo/olpc TAG=v1 bash ./script/k8s-run-clusters.sh
 
@@ -886,16 +894,34 @@ python3 ./script/k8s-check-clusters.py
 kubectl -n olpc-clusters port-forward svc/olpc-api 3000:3000
 #+end_src
 
+部署脚本默认每个 StatefulSet 等待 =TIMEOUT=600s=，可用 =META_TIMEOUT=、
+=DATA_TIMEOUT= 分别覆盖；=CONTROL_TIMEOUT= 默认 600 秒。
+普通 kubectl 请求默认 =REQUEST_TIMEOUT=30s=，滚动更新请求使用对应的阶段时限。
+任一阶段失败后停止后续部署并保留原始退出码；已创建命名空间时，自动收集 StatefulSet、
+Pod、PVC、事件，以及最多 3 个 Pod 的当前/上次容器日志，优先选择未就绪的 Pod。
+诊断保存在 =$STATE_DIR/diagnostics/<时间戳>-<进程号>/=，单次诊断请求默认
+=DIAGNOSTIC_REQUEST_TIMEOUT=5s=；诊断失败不覆盖部署错误。
+脚本不自动删除 Pod、PVC 或身份 Secret。首次部署自动生成独立的 HTTP CA、服务证书和
+管理凭证，保存在 =olpc-http-security= Secret；重复执行恢复并复用该 Secret。
+节点启用原生 HTTPS 和 Bearer 鉴权；探针使用无需鉴权的 =HTTPS /health=。
+服务证书及凭证有效期为一年，CA 有效期为十年；过期或损坏时拒绝部署，需恢复或更新
+Secret 并滚动更新节点。CA 私钥仅保存在本机 =$STATE_DIR/http-security/=，不会挂载到 Pod。
+
 检查脚本等待中心三副本、元数据注册、各物理分片三副本和本地分片隔离就绪，
 检查各集合的配置边界，再从全部 9 个业务节点读取测试数据，包括默认边界两侧的 key。
-脚本自动启动仅监听回环地址的 =kubectl proxy=，
-退出时关闭代理。=--namespace= 和 =--cluster= 与部署参数保持一致。
-HTTP API 保持集群内部访问，通过上述 port-forward 后可执行：
+部署与检查脚本通过仅监听回环地址的 =kubectl port-forward= 直接连接节点，
+校验服务证书并发送管理凭证，退出时关闭转发；检查脚本自动读取同一命名空间的 HTTP Secret。
+升级旧版本时，仅准备布局的只读请求允许访问旧的无鉴权 HTTP 节点，不发送 Bearer 凭证，
+后续配置和协调阶段全部使用 HTTPS。=--namespace= 和 =--cluster= 与部署参数保持一致。
+HTTPS API 保持集群内部访问，通过上述 port-forward 后可执行：
 
 #+begin_src shell
-curl -X POST http://127.0.0.1:3000/write -H 'content-type: application/json' \
+HTTP_SECURITY_DIR="${STATE_DIR:-/tmp/olpc-k8s-clusters/${NS:-olpc-clusters}}/http-security"
+curl --cacert "$HTTP_SECURITY_DIR/ca.crt" --header "@$HTTP_SECURITY_DIR/client.headers" \
+  -X POST https://127.0.0.1:3000/write -H 'content-type: application/json' \
   -d '{"group_id":"users","key":"k8s-persistence","value":"survives-restart"}'
-curl -X POST http://127.0.0.1:3000/read -H 'content-type: application/json' \
+curl --cacert "$HTTP_SECURITY_DIR/ca.crt" --header "@$HTTP_SECURITY_DIR/client.headers" \
+  -X POST https://127.0.0.1:3000/read -H 'content-type: application/json' \
   -d '{"group_id":"users","key":"k8s-persistence"}'
 
 # 在另一个终端执行；随后重开 port-forward 并再次读取同一 key
@@ -905,7 +931,9 @@ kubectl -n olpc-clusters rollout status statefulset/olpc-meta --timeout=600s
 kubectl -n olpc-clusters rollout status statefulset/olpc-data --timeout=600s
 python3 ./script/k8s-check-clusters.py --read-only --key k8s-persistence --value survives-restart
 
-open http://127.0.0.1:3000/graph
+curl --cacert "$HTTP_SECURITY_DIR/ca.crt" --header "@$HTTP_SECURITY_DIR/client.headers" \
+  https://127.0.0.1:3000/graph -o /tmp/olpc-graph.html
+open /tmp/olpc-graph.html
 kubectl -n olpc-clusters logs olpc-meta-0
 kubectl -n olpc-clusters logs olpc-data-0
 #+end_src

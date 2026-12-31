@@ -30,6 +30,13 @@ pub const OPENRAFT_SYNC_TOPIC: &str = "openraft/snapshot-sync/1";
 /// whoever holds them.
 pub const OPENRAFT_SYNC_AVAILABLE_TOPIC: &str = "openraft/snapshot-available/1";
 
+/// Snapshot gossip keeps the existing wire format. Publications must use the
+/// existing UUIDv7 identifier, bound to `snapshot_id`, and expire after ten
+/// minutes with at most thirty seconds of future clock skew. Non-UUIDv7 and
+/// stale legacy publications are rejected. Receivers retain at most 32
+/// publications, with 64 MiB per snapshot and 128 MiB of reserved total data.
+const SNAPSHOT_MAX_AGE_MS: i64 = 600_000;
+
 const PART_SIZE: usize = 8 * 1024;
 const MAX_PARTS_PER_MESSAGE: usize = 4;
 /// Partial group ids are UUID v7 values (16 bytes).
@@ -38,6 +45,9 @@ const MAX_PARTS: usize = u16::MAX as usize;
 const METADATA_MAGIC: &[u8; 4] = b"ORS1";
 const SNAPSHOT_BUILD_TIMEOUT: Duration = Duration::from_secs(20);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_TRACKED_PUBLICATIONS: usize = 32;
+const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BUFFERED_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct OpenRaftSnapshotMetadata {
@@ -66,6 +76,21 @@ pub struct OpenRaftSnapshotPartial {
 }
 
 impl OpenRaftSnapshotPartial {
+  pub(crate) fn authorized_metadata(
+    publication: &[u8],
+    metadata: &[u8],
+    registry: &crate::GroupRegistry,
+    source: &PeerId,
+  ) -> bool {
+    Self::parse_metadata(metadata).is_ok_and(|metadata| {
+      valid_publication(
+        publication,
+        &metadata,
+        crate::network::gossip_security::unix_ms(),
+      ) && crate::network::gossip_security::group_member(registry, &metadata.group_id, source)
+    })
+  }
+
   pub(crate) fn should_receive(metadata: &[u8], registry: &crate::GroupRegistry) -> bool {
     if registry.layout().is_none() {
       return true;
@@ -126,6 +151,10 @@ impl OpenRaftSnapshotPartial {
 
   fn from_payload(payload: OpenRaftSnapshotPayload) -> anyhow::Result<Option<Self>> {
     let bytes = sonic_rs::to_vec(&payload)?;
+    anyhow::ensure!(
+      bytes.len() as u64 <= MAX_SNAPSHOT_BYTES,
+      "snapshot exceeds gossip size limit"
+    );
     let total_parts = bytes.len().div_ceil(PART_SIZE).max(1);
     if total_parts > MAX_PARTS {
       anyhow::bail!("snapshot needs {total_parts} parts; max supported is {MAX_PARTS}");
@@ -180,6 +209,12 @@ impl OpenRaftSnapshotPartial {
       metadata[12],
       metadata[13],
     ]);
+    if snapshot_size == 0
+      || snapshot_size > MAX_SNAPSHOT_BYTES
+      || snapshot_size.div_ceil(PART_SIZE as u64) != u64::from(total_parts)
+    {
+      return Err(PartialError::InvalidFormat);
+    }
     let group_id_len = u16::from_be_bytes([metadata[14], metadata[15]]) as usize;
     let group_id = std::str::from_utf8(&metadata[16 .. 16 + group_id_len])
       .map_err(|_| PartialError::InvalidFormat)?
@@ -244,6 +279,13 @@ impl OpenRaftSnapshotPartial {
       if index >= self.parts.len() || offset + len > trailer_start {
         return Err(PartialError::OutOfRange);
       }
+      let expected_len = (self
+        .snapshot_size
+        .saturating_sub((index * PART_SIZE) as u64))
+      .min(PART_SIZE as u64) as usize;
+      if len != expected_len {
+        return Err(PartialError::InvalidFormat);
+      }
 
       if self.parts[index].is_none() {
         self.parts[index] = Some(body[offset .. offset + len].to_vec());
@@ -285,11 +327,19 @@ impl OpenRaftSnapshotPartial {
   pub async fn install(
     &self,
     registry: &crate::GroupRegistry,
+    source: PeerId,
   ) -> anyhow::Result<Option<RaftRpcResponse>> {
     let payload = self.to_payload()?;
     let Some(group) = registry.get(&payload.group_id) else {
       anyhow::bail!("unknown group_id={}", payload.group_id);
     };
+
+    let _membership_guard = group.membership_fence.lock().await;
+    anyhow::ensure!(
+      publication_fresh(&self.group_id, crate::network::gossip_security::unix_ms())
+        && crate::network::gossip_security::group_member(registry, &payload.group_id, &source),
+      "snapshot publisher no longer authorized"
+    );
 
     let metrics = group.raft.metrics().borrow_watched().clone();
     if metrics.state.is_leader() {
@@ -338,7 +388,12 @@ impl OpenRaftSnapshotPartial {
         bytes.len()
       );
     }
-    sonic_rs::from_slice(&bytes).map_err(Into::into)
+    let payload: OpenRaftSnapshotPayload = sonic_rs::from_slice(&bytes)?;
+    anyhow::ensure!(
+      payload.group_id == self.raft_group_id,
+      "snapshot payload group does not match authorized metadata"
+    );
+    Ok(payload)
   }
 
   /// Announcement advertising this partial on
@@ -582,11 +637,42 @@ pub struct OpenRaftSyncState {
 
 impl OpenRaftSyncState {
   pub fn insert_local(&mut self, partial: OpenRaftSnapshotPartial) {
-    self.partials.insert(partial.group_id.clone(), partial);
+    self.prune();
+    if self.has_capacity(&partial.group_id, partial.snapshot_size) {
+      self.partials.insert(partial.group_id.clone(), partial);
+    }
   }
 
   pub fn known_partials(&self) -> Vec<OpenRaftSnapshotPartial> {
-    self.partials.values().cloned().collect()
+    let now = crate::network::gossip_security::unix_ms();
+    self
+      .partials
+      .values()
+      .filter(|partial| publication_fresh(&partial.group_id, now))
+      .cloned()
+      .collect()
+  }
+
+  fn prune(&mut self) {
+    let now = crate::network::gossip_security::unix_ms();
+    self
+      .partials
+      .retain(|publication, _| publication_fresh(publication, now));
+    self
+      .installed
+      .retain(|publication| publication_fresh(publication, now));
+  }
+
+  fn has_capacity(&self, publication: &[u8], size: u64) -> bool {
+    self.partials.contains_key(publication)
+      || (self.partials.len() < MAX_TRACKED_PUBLICATIONS
+        && self
+          .partials
+          .values()
+          .map(|partial| partial.snapshot_size)
+          .sum::<u64>()
+          .saturating_add(size)
+          <= MAX_BUFFERED_SNAPSHOT_BYTES)
   }
 
   /// Handle a "snapshot available" announcement: when the referenced
@@ -599,10 +685,19 @@ impl OpenRaftSyncState {
     &mut self,
     announcement: &SnapshotAvailableAnnouncement,
   ) -> Result<Option<OpenRaftSnapshotPartial>, PartialError> {
+    self.prune();
+    let remote_metadata = OpenRaftSnapshotPartial::parse_metadata(&announcement.metadata)?;
+    if !valid_publication(
+      &announcement.group_id,
+      &remote_metadata,
+      crate::network::gossip_security::unix_ms(),
+    ) || !self.has_capacity(&announcement.group_id, remote_metadata.snapshot_size)
+    {
+      return Err(PartialError::InvalidFormat);
+    }
     if self.installed.contains(&announcement.group_id) {
       return Ok(None);
     }
-    let remote_metadata = OpenRaftSnapshotPartial::parse_metadata(&announcement.metadata)?;
     let partial = self
       .partials
       .entry(announcement.group_id.clone())
@@ -624,7 +719,16 @@ impl OpenRaftSyncState {
     metadata: &[u8],
     message: Option<&[u8]>,
   ) -> Result<OpenRaftSyncUpdate, PartialError> {
+    self.prune();
     let remote_metadata = OpenRaftSnapshotPartial::parse_metadata(metadata)?;
+    if !valid_publication(
+      &group_id,
+      &remote_metadata,
+      crate::network::gossip_security::unix_ms(),
+    ) || !self.has_capacity(&group_id, remote_metadata.snapshot_size)
+    {
+      return Err(PartialError::InvalidFormat);
+    }
     let partial = self
       .partials
       .entry(group_id.clone())
@@ -651,6 +755,33 @@ impl OpenRaftSyncState {
       first_complete,
     })
   }
+}
+
+fn publication_fresh(publication: &[u8], now: i64) -> bool {
+  let Ok(publication) = uuid::Uuid::from_slice(publication) else {
+    return false;
+  };
+  if publication.get_version_num() != 7 {
+    return false;
+  }
+  let Some(timestamp) = publication.get_timestamp() else {
+    return false;
+  };
+  let (seconds, nanos) = timestamp.to_unix();
+  let timestamp = seconds
+    .saturating_mul(1000)
+    .saturating_add(u64::from(nanos) / 1_000_000);
+  let Ok(timestamp) = i64::try_from(timestamp) else {
+    return false;
+  };
+  timestamp >= now.saturating_sub(SNAPSHOT_MAX_AGE_MS)
+    && timestamp <= now.saturating_add(crate::network::gossip_security::MAX_FUTURE_MS)
+}
+
+fn valid_publication(publication: &[u8], metadata: &OpenRaftSnapshotMetadata, now: i64) -> bool {
+  publication_fresh(publication, now)
+    && uuid::Uuid::parse_str(&metadata.snapshot_id)
+      .is_ok_and(|snapshot_id| snapshot_id.as_bytes().as_slice() == publication)
 }
 
 pub struct OpenRaftSyncUpdate {
@@ -725,6 +856,139 @@ pub fn available_topic_hash() -> TopicHash {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn test_partial() -> OpenRaftSnapshotPartial {
+    let publication = uuid::Uuid::now_v7();
+    OpenRaftSnapshotPartial {
+      group_id: publication.as_bytes().to_vec(),
+      raft_group_id: "tasks".into(),
+      snapshot_id: publication.to_string(),
+      snapshot_size: 3,
+      parts: vec![Some(vec![1, 2, 3])],
+    }
+  }
+
+  fn timestamped_partial(timestamp: i64) -> OpenRaftSnapshotPartial {
+    let mut partial = test_partial();
+    let mut publication = *uuid::Uuid::now_v7().as_bytes();
+    publication[.. 6].copy_from_slice(&(timestamp as u64).to_be_bytes()[2 ..]);
+    let publication = uuid::Uuid::from_bytes(publication);
+    partial.group_id = publication.as_bytes().to_vec();
+    partial.snapshot_id = publication.to_string();
+    partial
+  }
+
+  #[test]
+  fn snapshot_replay_does_not_complete_or_install_twice() {
+    let partial = test_partial();
+    let metadata = partial.metadata_bytes();
+    let body = partial.encode_parts_for(None).unwrap().unwrap();
+    let mut state = OpenRaftSyncState::default();
+    assert!(
+      state
+        .handle_available_announcement(&partial.available_announcement())
+        .unwrap()
+        .is_some()
+    );
+    let first = state
+      .handle_partial(partial.group_id.clone(), &metadata, Some(&body))
+      .unwrap();
+    assert!(first.first_complete);
+    let replay = state
+      .handle_partial(partial.group_id.clone(), &metadata, Some(&body))
+      .unwrap();
+    assert!(!replay.first_complete);
+    assert!(!replay.should_republish);
+    assert!(
+      state
+        .handle_available_announcement(&partial.available_announcement())
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(state.installed.len(), 1);
+  }
+
+  #[test]
+  fn expired_future_unbound_and_nonmember_snapshots_never_allocate() {
+    let now = crate::network::gossip_security::unix_ms();
+    let mut state = OpenRaftSyncState::default();
+    for timestamp in [now - SNAPSHOT_MAX_AGE_MS - 1000, now + 60_000] {
+      let partial = timestamped_partial(timestamp);
+      assert!(
+        state
+          .handle_available_announcement(&partial.available_announcement())
+          .is_err()
+      );
+      assert!(
+        state
+          .handle_partial(partial.group_id.clone(), &partial.metadata_bytes(), None)
+          .is_err()
+      );
+    }
+    let mut partial = test_partial();
+    partial.snapshot_id = uuid::Uuid::now_v7().to_string();
+    assert!(
+      state
+        .handle_available_announcement(&partial.available_announcement())
+        .is_err()
+    );
+    let partial = test_partial();
+    assert!(!OpenRaftSnapshotPartial::authorized_metadata(
+      &partial.group_id,
+      &partial.metadata_bytes(),
+      &crate::GroupRegistry::new(),
+      &PeerId::random()
+    ));
+    assert!(state.partials.is_empty());
+    assert!(state.installed.is_empty());
+  }
+
+  #[test]
+  fn snapshot_metadata_and_tracking_have_fixed_resource_bounds() {
+    let mut state = OpenRaftSyncState::default();
+    for _ in 0 .. MAX_TRACKED_PUBLICATIONS {
+      assert!(
+        state
+          .handle_available_announcement(&test_partial().available_announcement())
+          .is_ok()
+      );
+    }
+    assert!(
+      state
+        .handle_available_announcement(&test_partial().available_announcement())
+        .is_err()
+    );
+    assert_eq!(state.partials.len(), MAX_TRACKED_PUBLICATIONS);
+    let mut partial = test_partial();
+    partial.snapshot_size = MAX_SNAPSHOT_BYTES + 1;
+    assert!(OpenRaftSnapshotPartial::parse_metadata(&partial.metadata_bytes()).is_err());
+    let mut partial = test_partial();
+    partial.snapshot_size = PART_SIZE as u64 + 1;
+    assert!(OpenRaftSnapshotPartial::parse_metadata(&partial.metadata_bytes()).is_err());
+    let mut partial = test_partial();
+    partial.snapshot_size = MAX_SNAPSHOT_BYTES;
+    partial.parts = vec![None; (MAX_SNAPSHOT_BYTES as usize).div_ceil(PART_SIZE)];
+    let mut state = OpenRaftSyncState::default();
+    for _ in 0 .. 2 {
+      let publication = uuid::Uuid::now_v7();
+      partial.group_id = publication.as_bytes().to_vec();
+      partial.snapshot_id = publication.to_string();
+      assert!(
+        state
+          .handle_available_announcement(&partial.available_announcement())
+          .is_ok()
+      );
+    }
+    let publication = uuid::Uuid::now_v7();
+    partial.group_id = publication.as_bytes().to_vec();
+    partial.snapshot_id = publication.to_string();
+    assert!(
+      state
+        .handle_available_announcement(&partial.available_announcement())
+        .is_err()
+    );
+    assert_eq!(state.partials.len(), 2);
+  }
 
   #[test]
   fn sharded_nodes_skip_unhosted_snapshot_metadata() {

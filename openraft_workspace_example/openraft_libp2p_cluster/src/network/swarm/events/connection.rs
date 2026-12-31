@@ -9,8 +9,9 @@ use std::{
 
 use libp2p::{PeerId, Swarm};
 
-use crate::network::swarm::{
-  Behaviour, ClusterError, dial::DIAL_RETRY_BACKOFF, state::PendingConnectTable,
+use crate::network::{
+  logging::redacted,
+  swarm::{Behaviour, ClusterError, dial::DIAL_RETRY_BACKOFF, state::PendingConnectTable},
 };
 
 const OUTGOING_FAILURE_LOG_BACKOFF: Duration = Duration::from_secs(30);
@@ -41,7 +42,7 @@ pub(crate) fn handle_connection_closed<E: fmt::Display>(
   if num_established == 0 {
     connected_peers.remove(&peer_id);
     if let Some(cause) = cause {
-      tracing::warn!(peer = %peer_id, error = %cause, "connection closed");
+      tracing::warn!(peer = %peer_id, error = redacted(&cause), "connection closed");
     } else {
       tracing::info!(peer = %peer_id, "connection closed");
     }
@@ -58,7 +59,7 @@ pub(crate) fn handle_outgoing_connection_error<E: fmt::Display>(
 ) {
   let Some(peer_id) = peer_id else {
     tracing::warn!(
-      error = %error,
+      error = redacted(&error),
       file = file!(),
       line = line!(),
       "outgoing connection failed"
@@ -75,7 +76,7 @@ pub(crate) fn handle_outgoing_connection_error<E: fmt::Display>(
   if has_waiters && should_log_outgoing_failure(peer_id, failure_log_backoff_until) {
     tracing::warn!(
       peer = %peer_id,
-      error = %error,
+      error = redacted(&error),
       file = file!(),
       line = line!(),
       "outgoing connection failed"
@@ -83,7 +84,7 @@ pub(crate) fn handle_outgoing_connection_error<E: fmt::Display>(
   } else {
     tracing::debug!(
       peer = %peer_id,
-      error = %error,
+      error = redacted(&error),
       file = file!(),
       line = line!(),
       has_waiters,

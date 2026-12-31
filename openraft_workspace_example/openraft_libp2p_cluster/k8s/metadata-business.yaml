@@ -60,6 +60,8 @@ spec:
   template:
     metadata:
       annotations:
+        checksum/olpc-config: managed-by-k8s-run-clusters
+        checksum/olpc-http: managed-by-k8s-http
         checksum/olpc-image: managed-by-k8s-image
       labels:
         app: olpc-meta
@@ -98,20 +100,25 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            - name: http-security
+              mountPath: /http-security
+              readOnly: true
             - name: identity
               mountPath: /bootstrap/node.key
               subPathExpr: $(POD_NAME).key
               readOnly: true
           startupProbe:
             httpGet:
-              path: /groups
+              path: /health
+              scheme: HTTPS
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 120
           readinessProbe:
             httpGet:
-              path: /groups
+              path: /health
+              scheme: HTTPS
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
@@ -122,6 +129,10 @@ spec:
             limits:
               memory: 1Gi
       volumes:
+        - name: http-security
+          secret:
+            secretName: olpc-http-security
+            defaultMode: 0400
         - name: config
           configMap:
             name: olpc-clusters-config
@@ -155,6 +166,7 @@ spec:
     metadata:
       annotations:
         checksum/olpc-config: managed-by-k8s-run-clusters
+        checksum/olpc-http: managed-by-k8s-http
         checksum/olpc-image: managed-by-k8s-image
       labels:
         app: olpc-data
@@ -193,20 +205,25 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            - name: http-security
+              mountPath: /http-security
+              readOnly: true
             - name: identity
               mountPath: /bootstrap/node.key
               subPathExpr: $(POD_NAME).key
               readOnly: true
           startupProbe:
             httpGet:
-              path: /groups
+              path: /health
+              scheme: HTTPS
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 120
           readinessProbe:
             httpGet:
-              path: /groups
+              path: /health
+              scheme: HTTPS
               port: http
             periodSeconds: 5
             timeoutSeconds: 3
@@ -217,6 +234,10 @@ spec:
             limits:
               memory: 2Gi
       volumes:
+        - name: http-security
+          secret:
+            secretName: olpc-http-security
+            defaultMode: 0400
         - name: config
           configMap:
             name: olpc-clusters-config

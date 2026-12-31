@@ -88,6 +88,7 @@ impl Node {
           &self.listen(),
           "--http",
           &format!("127.0.0.1:{}", self.http_port),
+          "--http-insecure-development",
           "--disable-sqlite-cache",
           "--no-tokio-console",
           "--tls-require-post-quantum",
@@ -224,28 +225,39 @@ async fn generated_tls_identities_support_tcp_and_websocket_raft_failover_and_cl
       String::from_utf8_lossy(&kv.stdout)
     );
     let address = nodes[2].address();
-    let status = tokio::task::spawn_blocking(move || {
-      Command::new(env!("CARGO_BIN_EXE_olpc-status"))
-        .args([
-          "--addr",
-          &address,
-          "--group",
-          "users",
-          "--tls-require-post-quantum",
-        ])
-        .arg("--tls-identity")
-        .arg(client_bundle)
-        .output()
-        .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(
-      status.status.success(),
-      "{}",
-      String::from_utf8_lossy(&status.stderr)
-    );
-    assert!(String::from_utf8_lossy(&status.stdout).contains("current_leader: Some"));
+    let status_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+      let address = address.clone();
+      let client_bundle = client_bundle.clone();
+      let status = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_olpc-status"))
+          .args([
+            "--addr",
+            &address,
+            "--group",
+            "users",
+            "--tls-require-post-quantum",
+          ])
+          .arg("--tls-identity")
+          .arg(client_bundle)
+          .output()
+          .unwrap()
+      })
+      .await
+      .unwrap();
+      if status.status.success()
+        && String::from_utf8_lossy(&status.stdout).contains("current_leader: Some")
+      {
+        break;
+      }
+      assert!(
+        tokio::time::Instant::now() < status_deadline,
+        "TLS metrics did not report a leader: stdout={} stderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+      );
+      tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let leader = nodes
       .iter()
       .position(|node| Some(node.id.as_str()) == committed["target_node_id"].as_str())

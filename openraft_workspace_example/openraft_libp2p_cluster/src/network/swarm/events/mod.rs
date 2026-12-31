@@ -57,9 +57,9 @@ pub(crate) async fn handle_swarm_event(
         announce_tx,
         registry,
         &mut state.openraft_sync,
+        &mut state.gossip_security,
         event,
-      )
-      .await;
+      );
     }
     SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {
       ping::handle_ping_event(swarm, &mut state.ping_failures, event);
