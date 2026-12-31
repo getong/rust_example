@@ -5,6 +5,6 @@ edition = "2024"
 
 [dependencies]
 csv = "1.4.0"
-reqwest = { version = "0.13.5", features = ["blocking"] }
+reqwest = { version = "0.13.6", features = ["blocking"] }
 scraper = "0.29.0"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros"] }

@@ -41,3 +41,5 @@ buffer_example_workspace/sample.json
 **/snapshots
 **/todo*
 **/target-run
+**/__pycache__/
+

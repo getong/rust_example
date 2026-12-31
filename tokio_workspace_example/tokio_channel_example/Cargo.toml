@@ -10,5 +10,5 @@ bytes = "1.12.2"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-tls = "0.6.0"
-hyper-util = { version = "0.1.22", features = ["full"] }
-tokio = { version = "1.55.0", features = ["full"] }
+hyper-util = { version = "0.1.23", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }

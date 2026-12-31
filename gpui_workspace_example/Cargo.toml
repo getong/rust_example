@@ -22,4 +22,5 @@ members = [
   "gpui_mai_ui_client",
   "gpui-kit-chart-demo",
   "database_view",
+  "nshs_example",
 ]

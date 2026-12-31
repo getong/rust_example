@@ -12,7 +12,7 @@ console = "0.16.8"
 futures = "0.3.34"
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "time", "sync", "net", "macros", "io-util", "io-std"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "time", "sync", "net", "macros", "io-util", "io-std"] }
 tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 tracing = "0.1.45"

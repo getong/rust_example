@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-reqwest = "0.13.5"
+reqwest = "0.13.6"
 scraper = "0.29.0"
-thirtyfour = "0.38.3"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
+thirtyfour = "0.38.4"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros"] }

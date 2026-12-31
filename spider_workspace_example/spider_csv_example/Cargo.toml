@@ -6,4 +6,4 @@ edition = "2024"
 [dependencies]
 csv = "1.4.0"
 scraper = "0.29.0"
-spider = "2.54.10"
+spider = "2.55.2"
