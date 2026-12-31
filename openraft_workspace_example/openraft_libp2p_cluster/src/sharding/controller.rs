@@ -908,13 +908,56 @@ async fn execute_migration(
   if !tasks_still_leader(registry) {
     return Ok(());
   }
-  match migration.kind {
+  set_migration_phase(
+    registry,
+    network,
+    migration,
+    super::operations::MigrationPhase::Running,
+    None,
+  )
+  .await?;
+  let result = match migration.kind {
     MigrationKind::Split | MigrationKind::Merge => {
-      execute_range_migration(registry, network, migration).await?
+      execute_range_migration(registry, network, migration).await
     }
-    MigrationKind::Move => execute_move(registry, network, migration).await?,
+    MigrationKind::Move => execute_move(registry, network, migration).await,
+  };
+  if let Err(error) = &result
+    && let Err(status_error) = set_migration_phase(
+      registry,
+      network,
+      migration,
+      super::operations::MigrationPhase::Failed,
+      Some(error),
+    )
+    .await
+  {
+    tracing::warn!(migration = %migration.id, %status_error, "persist migration failure status failed");
   }
-  Ok(())
+  result
+}
+
+async fn set_migration_phase(
+  registry: &GroupRegistry,
+  network: &Libp2pNetworkFactory,
+  migration: &MigrationTask,
+  phase: super::operations::MigrationPhase,
+  error: Option<&str>,
+) -> Result<(), String> {
+  cas_topology(registry, network, CUTOVER_ATTEMPTS, |current| {
+    let mut next = current.clone();
+    if let Some(task) = next
+      .migrations
+      .iter_mut()
+      .find(|task| task.id == migration.id && task.generation == migration.generation)
+    {
+      task.phase = phase;
+      task.last_error = error.map(|error| error.chars().take(512).collect());
+    }
+    Ok(next)
+  })
+  .await
+  .map(|_| ())
 }
 
 async fn execute_range_migration(

@@ -203,6 +203,7 @@ pub async fn serve(
     )
     .route("/groups", get(cluster::list_groups))
     .route("/shards/topology", get(shards::get_topology))
+    .route("/shards/operations/{key}", get(shards::get_operation))
     .route("/shards/capacity", get(shards::get_capacity))
     .route("/shards/policy", post(shards::update_policy))
     .route("/shards/resources", get(cleanup::get_resources))
@@ -233,7 +234,13 @@ pub async fn serve(
     &security.options.http_tls_cert,
     &security.options.http_tls_key,
   ) {
-    let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+    let key =
+      security::read_secret_file(key, security.options.http_allow_insecure_secret_permissions)
+        .await?;
+    let cert = tokio::fs::read(cert)
+      .await
+      .context("read HTTP TLS certificate")?;
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem(cert, key)
       .await
       .context("load HTTP TLS certificate/key")?;
     let handle = axum_server::Handle::new();

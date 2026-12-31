@@ -5,13 +5,45 @@ use std::{
 };
 
 use axum::{
-  extract::{Query, State},
+  extract::{Path, Query, State},
   http::StatusCode,
   response::{IntoResponse, Response},
 };
 use futures::StreamExt;
 
 use super::{AppState, Json};
+
+pub async fn get_operation(
+  State(state): State<Arc<AppState>>,
+  axum::Extension(principal): axum::Extension<super::security::Principal>,
+  Path(key): Path<String>,
+) -> Response {
+  if key.is_empty()
+    || key.len() > 128
+    || !key
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+  {
+    return (StatusCode::BAD_REQUEST, "invalid idempotency key").into_response();
+  }
+  let _permit = match state.security.acquire_probe().await {
+    Ok(permit) => permit,
+    Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+  };
+  let topology = match fetch_fresh_topology(&state).await {
+    Ok(topology) => topology,
+    Err(error) => return (StatusCode::SERVICE_UNAVAILABLE, error).into_response(),
+  };
+  let operation_id = super::security::migration_operation_id(&principal.subject, &key);
+  match topology.operation_status(&operation_id) {
+    Some(status) => Json(status).into_response(),
+    None => (StatusCode::NOT_FOUND, Json(sonic_rs::json!({
+      "operation_id": operation_id, "status": "unknown", "topology_version": topology.version,
+      "history_capacity": topology.operation_history_capacity(),
+      "error": "operation not found in retained history; this does not prove it was never committed"
+    }))).into_response(),
+  }
+}
 use crate::{
   GroupId, NodeId, groups,
   sharding::{
@@ -263,7 +295,10 @@ pub async fn request_merge(
 }
 
 fn admin_failure_status(message: &str) -> StatusCode {
-  if message.contains("in progress") || message.contains("already match") {
+  if message.contains("in progress")
+    || message.contains("already match")
+    || message.contains("version exhausted")
+  {
     StatusCode::CONFLICT
   } else if crate::sharding::admin::is_transient_admin_error(message) {
     StatusCode::SERVICE_UNAVAILABLE

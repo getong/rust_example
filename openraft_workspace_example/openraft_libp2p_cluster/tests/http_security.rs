@@ -28,6 +28,11 @@ async fn security() -> anyhow::Result<Arc<HttpSecurity>> {
   let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
   let credentials: Vec<_> = ["reader", "writer", "tasks", "admin", "recovery"].into_iter().map(|role| sonic_rs::json!({ "subject": role, "role": role, "token": token(role), "expires_unix_secs": expires })).collect();
   std::fs::write(&file, sonic_rs::to_vec(&credentials)?)?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+  }
   Ok(Arc::new(
     HttpSecurity::load(
       HttpOptions {
@@ -40,6 +45,49 @@ async fn security() -> anyhow::Result<Arc<HttpSecurity>> {
   ))
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn secret_files_reject_broad_permissions_and_symlinks() -> anyhow::Result<()> {
+  use std::os::unix::fs::{PermissionsExt, symlink};
+  let directory = tempfile::tempdir()?;
+  let file = directory.path().join("credentials.json");
+  let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
+  std::fs::write(
+    &file,
+    sonic_rs::to_vec(&sonic_rs::json!([
+      {"subject":"admin", "role":"admin", "token":token("admin"), "expires_unix_secs":expires}
+    ]))?,
+  )?;
+  std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+  let address = "127.0.0.1:3000".parse()?;
+  let options = HttpOptions {
+    http_auth_file: Some(file.clone()),
+    ..Default::default()
+  };
+  assert!(HttpSecurity::load(options.clone(), address).await.is_err());
+  let relaxed = HttpOptions {
+    http_allow_insecure_secret_permissions: true,
+    ..options.clone()
+  };
+  assert!(HttpSecurity::load(relaxed.clone(), address).await.is_ok());
+  std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+  assert!(HttpSecurity::load(options, address).await.is_ok());
+  let link = directory.path().join("link.json");
+  symlink(&file, &link)?;
+  assert!(
+    HttpSecurity::load(
+      HttpOptions {
+        http_auth_file: Some(link),
+        ..relaxed
+      },
+      address
+    )
+    .await
+    .is_err()
+  );
+  Ok(())
+}
+
 fn app(security: Arc<HttpSecurity>) -> Router {
   Router::new()
     .fallback(any(|| async { "accepted" }))
@@ -47,6 +95,75 @@ fn app(security: Arc<HttpSecurity>) -> Router {
       security,
       openraft_libp2p_cluster::http::security::guard,
     ))
+}
+
+#[tokio::test]
+async fn credential_rotation_accepts_overlap_then_revokes_old_token_after_reload()
+-> anyhow::Result<()> {
+  use std::io::Write;
+  let directory = tempfile::tempdir()?;
+  let file = directory.path().join("identities.json");
+  let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3600;
+  let old = sonic_rs::json!({"subject":"admin", "role":"admin", "token":token("admin"), "expires_unix_secs":expires});
+  let new = sonic_rs::json!({"subject":"new-admin", "role":"admin", "token":token("new-admin"), "expires_unix_secs":expires});
+  let publish = |identities: &[sonic_rs::Value]| -> anyhow::Result<()> {
+    let mut staging = tempfile::NamedTempFile::new_in(directory.path())?;
+    staging.write_all(&sonic_rs::to_vec(identities)?)?;
+    staging.as_file().sync_all()?;
+    staging.persist(&file).map_err(|error| error.error)?;
+    Ok(())
+  };
+  let options = HttpOptions {
+    http_auth_file: Some(file.clone()),
+    ..Default::default()
+  };
+  let address = "127.0.0.1:3000".parse()?;
+  publish(std::slice::from_ref(&old))?;
+  let initial = Arc::new(HttpSecurity::load(options.clone(), address).await?);
+  publish(&[old, new.clone()])?;
+  let overlap = Arc::new(HttpSecurity::load(options.clone(), address).await?);
+  for role in ["admin", "new-admin"] {
+    assert_eq!(
+      app(overlap.clone())
+        .oneshot(request("GET", "/config", Some(role)))
+        .await?
+        .status(),
+      StatusCode::OK
+    );
+  }
+  publish(&[new])?;
+  let rotated = Arc::new(HttpSecurity::load(options.clone(), address).await?);
+  assert_eq!(
+    app(rotated.clone())
+      .oneshot(request("GET", "/config", Some("admin")))
+      .await?
+      .status(),
+    StatusCode::UNAUTHORIZED
+  );
+  assert_eq!(
+    app(rotated.clone())
+      .oneshot(request("GET", "/config", Some("new-admin")))
+      .await?
+      .status(),
+    StatusCode::OK
+  );
+  assert_eq!(
+    app(initial)
+      .oneshot(request("GET", "/config", Some("admin")))
+      .await?
+      .status(),
+    StatusCode::OK
+  );
+  publish(&[])?;
+  assert!(HttpSecurity::load(options, address).await.is_err());
+  assert_eq!(
+    app(rotated)
+      .oneshot(request("GET", "/config", Some("new-admin")))
+      .await?
+      .status(),
+    StatusCode::OK
+  );
+  Ok(())
 }
 
 fn request(method: &str, path: &str, role: Option<&str>) -> Request<Body> {
@@ -78,6 +195,7 @@ async fn every_sensitive_route_rejects_missing_and_business_credentials() -> any
     ("POST", "/shards/move"),
     ("POST", "/shards/merge"),
     ("GET", "/shards/topology"),
+    ("GET", "/shards/operations/test-key"),
     ("GET", "/shards/capacity"),
     ("POST", "/shards/policy"),
     ("GET", "/shards/resources"),

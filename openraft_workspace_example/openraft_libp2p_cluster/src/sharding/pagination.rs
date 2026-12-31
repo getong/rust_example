@@ -21,9 +21,18 @@ pub const MAX_RPC_CALLS: usize = 128;
 pub const PAGE_RPC_COST: usize = 3;
 pub const MAX_ATTEMPTS: usize = 3;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanConsistency {
+  #[default]
+  KeysetBestEffort,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanRequest {
+  #[serde(default)]
+  pub consistency: ScanConsistency,
   pub collection: String,
   #[serde(default)]
   pub prefix: Option<String>,
@@ -45,6 +54,8 @@ struct Cursor {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScanResponse {
+  #[serde(default)]
+  pub consistency: ScanConsistency,
   pub collection: String,
   pub entries: Vec<KvPair>,
   pub cursor: Option<String>,
@@ -342,6 +353,7 @@ impl ScanSession {
       Some(encoded)
     };
     let response = ScanResponse {
+      consistency: ScanConsistency::KeysetBestEffort,
       collection: self.collection,
       entries: self.entries,
       cursor,

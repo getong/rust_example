@@ -86,6 +86,10 @@ pub struct MigrationTask {
   pub created_unix_ms: u64,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub operation_fingerprint: Option<String>,
+  #[serde(default)]
+  pub phase: operations::MigrationPhase,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +125,13 @@ pub struct LocalGroupSpec {
 }
 
 impl ShardTopology {
+  pub fn next_version(&self) -> Result<u64, String> {
+    self
+      .version
+      .checked_add(1)
+      .ok_or_else(|| "topology version exhausted".into())
+  }
+
   pub fn from_layout(layout: &ShardLayout) -> Self {
     Self {
       version: 0,

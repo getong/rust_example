@@ -896,6 +896,116 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
 }
 
 #[tokio::test]
+async fn migration_operation_query_and_retry_survive_control_restart() {
+  let extra = vec![
+    "--disable-shard-auto-balance".into(),
+    "--shard-split-keys".into(),
+    "0".into(),
+  ];
+  let (mut cluster, layout_path, _) = spawn_cluster(
+    &[
+      ("tasks", &[0, 1, 2]),
+      ("users", &[0, 1, 2]),
+      ("orders", &[3, 4, 5]),
+    ],
+    &extra,
+  )
+  .await;
+  let http = client();
+  for position in 0 .. 20 {
+    write_kv(
+      &http,
+      &cluster[0],
+      "users",
+      &format!("k{position:03}"),
+      "retained",
+    )
+    .await;
+  }
+  let key = "recoverable-split";
+  let body =
+    json!({"group_id":"users", "key":"k010", "target_replicas":ids(&cluster[3..]), "wait":false});
+  let timestamp = now_unix_ms() / 1000;
+  let request = http
+    .post(cluster[0].url("/shards/split"))
+    .header("Idempotency-Key", key)
+    .header("X-Operation-Timestamp", timestamp.to_string())
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(sonic_rs::to_vec(&body).unwrap());
+  let submitted = request.try_clone().unwrap().send().await.unwrap();
+  let submitted_status = submitted.status();
+  let submitted: Value = submitted.sonic_json().await.unwrap();
+  assert!(
+    submitted_status.is_success(),
+    "{submitted_status}: {submitted}"
+  );
+  let migration_id = submitted["migration_id"].as_str().unwrap();
+  let query_path = format!("/shards/operations/{key}");
+  let status: Value = http
+    .get(cluster[4].url(&query_path))
+    .send()
+    .await
+    .unwrap()
+    .sonic_json()
+    .await
+    .unwrap();
+  assert_eq!(status["migration_id"], migration_id);
+  assert!(
+    [
+      "queued",
+      "running",
+      "pending_cleanup",
+      "completed",
+      "failed"
+    ]
+    .contains(&status["status"].as_str().unwrap())
+  );
+  wait_migrations_quiet(&http, &cluster, 60).await;
+  for node in cluster.iter_mut() {
+    node.stop();
+  }
+  for node in cluster.iter_mut() {
+    node.start(&layout_path, &extra);
+  }
+  wait_topology(
+    &http,
+    &cluster,
+    "completed operation restored",
+    60,
+    |topology| {
+      topology["cleanup_history"]
+        .as_array()
+        .is_some_and(|records| {
+          records
+            .iter()
+            .any(|record| record["migration"]["id"] == migration_id)
+        })
+    },
+  )
+  .await;
+  let recovered = http.get(cluster[2].url(&query_path)).send().await.unwrap();
+  assert_eq!(recovered.status(), reqwest::StatusCode::OK);
+  let recovered: Value = recovered.sonic_json().await.unwrap();
+  assert_eq!(recovered["status"], "completed");
+  assert_eq!(recovered["migration_id"], migration_id);
+  assert_eq!(recovered["operation_id"], status["operation_id"]);
+  let retried = request.send().await.unwrap();
+  assert!(retried.status().is_success());
+  let retried: Value = retried.sonic_json().await.unwrap();
+  assert_eq!(retried["migration_id"], migration_id);
+  let unknown = http
+    .get(cluster[0].url("/shards/operations/not-retained"))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+  assert_eq!(
+    read_kv(&http, &cluster[5], "users", "k019").await["value"],
+    "retained"
+  );
+}
+
+#[tokio::test]
 async fn split_completes_when_tasks_and_source_leaders_fail() {
   let extra = vec!["--disable-shard-auto-balance".to_string()];
   let (mut cluster, layout_path, _) = spawn_cluster(

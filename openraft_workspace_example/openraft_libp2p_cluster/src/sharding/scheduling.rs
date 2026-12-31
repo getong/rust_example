@@ -35,6 +35,7 @@ impl Default for MigrationPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SchedulingPolicy {
+  pub operation_history_capacity: usize,
   pub write_qps_limit: u64,
   pub read_qps_limit: u64,
   pub hot_key_qps_limit: u64,
@@ -132,7 +133,11 @@ impl ShardTopology {
       }
     }
     ensure!(
-      self.cleanup_history.len() <= 64,
+      self.scheduling_policy.operation_history_capacity <= 4096,
+      "operation history capacity exceeds 4096"
+    );
+    ensure!(
+      self.cleanup_history.len() <= self.operation_history_capacity(),
       "cleanup history limit exceeded"
     );
     Ok(())
@@ -184,15 +189,43 @@ impl ShardTopology {
       migration: task.clone(),
       completed_unix_ms,
     });
-    if self.cleanup_history.len() > 64 {
-      self.cleanup_history.remove(0);
-    }
+    let excess = self
+      .cleanup_history
+      .len()
+      .saturating_sub(self.operation_history_capacity());
+    self.cleanup_history.drain(.. excess);
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn same_collection_remains_serial_and_group_and_replica_conflicts_are_preserved() {
+    let mut first: MigrationTask = sonic_rs::from_str(r#"{"id":"first","kind":{"kind":"split"},"source_group":"users-a","target_group":"users-b","collection":"users","start":null,"end":"m","target_replicas":{}}"#).unwrap();
+    let mut second = first.clone();
+    second.id = "second".into();
+    second.source_group = "users-c".into();
+    second.target_group = "users-d".into();
+    second.start = Some("m".into());
+    second.end = None;
+    assert!(first.conflicts_with(&second, false));
+    second.collection = "orders".into();
+    assert!(!first.conflicts_with(&second, false));
+    second.source_group = first.target_group.clone();
+    assert!(first.conflicts_with(&second, false));
+    second.source_group = "orders-a".into();
+    first.target_replicas.insert(
+      crate::NodeId::new("same-target"),
+      openraft::BasicNode {
+        addr: "local".into(),
+      },
+    );
+    second.target_replicas = first.target_replicas.clone();
+    assert!(!first.conflicts_with(&second, false));
+    assert!(first.conflicts_with(&second, true));
+  }
 
   #[test]
   fn raft_pressure_policy_defaults_and_metadata_round_trip() {

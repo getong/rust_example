@@ -27,12 +27,45 @@ struct Bucket {
   second: u64,
   reads: u64,
   writes: u64,
-  keys: BTreeMap<u64, u64>,
+  keys: BTreeMap<u64, KeyEstimate>,
+}
+
+#[derive(Clone, Copy)]
+struct KeyEstimate {
+  count: u64,
+  error: u64,
+}
+
+impl Bucket {
+  fn record_key(&mut self, key: u64) {
+    if let Some(estimate) = self.keys.get_mut(&key) {
+      estimate.count = estimate.count.saturating_add(1);
+    } else if self.keys.len() < MAX_KEYS {
+      self.keys.insert(key, KeyEstimate { count: 1, error: 0 });
+    } else if let Some((&victim, estimate)) =
+      self.keys.iter().min_by_key(|(_, estimate)| estimate.count)
+    {
+      let error = estimate.count;
+      self.keys.remove(&victim);
+      self.keys.insert(
+        key,
+        KeyEstimate {
+          count: error.saturating_add(1),
+          error,
+        },
+      );
+    }
+  }
+}
+
+struct GroupActivity {
+  started_millis: u64,
+  buckets: VecDeque<Bucket>,
 }
 
 struct ActivityWindow {
   origin: Instant,
-  groups: BTreeMap<GroupId, VecDeque<Bucket>>,
+  groups: BTreeMap<GroupId, GroupActivity>,
 }
 
 fn activity_window() -> &'static Mutex<ActivityWindow> {
@@ -75,43 +108,62 @@ pub(super) fn record(observation: Observation) {
   let Ok(mut window) = activity_window().lock() else {
     return;
   };
-  let second = window.origin.elapsed().as_secs();
-  if window.groups.len() >= MAX_GROUPS && !window.groups.contains_key(&observation.group) {
-    window.groups.retain(|_, buckets| {
-      buckets
-        .back()
-        .is_some_and(|bucket| second.saturating_sub(bucket.second) < WINDOW_SECS)
-    });
-    if window.groups.len() >= MAX_GROUPS {
-      return;
+  let elapsed = window.origin.elapsed();
+  window.record_at(
+    observation,
+    elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+  );
+}
+
+impl ActivityWindow {
+  fn record_at(&mut self, observation: Observation, elapsed_millis: u64) {
+    let second = elapsed_millis / 1000;
+    let window = self;
+    if window.groups.len() >= MAX_GROUPS && !window.groups.contains_key(&observation.group) {
+      window.groups.retain(|_, activity| {
+        activity
+          .buckets
+          .back()
+          .is_some_and(|bucket| second.saturating_sub(bucket.second) < WINDOW_SECS)
+      });
+      if window.groups.len() >= MAX_GROUPS {
+        return;
+      }
     }
-  }
-  let buckets = window.groups.entry(observation.group).or_default();
-  while buckets
-    .front()
-    .is_some_and(|bucket| second.saturating_sub(bucket.second) >= WINDOW_SECS)
-  {
-    buckets.pop_front();
-  }
-  if buckets.back().is_none_or(|bucket| bucket.second != second) {
-    buckets.push_back(Bucket {
-      second,
-      reads: 0,
-      writes: 0,
-      keys: BTreeMap::new(),
-    });
-  }
-  let Some(bucket) = buckets.back_mut() else {
-    return;
-  };
-  if observation.write {
-    bucket.writes = bucket.writes.saturating_add(1);
-  } else {
-    bucket.reads = bucket.reads.saturating_add(1);
-  }
-  if bucket.keys.len() < MAX_KEYS || bucket.keys.contains_key(&observation.key_hash) {
-    let count = bucket.keys.entry(observation.key_hash).or_default();
-    *count = count.saturating_add(1);
+    let activity = window
+      .groups
+      .entry(observation.group)
+      .or_insert_with(|| GroupActivity {
+        started_millis: elapsed_millis,
+        buckets: VecDeque::new(),
+      });
+    let buckets = &mut activity.buckets;
+    while buckets
+      .front()
+      .is_some_and(|bucket| second.saturating_sub(bucket.second) >= WINDOW_SECS)
+    {
+      buckets.pop_front();
+    }
+    if buckets.is_empty() {
+      activity.started_millis = elapsed_millis;
+    }
+    if buckets.back().is_none_or(|bucket| bucket.second != second) {
+      buckets.push_back(Bucket {
+        second,
+        reads: 0,
+        writes: 0,
+        keys: BTreeMap::new(),
+      });
+    }
+    let Some(bucket) = buckets.back_mut() else {
+      return;
+    };
+    if observation.write {
+      bucket.writes = bucket.writes.saturating_add(1);
+    } else {
+      bucket.reads = bucket.reads.saturating_add(1);
+    }
+    bucket.record_key(observation.key_hash);
   }
 }
 
@@ -121,16 +173,42 @@ pub(super) struct Activity {
   pub read_qps_milli: u64,
   pub write_qps_milli: u64,
   pub hot_key_qps_milli: u64,
+  pub observed_millis: u64,
+  pub observation_count: u64,
+  pub hot_key_error_qps_milli: u64,
+  pub window_complete: bool,
 }
 
 impl Activity {
   pub fn merge(&mut self, other: &Self) {
+    if !other.ready() {
+      return;
+    }
+    self.window_complete = if self.observation_count == 0 {
+      other.window_complete
+    } else {
+      self.window_complete && other.window_complete
+    };
+    self.observed_millis = if self.observation_count == 0 {
+      other.observed_millis
+    } else {
+      self.observed_millis.min(other.observed_millis)
+    };
+    self.observation_count = self
+      .observation_count
+      .saturating_add(other.observation_count);
+    self.hot_key_error_qps_milli = self
+      .hot_key_error_qps_milli
+      .saturating_add(other.hot_key_error_qps_milli);
     self.read_qps_milli = self.read_qps_milli.saturating_add(other.read_qps_milli);
     self.write_qps_milli = self.write_qps_milli.saturating_add(other.write_qps_milli);
     self.hot_key_qps_milli = self.hot_key_qps_milli.max(other.hot_key_qps_milli);
   }
 
   pub fn pressure(&self, policy: &SchedulingPolicy) -> u128 {
+    if !self.ready() {
+      return 0;
+    }
     [
       (self.read_qps_milli, policy.read_qps_limit),
       (self.write_qps_milli, policy.write_qps_limit),
@@ -143,49 +221,79 @@ impl Activity {
     .max()
     .unwrap_or(0)
   }
+
+  fn ready(&self) -> bool {
+    self.observed_millis >= 1000 && self.observation_count >= 32
+  }
 }
 
 fn activity_snapshot() -> BTreeMap<GroupId, Activity> {
   let Ok(window) = activity_window().lock() else {
     return BTreeMap::new();
   };
-  let second = window.origin.elapsed().as_secs();
-  window
-    .groups
-    .iter()
-    .filter_map(|(group, buckets)| {
-      let mut keys: BTreeMap<u64, u64> = BTreeMap::new();
-      let mut reads = 0u64;
-      let mut writes = 0u64;
-      for bucket in buckets
-        .iter()
-        .filter(|bucket| second.saturating_sub(bucket.second) < WINDOW_SECS)
-      {
-        reads = reads.saturating_add(bucket.reads);
-        writes = writes.saturating_add(bucket.writes);
-        for (key, count) in &bucket.keys {
-          let total = keys.entry(*key).or_default();
-          *total = total.saturating_add(*count);
+  window.snapshot_at(
+    window
+      .origin
+      .elapsed()
+      .as_millis()
+      .min(u128::from(u64::MAX)) as u64,
+  )
+}
+
+impl ActivityWindow {
+  fn snapshot_at(&self, elapsed_millis: u64) -> BTreeMap<GroupId, Activity> {
+    let second = elapsed_millis / 1000;
+    let window = self;
+    window
+      .groups
+      .iter()
+      .filter_map(|(group, activity)| {
+        let mut keys: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut reads = 0u64;
+        let mut writes = 0u64;
+        let mut error = 0u64;
+        for bucket in activity
+          .buckets
+          .iter()
+          .filter(|bucket| second.saturating_sub(bucket.second) < WINDOW_SECS)
+        {
+          reads = reads.saturating_add(bucket.reads);
+          writes = writes.saturating_add(bucket.writes);
+          if bucket.keys.len() == MAX_KEYS {
+            error =
+              error.saturating_add(bucket.reads.saturating_add(bucket.writes) / MAX_KEYS as u64);
+          }
+          for (key, estimate) in &bucket.keys {
+            let total = keys.entry(*key).or_default();
+            *total = total.saturating_add(estimate.count.saturating_sub(estimate.error));
+          }
         }
-      }
-      (reads > 0 || writes > 0).then(|| {
-        (
-          group.clone(),
-          Activity {
-            read_qps_milli: reads.saturating_mul(1000) / WINDOW_SECS,
-            write_qps_milli: writes.saturating_mul(1000) / WINDOW_SECS,
-            hot_key_qps_milli: keys
-              .values()
-              .copied()
-              .max()
-              .unwrap_or(0)
-              .saturating_mul(1000)
-              / WINDOW_SECS,
-          },
-        )
+        let start = activity
+          .started_millis
+          .max(second.saturating_sub(WINDOW_SECS - 1).saturating_mul(1000));
+        let observed_millis = elapsed_millis.saturating_sub(start).max(1);
+        let rate = |count: u64| {
+          (u128::from(count) * 1_000_000 / u128::from(observed_millis)).min(u128::from(u64::MAX))
+            as u64
+        };
+        (reads > 0 || writes > 0).then(|| {
+          (
+            group.clone(),
+            Activity {
+              read_qps_milli: rate(reads),
+              write_qps_milli: rate(writes),
+              hot_key_qps_milli: rate(keys.values().copied().max().unwrap_or(0)),
+              observed_millis,
+              observation_count: reads.saturating_add(writes),
+              hot_key_error_qps_milli: rate(error),
+              window_complete: elapsed_millis.saturating_sub(activity.started_millis)
+                >= WINDOW_SECS * 1000,
+            },
+          )
+        })
       })
-    })
-    .collect()
+      .collect()
+  }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -308,6 +416,75 @@ pub(super) async fn node_pressure(registry: &GroupRegistry, db_path: &Path) -> N
 mod tests {
   use super::*;
 
+  fn window() -> ActivityWindow {
+    ActivityWindow {
+      origin: Instant::now(),
+      groups: BTreeMap::new(),
+    }
+  }
+
+  fn observe(window: &mut ActivityWindow, key_hash: u64, elapsed_millis: u64) {
+    window.record_at(
+      Observation {
+        group: "users".into(),
+        key_hash,
+        write: false,
+      },
+      elapsed_millis,
+    );
+  }
+
+  #[test]
+  fn startup_rates_use_observed_duration_but_wait_for_confidence() {
+    let mut window = window();
+    for _ in 0 .. 100 {
+      observe(&mut window, 1, 0);
+    }
+    let policy = SchedulingPolicy {
+      read_qps_limit: 50,
+      ..Default::default()
+    };
+    let early = &window.snapshot_at(500)["users"];
+    assert_eq!(early.read_qps_milli, 200_000);
+    assert_eq!(early.observed_millis, 500);
+    assert!(!early.window_complete);
+    assert_eq!(early.pressure(&policy), 0);
+    assert_eq!(
+      window.snapshot_at(1000)["users"].pressure(&policy),
+      2_000_000
+    );
+    assert!(window.snapshot_at(5000).is_empty());
+    observe(&mut window, 1, 6000);
+    assert_eq!(window.snapshot_at(6500)["users"].observation_count, 1);
+    assert_eq!(window.snapshot_at(6500)["users"].observed_millis, 500);
+    assert!(self::window().snapshot_at(6500).is_empty());
+  }
+
+  #[test]
+  fn bounded_space_saving_detects_a_late_hot_key_without_inflating_counts() {
+    let mut window = window();
+    for key in 0 .. 4096 {
+      observe(&mut window, key, 0);
+    }
+    for _ in 0 .. 1000 {
+      observe(&mut window, 9999, 0);
+    }
+    assert_eq!(window.groups["users"].buckets[0].keys.len(), MAX_KEYS);
+    let sample = &window.snapshot_at(1000)["users"];
+    assert_eq!(sample.observation_count, 5096);
+    assert_eq!(sample.hot_key_qps_milli, 1_000_000);
+    assert!(sample.hot_key_error_qps_milli > 0);
+    let mut merged = Activity::default();
+    merged.merge(sample);
+    merged.merge(sample);
+    assert_eq!(merged.read_qps_milli, sample.read_qps_milli * 2);
+    let mut cold = sample.clone();
+    cold.observed_millis = 100;
+    merged.merge(&cold);
+    assert_eq!(merged.read_qps_milli, sample.read_qps_milli * 2);
+    assert_eq!(merged.hot_key_qps_milli, sample.hot_key_qps_milli);
+  }
+
   #[test]
   fn disk_reservations_and_unknown_metrics_fail_closed_when_configured() {
     let policy = SchedulingPolicy {
@@ -339,6 +516,8 @@ mod tests {
     };
     let activity = Activity {
       hot_key_qps_milli: 10_000,
+      observed_millis: 1000,
+      observation_count: 32,
       ..Default::default()
     };
     assert_eq!(activity.pressure(&policy), 1_000_000);

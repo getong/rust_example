@@ -248,6 +248,13 @@ fn operation_fingerprint(method: &str, request: &impl Serialize) -> Result<Strin
   Ok(fingerprint)
 }
 
+fn committed_topology_version(raw: &str, expected: u64) -> Result<u64, String> {
+  match raw.parse::<u64>() {
+    Ok(version) if version == expected => Ok(version),
+    _ => Err("invalid committed topology version; query authoritative topology".into()),
+  }
+}
+
 pub fn now_unix_ms() -> u64 {
   std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
@@ -884,7 +891,9 @@ async fn handle_topology_cas(
     return admin_err(format!("invalid shard topology: {err}"));
   }
   let expected_version = req.expected_version;
-  let next_version = expected_version.saturating_add(1);
+  let Some(next_version) = expected_version.checked_add(1) else {
+    return admin_err("topology version exhausted");
+  };
   req.topology.version = next_version;
   let encoded = match sonic_rs::to_string(&req.topology) {
     Ok(encoded) => encoded,
@@ -900,7 +909,10 @@ async fn handle_topology_cas(
   {
     Ok(resp) => {
       if let Some(applied_version) = resp.data.value {
-        let version = applied_version.parse::<u64>().unwrap_or(next_version);
+        let version = match committed_topology_version(&applied_version, next_version) {
+          Ok(version) => version,
+          Err(error) => return admin_err(error),
+        };
         let mut topology = req.topology;
         topology.version = version;
         registry.set_shard_topology(topology.clone());
@@ -1056,6 +1068,7 @@ where
     if next == current {
       return Ok(current);
     }
+    current.next_version()?;
     match call_group_admin::<TopologyCasResponse>(
       registry,
       network,
@@ -1287,7 +1300,9 @@ pub(crate) fn build_split_migration_with_mid(
     end: source.end.clone(),
     target_replicas,
     source_replicas: source.replicas.clone(),
-    generation: topology.version.saturating_add(1),
+    generation: topology.next_version()?,
+    phase: Default::default(),
+    last_error: None,
     operation_id: None,
     operation_fingerprint: None,
     created_unix_ms: now_unix_ms(),
@@ -1357,7 +1372,7 @@ pub(crate) async fn request_split_topology(
       .map_err(|err| format!("invalid topology after split request: {err}"))?;
 
     let mut to_write = next.clone();
-    to_write.version = current.version.saturating_add(1);
+    to_write.version = current.next_version()?;
     let encoded =
       sonic_rs::to_string(&to_write).map_err(|err| format!("encode topology failed: {err}"))?;
     match group
@@ -1370,7 +1385,7 @@ pub(crate) async fn request_split_topology(
     {
       Ok(resp) => {
         if let Some(v) = resp.data.value {
-          let version = v.parse::<u64>().unwrap_or(to_write.version);
+          let version = committed_topology_version(&v, to_write.version)?;
           let mut committed = to_write.clone();
           committed.version = version;
           registry.set_shard_topology(committed);
@@ -1430,7 +1445,9 @@ pub(crate) fn build_move_task(
     end: group.end.clone(),
     target_replicas,
     source_replicas: group.replicas.clone(),
-    generation: topology.version.saturating_add(1),
+    generation: topology.next_version()?,
+    phase: Default::default(),
+    last_error: None,
     operation_id: None,
     operation_fingerprint: None,
     created_unix_ms: now_unix_ms(),
@@ -1531,7 +1548,7 @@ async fn enqueue_migration(
       .map_err(|err| format!("invalid topology after migration request: {err}"))?;
 
     let mut to_write = next.clone();
-    to_write.version = current.version.saturating_add(1);
+    to_write.version = current.next_version()?;
     let encoded =
       sonic_rs::to_string(&to_write).map_err(|err| format!("encode topology failed: {err}"))?;
     match group
@@ -1544,7 +1561,7 @@ async fn enqueue_migration(
     {
       Ok(resp) => {
         if let Some(v) = resp.data.value {
-          let version = v.parse::<u64>().unwrap_or(to_write.version);
+          let version = committed_topology_version(&v, to_write.version)?;
           let mut committed = to_write.clone();
           committed.version = version;
           registry.set_shard_topology(committed);

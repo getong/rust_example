@@ -1,7 +1,7 @@
 use std::{
   collections::{HashMap, HashSet},
   net::SocketAddr,
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -18,10 +18,7 @@ use clap::Args;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::{
-  io::AsyncReadExt,
-  sync::{OwnedSemaphorePermit, Semaphore},
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
 const MAX_TRACKED_CLIENTS: usize = 10_000;
@@ -44,6 +41,11 @@ pub struct HttpOptions {
     help = "Explicitly permit authenticated plaintext HTTP behind a trusted TLS proxy"
   )]
   pub http_allow_plaintext: bool,
+  #[arg(
+    long,
+    help = "Explicitly allow broad secret-file permissions or a foreign Unix owner"
+  )]
+  pub http_allow_insecure_secret_permissions: bool,
   #[arg(
     long,
     help = "Allow unauthenticated HTTP on loopback for local development only"
@@ -190,19 +192,11 @@ pub struct HttpSecurity {
 impl HttpSecurity {
   pub async fn load(options: HttpOptions, addr: SocketAddr) -> anyhow::Result<Self> {
     options.validate(addr)?;
+    if options.http_allow_insecure_secret_permissions {
+      tracing::warn!("HTTP secret-file owner/permission checks explicitly disabled");
+    }
     let credentials = if let Some(file) = &options.http_auth_file {
-      let mut bytes = Vec::new();
-      tokio::fs::File::open(file)
-        .await
-        .context("open HTTP credentials file")?
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .context("read HTTP credentials file")?;
-      ensure!(
-        bytes.len() <= 1024 * 1024,
-        "HTTP credentials file exceeds 1 MiB"
-      );
+      let bytes = read_secret_file(file, options.http_allow_insecure_secret_permissions).await?;
       sonic_rs::from_slice::<Vec<Credential>>(&bytes)
         .map_err(|_| anyhow::anyhow!("invalid HTTP credentials file"))?
     } else {
@@ -326,6 +320,63 @@ impl HttpSecurity {
   }
 }
 
+pub(super) async fn read_secret_file(path: &Path, allow_insecure: bool) -> anyhow::Result<Vec<u8>> {
+  let path = path.to_owned();
+  tokio::task::spawn_blocking(move || {
+    use std::io::Read;
+
+    #[cfg(unix)]
+    let file = {
+      use std::os::unix::fs::MetadataExt;
+
+      use rustix::fs::{Mode, OFlags, open};
+
+      let descriptor = open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+      )
+      .context("open HTTP secret file without following symlinks")?;
+      let file = std::fs::File::from(descriptor);
+      let metadata = file.metadata().context("inspect HTTP secret file")?;
+      ensure!(metadata.is_file(), "HTTP secret must be a regular file");
+      ensure!(
+        allow_insecure || metadata.mode() & 0o077 == 0,
+        "HTTP secret file must deny all group/other permissions (use chmod 600)"
+      );
+      ensure!(
+        allow_insecure || metadata.uid() == rustix::process::geteuid().as_raw(),
+        "HTTP secret file must be owned by the effective user"
+      );
+      file
+    };
+    #[cfg(not(unix))]
+    let file = {
+      let _ = allow_insecure;
+      let metadata = std::fs::symlink_metadata(&path)?;
+      ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "HTTP secret must be a regular non-symlink file"
+      );
+      std::fs::File::open(&path).context("open HTTP secret file")?
+    };
+    let mut bytes = Vec::new();
+    file
+      .take(1024 * 1024 + 1)
+      .read_to_end(&mut bytes)
+      .context("read HTTP secret file")?;
+    ensure!(bytes.len() <= 1024 * 1024, "HTTP secret file exceeds 1 MiB");
+    Ok(bytes)
+  })
+  .await
+  .context("join HTTP secret-file reader")?
+}
+
+pub(super) fn migration_operation_id(subject: &str, key: &str) -> String {
+  let digest = Sha256::digest(format!("{subject}\0{key}").as_bytes());
+  digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn unix_secs() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -421,8 +472,7 @@ pub async fn guard(
       }
       operation_key = Some(record_key);
       request = Request::from_parts(parts, Body::from(bytes));
-      let digest = Sha256::digest(format!("{}\0{}", principal.subject, operation_key.as_ref().map(|(_, key)| key.as_str()).unwrap_or_default()).as_bytes());
-      let operation_id = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+      let operation_id = migration_operation_id(&principal.subject, operation_key.as_ref().map(|(_, key)| key.as_str()).unwrap_or_default());
       tracing::info!(%operation_id, "migration operation submitted");
       request.extensions_mut().insert(MigrationOperation(operation_id));
     }
@@ -464,3 +514,34 @@ pub struct RequestId(pub String);
 
 #[derive(Debug, Clone)]
 pub struct MigrationOperation(pub String);
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn migration_operation_identity_is_stable_and_subject_scoped() {
+    let operation = migration_operation_id("operator", "retry-key");
+    assert_eq!(operation.len(), 64);
+    assert_eq!(operation, migration_operation_id("operator", "retry-key"));
+    assert_ne!(operation, migration_operation_id("another", "retry-key"));
+    assert_ne!(operation, migration_operation_id("operator", "another-key"));
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn private_key_reader_rejects_public_permissions_and_nonregular_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("server.key");
+    std::fs::write(&key, b"private key fixture").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(read_secret_file(&key, false).await.is_err());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+      read_secret_file(&key, false).await.unwrap(),
+      b"private key fixture"
+    );
+    assert!(read_secret_file(directory.path(), true).await.is_err());
+  }
+}

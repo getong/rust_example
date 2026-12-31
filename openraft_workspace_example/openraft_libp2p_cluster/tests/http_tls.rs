@@ -82,6 +82,11 @@ async fn native_https_enforces_authentication_roles_and_recovery_configuration()
     ]))?,
   )?;
   let log_file = directory.path().join("node.log");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600))?;
+  }
   let log = std::fs::File::create(&log_file)?;
   drop(p2p_reservation);
   drop(http_reservation);

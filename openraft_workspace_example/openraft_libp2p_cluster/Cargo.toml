@@ -171,6 +171,9 @@ zstd = "0.14"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos = { version = "0.3", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [build-dependencies]
 prost-build = "0.14.6"
 

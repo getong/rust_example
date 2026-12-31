@@ -15,6 +15,7 @@ use axum::{
   response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
   AppState, Json,
@@ -30,6 +31,8 @@ const AUDIT_DIR: &str = ".resource-cleanup-audit";
 const ARCHIVE_DIR: &str = ".resource-cleanup-archive";
 const ENTRY_LIMIT: usize = 100_000;
 const AUDIT_LIMIT: u64 = 4 * 1024 * 1024;
+const AUDIT_FILE_LIMIT: usize = 10_000;
+const ARCHIVE_ATTEMPT_LIMIT: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -48,6 +51,8 @@ pub struct DirectoryResource {
   pub snapshot_files: u64,
   pub files: u64,
   pub modified_unix_ms: u64,
+  #[serde(default)]
+  pub manifest_digest: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -73,6 +78,25 @@ pub struct ResourceReport {
   pub observed_unix_ms: u64,
   pub physical_deletion_supported: bool,
   pub resources: Vec<GroupResource>,
+  pub pending_archives: Vec<PendingArchive>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ArchivePath {
+  pub source: String,
+  pub archive: String,
+  pub state: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PendingArchive {
+  pub audit_id: String,
+  pub subject: String,
+  pub group_id: String,
+  pub topology_version: u64,
+  pub topology_matches: bool,
+  pub paths: Vec<ArchivePath>,
+  pub confirmation: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -82,6 +106,12 @@ pub enum CleanupRequest {
     group_id: String,
   },
   Archive {
+    group_id: String,
+    audit_id: String,
+    topology_version: u64,
+    confirmation: String,
+  },
+  Reconcile {
     group_id: String,
     audit_id: String,
     topology_version: u64,
@@ -142,7 +172,7 @@ impl CleanupService {
   ) -> anyhow::Result<CleanupResponse> {
     ensure!(principal.role == Role::Admin, "admin role required");
     let service = self.clone();
-    let guard = if matches!(request, CleanupRequest::Archive { .. }) {
+    let guard = if !matches!(request, CleanupRequest::DryRun { .. }) {
       Some(
         tokio::time::timeout(Duration::from_millis(100), self.registry.lock_resources())
           .await
@@ -214,7 +244,182 @@ impl CleanupService {
       observed_unix_ms: now_ms(),
       physical_deletion_supported: false,
       resources,
+      pending_archives: self.pending_archives(&root, &topology)?,
     })
+  }
+
+  fn pending_archives(
+    &self,
+    root: &Path,
+    topology: &ShardTopology,
+  ) -> anyhow::Result<Vec<PendingArchive>> {
+    let audit = root.join(AUDIT_DIR);
+    if !checked_optional_directory(&audit)? {
+      return Ok(Vec::new());
+    }
+    let mut pending = Vec::new();
+    for entry in limited_entries(&audit)? {
+      let name = entry.file_name();
+      let Some(audit_id) = name
+        .to_str()
+        .and_then(|name| name.strip_suffix(".intent.json"))
+      else {
+        continue;
+      };
+      let intent = read_audit(root, audit_id, "intent")?;
+      ensure!(
+        intent.node_id == self.node_id,
+        "archive intent node mismatch"
+      );
+      let mut finalized = false;
+      for status in ["archived", "reconciled"] {
+        if audit_record_exists(root, audit_id, status)? {
+          match read_audit(root, audit_id, status) {
+            Ok(record)
+              if record.node_id == intent.node_id
+                && record.subject == intent.subject
+                && record.group_id == intent.group_id
+                && record.response.ok =>
+            {
+              finalized = true
+            }
+            _ => {
+              tracing::warn!(%audit_id, status, "invalid terminal cleanup audit; retaining pending intent")
+            }
+          }
+        }
+      }
+      if finalized {
+        continue;
+      }
+      ensure!(
+        pending.len() < 64,
+        "too many pending archives; reconcile existing intents"
+      );
+      pending.push(PendingArchive {
+        audit_id: audit_id.into(),
+        subject: intent.subject.clone(),
+        group_id: intent.group_id.clone(),
+        topology_version: intent.response.topology_version,
+        topology_matches: topology.version == intent.response.topology_version,
+        paths: archive_locations(root, &intent)?,
+        confirmation: format!(
+          "RECONCILE {} {} {} {}",
+          self.node_id, intent.group_id, intent.response.topology_version, audit_id
+        ),
+      });
+    }
+    pending.sort_by(|left, right| left.audit_id.cmp(&right.audit_id));
+    Ok(pending)
+  }
+
+  fn reconcile(
+    &self,
+    root: &Path,
+    subject: &str,
+    request: &CleanupRequest,
+  ) -> anyhow::Result<CleanupResponse> {
+    let CleanupRequest::Reconcile {
+      group_id: group,
+      audit_id,
+      topology_version,
+      confirmation,
+    } = request
+    else {
+      anyhow::bail!("reconciliation request required");
+    };
+    let topology_version = *topology_version;
+    let topology = self.topology()?;
+    ensure!(
+      topology.version == topology_version,
+      "stale topology version"
+    );
+    let intent = read_audit(root, audit_id, "intent")?;
+    ensure!(
+      intent.node_id == self.node_id
+        && intent.subject == subject
+        && intent.group_id == group.as_str(),
+      "archive intent identity mismatch"
+    );
+    ensure!(
+      intent.response.status == "intent" && intent.response.topology_version == topology_version,
+      "archive intent version mismatch"
+    );
+    ensure!(
+      confirmation.as_str()
+        == format!(
+          "RECONCILE {} {} {} {}",
+          self.node_id, group, topology_version, audit_id
+        ),
+      "explicit reconciliation confirmation mismatch"
+    );
+    let resource = self.group_report(root, &topology, group)?;
+    ensure!(
+      resource.permanently_retired
+        && !resource.registry_open
+        && matches!(
+          resource.state,
+          ResourceState::Cleaned | ResourceState::Removed
+        ),
+      "group is protected"
+    );
+    let paths = archive_locations(root, &intent)?;
+    ensure!(
+      paths
+        .iter()
+        .all(|path| matches!(path.state.as_str(), "source" | "archived")),
+      "archive paths or manifests changed; manual investigation required"
+    );
+    let planned = intent
+      .response
+      .resource
+      .as_ref()
+      .context("archive intent missing resource manifest")?;
+    let remaining: BTreeSet<_> = paths
+      .iter()
+      .filter(|path| path.state == "source")
+      .map(|path| path.source.as_str())
+      .collect();
+    ensure!(
+      resource
+        .directories
+        .iter()
+        .map(|directory| directory.path.as_str())
+        .collect::<BTreeSet<_>>()
+        == remaining,
+      "unplanned resource directories appeared"
+    );
+    if audit_record_exists(root, audit_id, "reconciled")? {
+      let previous = read_audit(root, audit_id, "reconciled")?;
+      ensure!(
+        previous.subject == subject,
+        "reconciliation identity mismatch"
+      );
+      return Ok(previous.response);
+    }
+    let mut response = intent.response.clone();
+    response.ok = true;
+    response.status = "reconciled".into();
+    response.error = None;
+    response.archived_bytes = planned
+      .directories
+      .iter()
+      .zip(&paths)
+      .filter(|(_, path)| path.state == "archived")
+      .map(|(directory, _)| directory.bytes)
+      .sum();
+    response.archived_paths = paths
+      .into_iter()
+      .filter(|path| path.state == "archived")
+      .map(|path| root.join(path.archive).to_string_lossy().into_owned())
+      .collect();
+    response.resource = Some(resource);
+    ensure!(
+      self.topology()?.version == topology_version,
+      "topology changed during reconciliation"
+    );
+    self.persist(root, subject, group, &mut response)?;
+    Ok(response)
   }
 
   fn group_report(
@@ -325,11 +530,14 @@ impl CleanupService {
     mut rename: impl FnMut(&Path, &Path) -> anyhow::Result<()>,
   ) -> anyhow::Result<CleanupResponse> {
     let root = checked_root(&self.db_dir)?;
+    if matches!(&request, CleanupRequest::Reconcile { .. }) {
+      return self.reconcile(&root, subject, &request);
+    }
     let topology = self.topology()?;
     let group = match &request {
-      CleanupRequest::DryRun { group_id } | CleanupRequest::Archive { group_id, .. } => {
-        group_id.clone()
-      }
+      CleanupRequest::DryRun { group_id }
+      | CleanupRequest::Archive { group_id, .. }
+      | CleanupRequest::Reconcile { group_id, .. } => group_id.clone(),
     };
     ensure!(group.len() <= 256, "group id too long");
     let mut response = CleanupResponse {
@@ -416,6 +624,10 @@ impl CleanupService {
     self.persist(&root, subject, &group, &mut response)?;
     let operation = (|| {
       let archive_root = create_private_directory(&root, ARCHIVE_DIR)?;
+      ensure!(
+        limited_entries(&archive_root)?.len() < ARCHIVE_ATTEMPT_LIMIT,
+        "archive retention capacity reached; back up and independently retire completed archives"
+      );
       let destination = create_private_directory(&archive_root, &response.audit_id)?;
       archive_directories(
         &root,
@@ -466,6 +678,15 @@ impl CleanupService {
     response: &mut CleanupResponse,
   ) -> anyhow::Result<()> {
     let directory = create_private_directory(root, AUDIT_DIR)?;
+    let reserved = if matches!(response.status.as_str(), "dry_run" | "intent") {
+      2
+    } else {
+      0
+    };
+    ensure!(
+      limited_entries(&directory)?.len() < AUDIT_FILE_LIMIT - reserved,
+      "audit retention capacity reached; back up and independently retire completed audit sets"
+    );
     let path = directory.join(format!("{}.{}.json", response.audit_id, response.status));
     response.audit_path = path.to_string_lossy().into_owned();
     let record = AuditRecord {
@@ -599,7 +820,9 @@ fn directory_usage(root: &Path, path: &Path) -> anyhow::Result<DirectoryResource
     files: 0,
     snapshot_files: 0,
     modified_unix_ms: 0,
+    manifest_digest: String::new(),
   };
+  let mut manifest = std::collections::BTreeMap::new();
   let mut pending = vec![(path.to_path_buf(), 0usize)];
   let mut visited = 0usize;
   while let Some((entry, depth)) = pending.pop() {
@@ -613,6 +836,24 @@ fn directory_usage(root: &Path, path: &Path) -> anyhow::Result<DirectoryResource
       !metadata.file_type().is_symlink(),
       "symlink rejected: {}",
       entry.display()
+    );
+    let relative = entry
+      .strip_prefix(path)?
+      .to_str()
+      .context("non-UTF8 manifest path")?
+      .to_owned();
+    let modified = metadata.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
+    manifest.insert(
+      relative,
+      (
+        metadata.is_dir(),
+        if metadata.is_file() {
+          metadata.len()
+        } else {
+          0
+        },
+        modified,
+      ),
     );
     report.modified_unix_ms = report.modified_unix_ms.max(
       metadata
@@ -649,15 +890,88 @@ fn directory_usage(root: &Path, path: &Path) -> anyhow::Result<DirectoryResource
       }
     }
   }
+  let digest = Sha256::digest(sonic_rs::to_vec(&manifest)?);
+  report.manifest_digest = digest.iter().map(|byte| format!("{byte:02x}")).collect();
   Ok(report)
 }
 
 fn read_plan(root: &Path, audit_id: &str) -> anyhow::Result<AuditRecord> {
+  read_audit(root, audit_id, "dry_run")
+}
+
+fn audit_record_exists(root: &Path, audit_id: &str, status: &str) -> anyhow::Result<bool> {
+  let parsed = uuid::Uuid::parse_str(audit_id).context("invalid audit id")?;
+  ensure!(parsed.to_string() == audit_id, "noncanonical audit id");
+  match fs::symlink_metadata(
+    root
+      .join(AUDIT_DIR)
+      .join(format!("{audit_id}.{status}.json")),
+  ) {
+    Ok(metadata) => {
+      ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "invalid audit file"
+      );
+      Ok(true)
+    }
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+    Err(error) => Err(error.into()),
+  }
+}
+
+fn archive_locations(root: &Path, intent: &AuditRecord) -> anyhow::Result<Vec<ArchivePath>> {
+  let planned = intent
+    .response
+    .resource
+    .as_ref()
+    .context("archive intent missing resource manifest")?;
+  let archive = root.join(ARCHIVE_DIR);
+  let destination = archive.join(&intent.response.audit_id);
+  if checked_optional_directory(&archive)? {
+    checked_optional_directory(&destination)?;
+  }
+  planned
+    .directories
+    .iter()
+    .map(|directory| {
+      ensure!(
+        directory_group(&directory.path) == Some(intent.group_id.as_str()),
+        "invalid intent directory"
+      );
+      let source = root.join(&directory.path);
+      let target = destination.join(&directory.path);
+      let source_exists = checked_optional_directory(&source)?;
+      let target_exists = checked_optional_directory(&target)?;
+      let state = match (source_exists, target_exists) {
+        (true, true) => "both",
+        (false, false) => "missing",
+        (present, _) => {
+          let mut actual = directory_usage(root, if present { &source } else { &target })?;
+          actual.path = directory.path.clone();
+          if actual != *directory {
+            "changed"
+          } else if present {
+            "source"
+          } else {
+            "archived"
+          }
+        }
+      };
+      Ok(ArchivePath {
+        source: directory.path.clone(),
+        archive: target.strip_prefix(root)?.to_string_lossy().into_owned(),
+        state: state.into(),
+      })
+    })
+    .collect()
+}
+
+fn read_audit(root: &Path, audit_id: &str, status: &str) -> anyhow::Result<AuditRecord> {
   let parsed = uuid::Uuid::parse_str(audit_id).context("invalid audit id")?;
   ensure!(parsed.to_string() == audit_id, "noncanonical audit id");
   let audit = root.join(AUDIT_DIR);
   ensure!(checked_optional_directory(&audit)?, "dry-run audit missing");
-  let path = audit.join(format!("{audit_id}.dry_run.json"));
+  let path = audit.join(format!("{audit_id}.{status}.json"));
   let metadata = fs::symlink_metadata(&path).context("dry-run audit missing")?;
   ensure!(
     metadata.is_file() && !metadata.file_type().is_symlink(),
@@ -676,6 +990,7 @@ fn read_plan(root: &Path, audit_id: &str) -> anyhow::Result<AuditRecord> {
     plan.response.audit_id == audit_id,
     "dry-run audit id mismatch"
   );
+  ensure!(plan.response.status == status, "audit status mismatch");
   Ok(plan)
 }
 
@@ -894,6 +1209,12 @@ mod tests {
       sonic_rs::from_slice(&fs::read(&result.audit_path).unwrap()).unwrap();
     assert_eq!(persisted.response.status, "partial_failure");
     assert_eq!(persisted.response.archived_paths, result.archived_paths);
+    fs::remove_file(&result.audit_path).unwrap();
+    let incomplete_final = root
+      .join(AUDIT_DIR)
+      .join(format!("{}.archived.json", result.audit_id));
+    fs::write(&incomplete_final, b"{").unwrap();
+    let service = CleanupService::new(root.clone(), NodeId::new("local"), registry.clone());
     let report = service.resources().await.unwrap();
     let old = report
       .resources
@@ -904,6 +1225,100 @@ mod tests {
     assert_eq!(old.archived_bytes, 8);
     assert_eq!(old.state, ResourceState::Cleaned);
     drop(_guard);
+    assert_eq!(report.pending_archives.len(), 1);
+    fs::remove_file(incomplete_final).unwrap();
+    let pending = &report.pending_archives[0];
+    assert_eq!(pending.audit_id, result.audit_id);
+    assert_eq!(
+      pending
+        .paths
+        .iter()
+        .filter(|path| path.state == "archived")
+        .count(),
+      1
+    );
+    assert_eq!(
+      pending
+        .paths
+        .iter()
+        .filter(|path| path.state == "source")
+        .count(),
+      2
+    );
+    let reconcile = CleanupRequest::Reconcile {
+      group_id: "old".into(),
+      audit_id: pending.audit_id.clone(),
+      topology_version: 3,
+      confirmation: pending.confirmation.clone(),
+    };
+    let wrong_subject = Principal {
+      subject: "someone-else".into(),
+      role: Role::Admin,
+    };
+    assert!(
+      service
+        .execute(wrong_subject, reconcile.clone())
+        .await
+        .is_err()
+    );
+    let principal = Principal {
+      subject: "operator".into(),
+      role: Role::Admin,
+    };
+    let mut stale_request = reconcile.clone();
+    if let CleanupRequest::Reconcile {
+      topology_version, ..
+    } = &mut stale_request
+    {
+      *topology_version = 4;
+    }
+    assert!(
+      service
+        .execute(principal.clone(), stale_request)
+        .await
+        .is_err()
+    );
+    let remaining_directory = root.join("old.secondary");
+    let original_modified = fs::metadata(&remaining_directory)
+      .unwrap()
+      .modified()
+      .unwrap();
+    let unplanned_file = remaining_directory.join("unplanned");
+    fs::write(&unplanned_file, b"unexpected").unwrap();
+    assert!(
+      service
+        .execute(principal.clone(), reconcile.clone())
+        .await
+        .is_err()
+    );
+    fs::remove_file(unplanned_file).unwrap();
+    File::open(&remaining_directory)
+      .unwrap()
+      .set_times(fs::FileTimes::new().set_modified(original_modified))
+      .unwrap();
+    let reconciled = service
+      .execute(principal.clone(), reconcile.clone())
+      .await
+      .unwrap();
+    assert_eq!(reconciled.status, "reconciled");
+    assert_eq!(reconciled.archived_bytes, 8);
+    assert_eq!(reconciled.freed_bytes, 0);
+    assert!(
+      service
+        .resources()
+        .await
+        .unwrap()
+        .pending_archives
+        .is_empty()
+    );
+    assert_eq!(
+      service
+        .execute(principal, reconcile)
+        .await
+        .unwrap()
+        .audit_path,
+      reconciled.audit_path
+    );
     let retry = service
       .execute(
         Principal {

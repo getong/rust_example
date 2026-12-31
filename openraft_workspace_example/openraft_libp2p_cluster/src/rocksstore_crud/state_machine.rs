@@ -239,6 +239,45 @@ mod tests {
     apply_entries(sm, entries).await;
   }
 
+  #[tokio::test]
+  async fn topology_cas_rejects_exhausted_version_without_changing_either_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_log, mut machine) = rocksstore_crud::new::<TypeConfig, _>(directory.path())
+      .await
+      .unwrap();
+    apply_reqs(
+      &mut machine,
+      1,
+      vec![
+        types_kv::Request::Set {
+          key: types_kv::SHARD_TOPOLOGY_VERSION_KEY.into(),
+          value: (u64::MAX - 1).to_string(),
+        },
+        types_kv::Request::ShardTopologyCas {
+          expected_version: u64::MAX - 1,
+          data: "last valid topology".into(),
+        },
+        types_kv::Request::ShardTopologyCas {
+          expected_version: u64::MAX,
+          data: "must not overwrite".into(),
+        },
+      ],
+    )
+    .await;
+    assert_both_views(
+      &machine,
+      types_kv::SHARD_TOPOLOGY_VERSION_KEY,
+      Some(&u64::MAX.to_string()),
+    )
+    .await;
+    assert_both_views(
+      &machine,
+      types_kv::SHARD_TOPOLOGY_KEY,
+      Some("last valid topology"),
+    )
+    .await;
+  }
+
   async fn assert_both_views(sm: &RocksStateMachine, key: &str, expected: Option<&str>) {
     let cf = sm.db.cf_handle(SM_DATA_CF).unwrap();
     let in_db = sm
@@ -1846,7 +1885,9 @@ fn apply_kv_write_request_inner(
       if current_version != expected_version {
         return Ok(types_kv::Response::none());
       }
-      let next_version = current_version.saturating_add(1);
+      let Some(next_version) = current_version.checked_add(1) else {
+        return Ok(types_kv::Response::none());
+      };
       record_kv_write(
         batch,
         cf_data,

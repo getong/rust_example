@@ -22,6 +22,20 @@ struct Store {
   _directory: tempfile::TempDir,
 }
 
+#[test]
+fn scan_consistency_is_explicit_and_unsupported_snapshots_are_rejected() {
+  use openraft_libp2p_cluster::sharding::pagination::ScanConsistency;
+  let legacy: ScanRequest = sonic_rs::from_str(r#"{"collection":"users"}"#).unwrap();
+  assert_eq!(legacy.consistency, ScanConsistency::KeysetBestEffort);
+  let explicit: ScanRequest =
+    sonic_rs::from_str(r#"{"collection":"users","consistency":"keyset_best_effort"}"#).unwrap();
+  assert!(ScanSession::new(&explicit).is_ok());
+  assert!(
+    sonic_rs::from_str::<ScanRequest>(r#"{"collection":"users","consistency":"snapshot"}"#)
+      .is_err()
+  );
+}
+
 impl Store {
   fn new(entries: &[(&str, &str)]) -> Self {
     let directory = tempfile::tempdir().unwrap();
@@ -83,6 +97,7 @@ fn topology(boundaries: &[&str], version: u64) -> ShardTopology {
 
 fn request(limit: usize, cursor: Option<String>) -> ScanRequest {
   ScanRequest {
+    consistency: Default::default(),
     collection: "users".into(),
     prefix: None,
     limit: Some(limit),
@@ -346,6 +361,7 @@ async fn concurrent_inserts_obey_keyset_semantics_without_losing_unchanged_rows(
   let topology = topology(&["c"], 1);
   let first = page(&store, &topology, &request(1, None), 128).await;
   assert_eq!(keys(&first), ["a"]);
+  assert_eq!(first.consistency, Default::default());
   store.put("0", "inserted behind cursor");
   store.put("b", "inserted ahead of cursor");
   let second = page(&store, &topology, &request(100, first.cursor), 128).await;

@@ -26,6 +26,18 @@ fn layout() -> ShardLayout {
 }
 
 #[test]
+fn topology_next_version_refuses_exhaustion() {
+  let mut topology = ShardTopology::from_layout(&layout());
+  topology.version = u64::MAX - 1;
+  assert_eq!(topology.next_version().unwrap(), u64::MAX);
+  topology.version = u64::MAX;
+  assert_eq!(
+    topology.next_version().unwrap_err(),
+    "topology version exhausted"
+  );
+}
+
+#[test]
 fn placements_assign_only_selected_collections() {
   let layout = layout();
   layout.validate().unwrap();
@@ -204,6 +216,8 @@ fn shard_topology_tiles_and_builds_split_and_move_specs() {
   split_topo.groups.get_mut("users").unwrap().end = None;
   split_topo.migrations.push(MigrationTask {
     id: "mig-split".to_string(),
+    phase: Default::default(),
+    last_error: None,
     kind: MigrationKind::Split,
     source_group: "users".to_string(),
     target_group: "users-s1".to_string(),
@@ -231,6 +245,8 @@ fn shard_topology_tiles_and_builds_split_and_move_specs() {
   let mut move_topo = ShardTopology::from_layout(&layout);
   move_topo.migrations.push(MigrationTask {
     id: "mig-move".to_string(),
+    phase: Default::default(),
+    last_error: None,
     kind: MigrationKind::Move,
     source_group: "users".to_string(),
     target_group: "users".to_string(),
