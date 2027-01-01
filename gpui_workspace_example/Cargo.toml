@@ -23,4 +23,5 @@ members = [
   "gpui-kit-chart-demo",
   "database_view",
   "nshs_example",
+  "gpui_animation_example",
 ]
