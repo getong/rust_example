@@ -8,7 +8,7 @@ use std::time::Duration;
 use clap::Parser;
 use client::{
   Client, Host, Snapshot,
-  protocol::{CellValue, Page},
+  protocol::{CellValue, Page, Row},
 };
 use gpui::{prelude::*, *};
 
@@ -235,13 +235,68 @@ fn display_value(value: &CellValue) -> String {
   match value {
     CellValue::Json(value) => value
       .as_str()
-      .map(str::to_owned)
+      .map(format_json_text)
       .unwrap_or_else(|| sonic_rs::to_string_pretty(value).unwrap_or_default()),
-    CellValue::Text(value) => value.clone(),
+    CellValue::Text(value) => format_json_text(value),
     CellValue::Binary => "[二进制数据]".into(),
     CellValue::Truncated => "[值超过 4096 字节，仅显示长度]".into(),
     CellValue::InvalidJson => "[无效 JSON]".into(),
   }
+}
+
+fn format_json_text(text: &str) -> String {
+  if let Some(value) = decode_json_text(text) {
+    return sonic_rs::to_string_pretty(&value)
+      .unwrap_or_else(|error| format!("JSON 格式化失败：{error}"));
+  }
+  text.to_owned()
+}
+
+fn decode_json_text(text: &str) -> Option<sonic_rs::Value> {
+  text
+    .trim_start()
+    .starts_with(['{', '['])
+    .then(|| sonic_rs::from_str(text).ok())
+    .flatten()
+}
+
+fn row_detail(row: &Row) -> String {
+  use sonic_rs::JsonValueTrait;
+
+  let value = match &row.value {
+    CellValue::Json(value) => value
+      .as_str()
+      .and_then(decode_json_text)
+      .unwrap_or_else(|| value.clone()),
+    CellValue::Text(text) => decode_json_text(text).unwrap_or_else(|| sonic_rs::json!(text)),
+    value => sonic_rs::json!(display_value(value)),
+  };
+  sonic_rs::to_string_pretty(&sonic_rs::json!({
+    "key": row.key,
+    "value": value,
+    "key_bytes": row.key_bytes,
+    "value_bytes": row.value_bytes,
+    "migration_history": row.migrations,
+  }))
+  .unwrap_or_else(|error| format!("记录格式化失败：{error}"))
+}
+
+fn json_text(text: &str) -> Div {
+  div()
+    .flex()
+    .flex_col()
+    .flex_shrink_0()
+    .font_family("Menlo")
+    .text_sm()
+    .children(text.lines().map(|line| {
+      let indentation = line.len() - line.trim_start_matches(' ').len();
+      div()
+        .h(px(20.))
+        .flex_shrink_0()
+        .pl(px(indentation as f32 * 8.))
+        .whitespace_nowrap()
+        .child(line.trim_start_matches(' ').to_owned())
+    }))
 }
 
 fn compact(text: &str, limit: usize) -> String {
@@ -455,6 +510,22 @@ impl Render for Viewer {
       content = content.child(div().text_color(rgb(0xffa49a)).child(error.clone()));
     }
     let row_count = self.page.as_ref().map_or(0, |page| page.rows.len());
+    if let Some(page) = &self.page {
+      let detail = sonic_rs::to_string_pretty(&page.migration_segments).unwrap_or_default();
+      content = content.child(
+        button(
+          format!(
+            "迁移段 {} · 查看状态、批次与校验摘要",
+            page.migration_segments.len()
+          ),
+          false,
+        )
+        .on_click(cx.listener(move |viewer, _, _, cx| {
+          viewer.detail = Some(detail.clone());
+          cx.notify();
+        })),
+      );
+    }
     content = content.child(
       div()
         .flex()
@@ -463,6 +534,7 @@ impl Render for Viewer {
         .text_color(rgb(0x99adbf))
         .child(div().w(px(280.)).flex_shrink_0().child("键"))
         .child(div().flex_1().min_w_0().child("值（点击查看 / 复制预览）"))
+        .child(div().w(px(170.)).flex_shrink_0().child("迁移状态（历史）"))
         .child(div().w(px(115.)).flex_shrink_0().child("键 / 值 字节数")),
     );
     content = content.child(
@@ -474,10 +546,12 @@ impl Render for Viewer {
             .map(|index| {
               let row = &viewer.page.as_ref().unwrap().rows[index];
               let value = display_value(&row.value);
-              let detail = format!(
-                "{}\n\n{}\n\n键 {} 字节 · 值 {} 字节",
-                row.key, value, row.key_bytes, row.value_bytes
-              );
+              let migration = row
+                .migrations
+                .last()
+                .map(|mark| format!("{:?} / {:?}", mark.role, mark.state))
+                .unwrap_or_else(|| "—".into());
+              let detail = row_detail(row);
               div()
                 .id(index)
                 .h(px(36.))
@@ -506,6 +580,13 @@ impl Render for Viewer {
                     .min_w_0()
                     .truncate()
                     .child(compact(&value.replace('\n', " "), 100)),
+                )
+                .child(
+                  div()
+                    .w(px(170.))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(migration),
                 )
                 .child(
                   div()
@@ -557,7 +638,8 @@ impl Render for Viewer {
         div()
           .flex()
           .flex_col()
-          .h(px(200.))
+          .h(px(300.))
+          .flex_shrink_0()
           .gap_2()
           .child(
             button("复制预览", false).on_click(cx.listener(|viewer, _, _, cx| {
@@ -569,10 +651,13 @@ impl Render for Viewer {
           .child(
             div()
               .id("detail")
-              .overflow_y_scroll()
+              .overflow_scroll()
               .flex_1()
-              .text_sm()
-              .child(detail.clone()),
+              .min_h_0()
+              .p_3()
+              .rounded_md()
+              .bg(rgb(0x111f30))
+              .child(json_text(detail)),
           ),
       );
     }
@@ -708,8 +793,78 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
   use clap::Parser as _;
+  use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value, json};
 
-  use super::Options;
+  use super::{CellValue, Options, Row, display_value, row_detail};
+
+  #[test]
+  fn migration_json_is_decoded_and_indented_in_text_and_json_strings() -> anyhow::Result<()> {
+    let history = r#"[{"migration_id":"mig-1","role":"source","state":"deleted","verification":{"rows":18446744073709551615,"sha256":"摘要"}}]"#;
+    for cell in [
+      CellValue::Text(history.into()),
+      CellValue::Json(json!(history)),
+    ] {
+      let formatted = display_value(&cell);
+      assert!(formatted.starts_with("[\n  {\n"));
+      assert!(formatted.contains("\n    \"migration_id\": \"mig-1\""));
+      assert!(formatted.contains("\n    \"verification\": {\n"));
+      let decoded: Value = sonic_rs::from_str(&formatted)?;
+      assert_eq!(decoded[0]["verification"]["rows"].as_u64(), Some(u64::MAX));
+      assert_eq!(decoded[0]["verification"]["sha256"].as_str(), Some("摘要"));
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn row_detail_is_valid_json_with_structured_migration_history() -> anyhow::Result<()> {
+    let row: Row = sonic_rs::from_str(
+      r#"{
+      "key":"demo:users:001","key_bytes":14,"value_bytes":20,
+      "value":{"kind":"text","data":"{\"name\":\"用户一\",\"enabled\":true}"},
+      "migrations":[{"migration_id":"mig-1","role":"target","state":"completed"}]
+    }"#,
+    )?;
+    let detail = row_detail(&row);
+    assert!(detail.contains("\n  \"migration_history\": [\n"));
+    let decoded: Value = sonic_rs::from_str(&detail)?;
+    assert_eq!(decoded["key"].as_str(), Some("demo:users:001"));
+    assert_eq!(decoded["value"]["name"].as_str(), Some("用户一"));
+    assert_eq!(decoded["value"]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+      decoded["migration_history"][0]["role"].as_str(),
+      Some("target")
+    );
+    assert_eq!(
+      decoded["migration_history"][0]["state"].as_str(),
+      Some("completed")
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn row_detail_preserves_plain_strings_and_invalid_json() -> anyhow::Result<()> {
+    for text in ["123", "true", "null", "{broken}", "plain text"] {
+      for value in [CellValue::Text(text.into()), CellValue::Json(json!(text))] {
+        assert_eq!(display_value(&value), text);
+        let row = Row {
+          key: "key".into(),
+          value,
+          key_bytes: 3,
+          value_bytes: text.len(),
+          migrations: Vec::new(),
+        };
+        let decoded: Value = sonic_rs::from_str(&row_detail(&row))?;
+        assert_eq!(decoded["value"].as_str(), Some(text));
+        assert_eq!(
+          decoded["migration_history"]
+            .as_array()
+            .map(|array| array.len()),
+          Some(0)
+        );
+      }
+    }
+    Ok(())
+  }
 
   #[test]
   fn options_support_data_metadata_and_combined_connections() {

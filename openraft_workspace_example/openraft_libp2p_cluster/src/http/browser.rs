@@ -11,7 +11,7 @@ use rocksdb::{DB, Direction, IteratorMode};
 use serde::Deserialize;
 
 use super::{AppState, Json};
-use crate::browser_protocol::{CellValue, Page, Row};
+use crate::browser_protocol::{CellValue, MigrationMark, MigrationSegment, Page, Row};
 
 const PAGE_SIZE: usize = 100;
 const PREVIEW_BYTES: usize = 4096;
@@ -98,6 +98,14 @@ pub(crate) fn read_page(
     .map(|name| (*name).to_owned())
     .collect();
   let snapshot = db.snapshot();
+  let migration_segments: Vec<MigrationSegment> = match db.cf_handle("sm_data") {
+    Some(data_cf) => snapshot
+      .get_cf(data_cf, crate::types_kv::MIGRATION_SEGMENTS_KEY)?
+      .map(|raw| sonic_rs::from_slice(&raw))
+      .transpose()?
+      .unwrap_or_default(),
+    None => Vec::new(),
+  };
   let start = after.as_deref().unwrap_or(query.prefix.as_bytes());
   let mut rows = Vec::with_capacity(PAGE_SIZE);
   let mut last_key = None;
@@ -122,6 +130,24 @@ pub(crate) fn read_page(
       value: structured_value(&value),
       key_bytes: key.len(),
       value_bytes: value.len(),
+      migrations: if column_family == "sm_data" && !key.starts_with(b"\0") {
+        std::str::from_utf8(&key)
+          .ok()
+          .map(|key| {
+            migration_segments
+              .iter()
+              .filter(|segment| crate::types_kv::key_in_bounds(key, &segment.start, &segment.end))
+              .map(|segment| MigrationMark {
+                migration_id: segment.migration_id.clone(),
+                role: segment.role,
+                state: segment.state,
+              })
+              .collect()
+          })
+          .unwrap_or_default()
+      } else {
+        Vec::new()
+      },
     });
     last_key = Some(key.to_vec());
   }
@@ -131,6 +157,7 @@ pub(crate) fn read_page(
     column_family,
     rows,
     next,
+    migration_segments,
   })
 }
 
@@ -283,5 +310,95 @@ mod tests {
     assert_eq!(preview(&[0, 255]), "hex: 00ff");
     assert!(preview(&vec![b'a'; 5000]).contains("4096 / 5000"));
     assert!(!preview("你".repeat(2000).as_bytes()).starts_with("hex:"));
+  }
+
+  #[test]
+  fn migration_annotations_use_raw_keys_and_survive_empty_deleted_ranges() -> anyhow::Result<()> {
+    use crate::browser_protocol::{MigrationRole, SegmentState};
+
+    let directory = tempfile::tempdir()?;
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    let db = DB::open_cf(&options, directory.path(), ["sm_data", "logs"])?;
+    let cf = db.cf_handle("sm_data").unwrap();
+    let long_key = "a".repeat(PREVIEW_BYTES + 10);
+    let segment = MigrationSegment {
+      migration_id: "mig-visible".into(),
+      role: MigrationRole::Target,
+      start: Some(long_key.clone()),
+      end: Some("m".into()),
+      state: SegmentState::Completed,
+      attempt: Some(5),
+      batches: 2,
+      upserts: 7,
+      deletes: 1,
+      verification: None,
+    };
+    db.put_cf(
+      cf,
+      crate::types_kv::MIGRATION_SEGMENTS_KEY,
+      sonic_rs::to_vec(&vec![segment.clone()])?,
+    )?;
+    db.put_cf(cf, &long_key, "value")?;
+    db.put_cf(cf, "m", "outside")?;
+    let page = read_page(
+      &db,
+      "users".into(),
+      BrowseQuery {
+        prefix: "a".into(),
+        ..Default::default()
+      },
+      None,
+    )?;
+    assert_eq!(page.migration_segments, vec![segment.clone()]);
+    assert_eq!(page.rows[0].migrations[0].migration_id, "mig-visible");
+    assert_eq!(page.rows[0].migrations[0].state, SegmentState::Completed);
+    let page = read_page(
+      &db,
+      "users".into(),
+      BrowseQuery {
+        prefix: "m".into(),
+        ..Default::default()
+      },
+      None,
+    )?;
+    assert!(page.rows[0].migrations.is_empty());
+    let page = read_page(
+      &db,
+      "users".into(),
+      BrowseQuery {
+        prefix: "\0".into(),
+        ..Default::default()
+      },
+      None,
+    )?;
+    assert!(page.rows.iter().all(|row| row.migrations.is_empty()));
+    db.delete_cf(cf, &long_key)?;
+    let mut deleted = segment;
+    deleted.state = SegmentState::Deleted;
+    deleted.role = MigrationRole::Source;
+    db.put_cf(
+      cf,
+      crate::types_kv::MIGRATION_SEGMENTS_KEY,
+      sonic_rs::to_vec(&vec![deleted])?,
+    )?;
+    let page = read_page(
+      &db,
+      "users".into(),
+      BrowseQuery {
+        prefix: "a".into(),
+        ..Default::default()
+      },
+      None,
+    )?;
+    assert!(page.rows.is_empty());
+    assert_eq!(page.migration_segments[0].state, SegmentState::Deleted);
+    let legacy: Page = sonic_rs::from_str(
+      r#"{"group_id":"users","column_families":[],"column_family":"sm_data","rows":[{"key":"key","value":{"kind":"text","data":"value"},"key_bytes":3,"value_bytes":5}],"next":null}"#,
+    )?;
+    assert!(legacy.migration_segments.is_empty());
+    assert!(legacy.rows[0].migrations.is_empty());
+    Ok(())
   }
 }

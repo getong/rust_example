@@ -669,6 +669,7 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   assert_eq!(split_body["ok"], true);
   assert_eq!(split_body["completed"], true, "split body: {split_body}");
   let right_id = split_body["target_group"].as_str().unwrap().to_string();
+  let migration_id = split_body["migration_id"].as_str().unwrap().to_string();
 
   let topo = wait_topology(&http, &nodes, "post-split topology", 30, |t| {
     t["groups"]["users"]["end"] == "k30" && t["groups"].get(&right_id).is_some()
@@ -676,6 +677,48 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   .await;
   assert_eq!(topo["groups"][&right_id]["start"], "k30");
   assert!(topo["groups"][&right_id]["end"].is_null());
+
+  let mut frozen_verification = None;
+  for (replica, group, role, state) in [
+    (0, "users", "source", "deleted"),
+    (1, "users", "source", "deleted"),
+    (2, "users", "source", "deleted"),
+    (3, right_id.as_str(), "target", "completed"),
+    (4, right_id.as_str(), "target", "completed"),
+    (5, right_id.as_str(), "target", "completed"),
+  ] {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let audit = loop {
+      let page: Value = http
+        .get(nodes[replica].url(&format!("/rocksdb/entries?group_id={group}&prefix=k")))
+        .send()
+        .await
+        .unwrap()
+        .sonic_json()
+        .await
+        .unwrap();
+      let audit = page["migration_segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|segment| segment["migration_id"].as_str() == Some(&migration_id));
+      if let Some(audit) = audit.filter(|audit| audit["state"] == state) {
+        break audit.clone();
+      }
+      assert!(
+        tokio::time::Instant::now() < deadline,
+        "audit on replica {replica}: {page}"
+      );
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(audit["role"], role);
+    assert_eq!(audit["verification"]["rows"], 50);
+    if let Some(expected) = &frozen_verification {
+      assert_eq!(&audit["verification"], expected);
+    } else {
+      frozen_verification = Some(audit["verification"].clone());
+    }
+  }
 
   let mut expected = BTreeMap::new();
   for i in 0 .. 80 {
@@ -876,6 +919,23 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
 
   wait_local_group_presence(&http, &nodes[3], &right_id, false, 30).await;
   wait_local_group_presence(&http, &nodes[3], &right2_id, false, 30).await;
+
+  let page: Value = http
+    .get(nodes[0].url("/rocksdb/entries?group_id=users&prefix=k"))
+    .send()
+    .await
+    .unwrap()
+    .sonic_json()
+    .await
+    .unwrap();
+  let audit = page["migration_segments"]
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|segment| segment["migration_id"].as_str() == Some(&migration_id))
+    .unwrap();
+  assert_eq!(audit["state"], "deleted");
+  assert_eq!(audit["verification"], frozen_verification.unwrap());
 
   for via in [0, 3, 4] {
     for (k, v) in &expected {
@@ -1772,7 +1832,34 @@ async fn merge_shrinks_groups_preserves_live_crud_and_survives_restart() {
     format!("live-{}", iteration - 1)
   });
   started_rx.await.unwrap();
-  merge_and_wait(&http, &cluster[4], &middle, "users").await;
+  let merged = merge_and_wait(&http, &cluster[4], &middle, "users").await;
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+  loop {
+    let page: Value = http
+      .get(cluster[0].url("/rocksdb/entries?group_id=users&prefix=k"))
+      .send()
+      .await
+      .unwrap()
+      .sonic_json()
+      .await
+      .unwrap();
+    let segments = page["migration_segments"].as_array().unwrap();
+    if let Some(audit) = segments.iter().find(|segment| {
+      segment["migration_id"] == merged["migration_id"] && segment["state"] == "completed"
+    }) {
+      assert!(segments.len() >= 2);
+      assert_eq!(audit["role"], "target");
+      assert_eq!(audit["start"], "k060");
+      assert_eq!(audit["end"], "k090");
+      assert_eq!(audit["verification"]["rows"], 30);
+      break;
+    }
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "merge audit: {page}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
   stop.store(true, std::sync::atomic::Ordering::SeqCst);
   let final_value = writer.await.unwrap();
   for key in ["k075", "k080-new", "k010", "k100"] {

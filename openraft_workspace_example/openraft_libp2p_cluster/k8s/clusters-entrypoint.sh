@@ -22,11 +22,16 @@ fi
 
 peer_id="$(olpc-peer-id --key "$IDENTITY_DIR/node.key")"
 advertise="/dns4/${POD_NAME}.${HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.cluster.local/tcp/4001/p2p/${peer_id}"
+HTTP_SECURITY_DIR="$(mktemp -d /tmp/olpc-http-security.XXXXXX)"
+for security_file in credentials.json tls.crt tls.key client.token ca.crt; do
+  cp -L "/http-security/$security_file" "$HTTP_SECURITY_DIR/$security_file"
+  chmod 600 "$HTTP_SECURITY_DIR/$security_file"
+done
 args=(
   --id "$peer_id" --key "$IDENTITY_DIR/node.key" --db "$DB_DIR"
   --listen /ip4/0.0.0.0/tcp/4001 --advertise "$advertise" --http 0.0.0.0:3000
-  --http-auth-file /http-security/credentials.json
-  --http-tls-cert /http-security/tls.crt --http-tls-key /http-security/tls.key
+  --http-auth-file "$HTTP_SECURITY_DIR/credentials.json"
+  --http-tls-cert "$HTTP_SECURITY_DIR/tls.crt" --http-tls-key "$HTTP_SECURITY_DIR/tls.key"
   --tls-identity "$IDENTITY_DIR" --tls-require-post-quantum
   --disable-sqlite-cache --no-tokio-console --max-control-nodes 3
   --raft-keepalive-ms 1000 --raft-election-timeout-min-ms 3000
@@ -69,8 +74,8 @@ case "$NODE_ROLE" in
 esac
 
 export WASM_MODULES_DIR=/data/wasm_modules
-export OLPC_HTTP_TOKEN_FILE=/http-security/client.token
-export OLPC_HTTP_CA_FILE=/http-security/ca.crt
+export OLPC_HTTP_TOKEN_FILE="$HTTP_SECURITY_DIR/client.token"
+export OLPC_HTTP_CA_FILE="$HTTP_SECURITY_DIR/ca.crt"
 export LIBP2P_SELF_NAME="$POD_NAME"
 echo "role=$NODE_ROLE peer_id=$peer_id advertise=$advertise"
 exec "$binary" "${args[@]}"

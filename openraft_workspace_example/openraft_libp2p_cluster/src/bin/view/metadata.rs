@@ -246,11 +246,10 @@ fn json_section(label: &str, value: &Value) -> Div {
     .rounded_md()
     .bg(rgb(0x111f30))
     .child(div().text_color(rgb(0x73c9c3)).child(label.to_owned()))
-    .child(
-      div()
-        .text_sm()
-        .child(sonic_rs::to_string_pretty(value).unwrap_or_default()),
-    )
+    .child(super::json_text(
+      &sonic_rs::to_string_pretty(value)
+        .unwrap_or_else(|error| format!("JSON 格式化失败：{error}")),
+    ))
 }
 
 impl Render for MetadataView {
@@ -287,7 +286,7 @@ impl Render for MetadataView {
       .gap_3()
       .flex_1()
       .min_h_0()
-      .overflow_y_scroll();
+      .overflow_scroll();
     if self.loading {
       body = body.child("正在读取中心元数据…");
     }
@@ -337,7 +336,7 @@ impl Render for MetadataView {
             .p_3()
             .bg(rgb(0x111f30))
             .rounded_md()
-            .child(record.json()),
+            .child(super::json_text(&record.json())),
         );
       } else {
         for table in tables {

@@ -22,6 +22,7 @@ pub const MOVED_PREFIX: &str = "MOVED:";
 pub const RANGE_MIGRATION_STATE_KEY: &str = "\0__range_migration";
 pub const RANGE_IMPORT_STATE_KEY: &str = "\0__range_import";
 pub const MIGRATION_REJECTED_RESPONSE: &str = "\0__migration_rejected";
+pub const MIGRATION_SEGMENTS_KEY: &str = "\0__migration_segments";
 
 pub fn migration_dirty_prefix(id: &str) -> String {
   format!("\0__migration_dirty/{id}/")
@@ -294,8 +295,11 @@ impl Request {
       Self::BatchSet { .. }
       | Self::ApplyRange { .. }
       | Self::DeleteRange { .. }
+      | Self::FenceRange { .. }
+      | Self::CompleteRangeMigration { .. }
       | Self::PrepareRangeImport { .. }
-      | Self::ImportMigrationBatch { .. } => true,
+      | Self::ImportMigrationBatch { .. }
+      | Self::SealRangeImport { .. } => true,
       _ => false,
     }
   }

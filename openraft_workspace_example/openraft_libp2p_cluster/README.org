@@ -106,7 +106,7 @@ zstd 二进制帧和大小限制；这两个旧协议没有本次新增的消息
 配置中心节点后默认打开 meta 表，点击左侧业务分片可切换回数据浏览。
 
 #+begin_src shell
-# Kubernetes：自动启动本机 kubectl proxy，连接九个业务节点和三个中心节点
+# Kubernetes：自动启动本机 port-forward，通过 HTTPS 连接九个业务节点和三个中心节点
 python3 -B script/k8s-view-shards.py --namespace olpc-clusters
 
 # 不开窗口，检查七个业务物理 group 的第一页，以及中心 meta 表中的各集合
@@ -126,8 +126,8 @@ cargo run -p openraft_libp2p_cluster --features gui --bin olpc-view -- \
 cargo run -p openraft_libp2p_cluster --features gui --bin olpc-view -- \
   --metadata-node http://127.0.0.1:3501 --metadata-node http://127.0.0.1:3502
 
-# 过滤业务数据键前缀；范围右半侧生成的测试键以 mbulk: 开头
-python3 -B script/k8s-view-shards.py --prefix bulk:
+# 过滤检查脚本写入的样例；默认边界右侧的样例键以 mdemo: 开头
+python3 -B script/k8s-view-shards.py --prefix demo:
 
 cargo test -p openraft_libp2p_cluster --features gui --bin olpc-view
 cargo clippy -p openraft_libp2p_cluster --features gui --bin olpc-view
@@ -139,7 +139,10 @@ cargo clippy -p openraft_libp2p_cluster --features gui --bin olpc-view
 默认查看 =sm_data=，也可查看 default/sm_meta/meta/logs；每页最多 100 条，
 游标原样传递，JSON 类型保持结构，二进制和大值显示类型及实际字节数。
 这是本机状态机的只读预览，副本可能滞后，翻页期间也不持有跨请求的一致快照。
-Kubernetes 模式通过现有 kubeconfig 的 API 代理访问。
+Kubernetes 模式通过现有 kubeconfig 建立仅监听回环地址的 port-forward，
+从同一命名空间的 HTTP Secret 读取凭证与 CA，校验 HTTPS 服务证书。
+也可通过 =OLPC_HTTP_TOKEN_FILE= 和 =OLPC_HTTP_CA_FILE= 指定已有凭证文件。
+临时凭证文件仅当前用户可读，窗口关闭或检查退出后自动删除并关闭转发。
 
 中心 meta 表通过独立 =metadata= Raft group 的 =/metadata= 接口读取，支持多个
 =--metadata-node=，遇到 follower、离线节点或无效响应时继续尝试其他中心节点。
@@ -443,6 +446,44 @@ leader 定期探测已知节点。副本持续不可达超过 =--shard-failure-g
 清理完成前不开始下一次迁移。源范围的写栅栏保留，阻止旧路由写回已迁出的范围。
 副本迁移通过添加 learner、追平日志、再切换 membership 完成。
 迁出节点停止承载旧副本，但保留旧副本目录；当前不自动回收这些目录占用的磁盘空间。
+
+**** 迁移数据段审计
+
+=GET /rocksdb/entries?group_id=<物理组>&cf=sm_data&prefix=<键前缀>= 在原有分页结果中
+增加 =migration_segments=，每个数据段记录迁移 ID、源端/目标端、半开范围 =[start,end)=、
+导入 attempt、已接受批次数、upsert/delete 操作数和阶段。数据行增加 =migrations= 历史标记，
+不修改业务 key/value；内部键和其他列族的数据行不附加标记。
+=olpc-view= 增加“迁移状态（历史）”列，点击行可查看全部历史，点击“迁移段”可查看范围审计。
+详情以等宽字体逐行显示 JSON，保留缩进，并支持横向、纵向滚动；字符串形式的 JSON
+对象和数组会先解码再格式化。行详情的 =migration_history= 保持数组结构，
+“复制预览”复制完整、可解析的 JSON，包含键、值、字节数及迁移历史。
+即使源端数据已经清空，页面仍返回该组的数据段及校验结果。
+
+源端依次为 =migrating=（跟踪增量）、=fenced=（写栅栏已提交）、=deleted=（范围逻辑清理完成）；
+目标端依次为 =importing=、=sealed=（批次收齐）、=completed=（路由切换后激活）。
+=deleted= 不表示 RocksDB 目录已物理删除，=completed= 也不表示此后业务数据停止变化。
+同一组可以保留多个数据段；历史按范围匹配，因此同一行可能同时匹配多次迁移。
+重传不重复累计操作数，新的 attempt 清空上一轮计数；计数是操作数，不是去重后的行数。
+
+源端 =fenced= 和目标端 =sealed= 时，分别保存该范围的 =verification.rows=、
+=verification.bytes= 和 =verification.sha256=。相同迁移 ID 的源、目标三项应完全一致；
+不同则提示缺行、值差异或额外数据，需要结合日志核查。这些摘要用于观察，不额外阻断原有迁移协议。
+摘要按原始 UTF-8 key 顺序，对每行依次输入 8 字节大端 key 长度、key、8 字节大端 value 长度、value；
+包括空 key，排除内部键。摘要在封口点冻结，激活后的更新和源端清理不会改写历史摘要。
+计算按序扫描 RocksDB 并合并同一 Raft 批次的待写数据，不复制整个范围；扫描和哈希使用受限后台执行器，
+每个副本都会执行，因而大范围迁移的封口/封存时间会增加。
+
+审计记录与对应状态机变更在同一个 WriteBatch 中提交，随 Raft 复制、快照和重启恢复。
+每组通常最多保留 64 个数据段，超过时淘汰最早的已完成/已删除记录，未完成记录始终保留。
+旧数据库没有这些记录时返回空列表，不补造升级前的审计历史；部署时所有节点应使用相同版本。
+该审计覆盖拆分和合并的跨 group 范围复制。副本 move 沿用原 Raft group 的 learner/快照追平，
+不创建新的范围复制段，其进度继续通过 =/shards/topology= 和成员指标查看。
+
+#+begin_src shell
+# 源端与目标端都查询一次，对照同一个 migration_id 的 verification。
+curl -s 'http://127.0.0.1:3001/rocksdb/entries?group_id=users&prefix=k' | jq '.migration_segments'
+curl -s 'http://127.0.0.1:3004/rocksdb/entries?group_id=users-s1&prefix=k' | jq '.migration_segments'
+#+end_src
 
 缩减物理 group 使用合并接口：指定同一业务集合中范围相邻的源 group 和目标 group，
 把源 group 的全部范围迁入目标，最终 group 数量减一。目标的现有数据和副本集合保留；
@@ -956,7 +997,23 @@ Pod、PVC、事件，以及最多 3 个 Pod 的当前/上次容器日志，优�
 Secret 并滚动更新节点。CA 私钥仅保存在本机 =$STATE_DIR/http-security/=，不会挂载到 Pod。
 
 检查脚本等待中心三副本、元数据注册、各物理分片三副本和本地分片隔离就绪，
-检查各集合的配置边界，再从全部 9 个业务节点读取测试数据，包括默认边界两侧的 key。
+检查各集合的配置边界，再从全部 9 个业务节点读取测试数据。
+默认只向 =users/orders/products= 写入样例，不向 =tasks= 控制组混入测试记录。
+按当前拓扑为每个业务物理分片生成 3 条固定键的 JSON 数据，默认六个业务分片共 18 条；
+键如 =demo:users:001=、=mdemo:users:001=，值中保留对应 collection/key，
+并提供用户姓名、订单状态或商品价格等字段。重复运行覆盖同一批键，不再追加随机 UUID。
+输出表格列出 collection、物理 group 与 key，可直接对照 GPUI 左侧分片与数据行。
+=--rows-per-shard= 调整数量，=--key= 指定键前缀，=--value= 设置 JSON 中的 message。
+=--read-only= 使用相同参数验证全部样例；它验证所有分片、所有样例键。
+如需清空业务集合并重新生成，显式执行：
+
+#+begin_src shell
+# 删除 users/orders/products 中的全部业务记录，再写入干净的样例
+python3 -B script/k8s-check-clusters.py --reset-data
+#+end_src
+
+GPUI 默认打开中心 meta 表，点击左侧 =users/orders/products= 下的物理分片查看样例。
+查看两侧分片时保留空前缀；=--prefix demo:= 只显示左侧样例，=--prefix mdemo:= 只显示右侧样例。
 部署与检查脚本通过仅监听回环地址的 =kubectl port-forward= 直接连接节点，
 校验服务证书并发送管理凭证，退出时关闭转发；检查脚本自动读取同一命名空间的 HTTP Secret。
 升级旧版本时，仅准备布局的只读请求允许访问旧的无鉴权 HTTP 节点，不发送 Bearer 凭证，
@@ -972,7 +1029,7 @@ curl --cacert "$HTTP_SECURITY_DIR/ca.crt" --header "@$HTTP_SECURITY_DIR/client.h
   -X POST https://127.0.0.1:3000/read -H 'content-type: application/json' \
   -d '{"group_id":"users","key":"k8s-persistence"}'
 
-# 在另一个终端执行；随后重开 port-forward 并再次读取同一 key
+# 在另一个终端执行；重启后用同一组参数验证每个分片的全部样例
 python3 ./script/k8s-check-clusters.py --key k8s-persistence --value survives-restart
 kubectl -n olpc-clusters rollout restart statefulset/olpc-meta statefulset/olpc-data
 kubectl -n olpc-clusters rollout status statefulset/olpc-meta --timeout=600s

@@ -33,6 +33,8 @@ use crate::{
   tasks, types_kv,
 };
 
+mod migration_audit;
+
 const SM_META_CF: &str = "sm_meta";
 const SM_DATA_CF: &str = "sm_data";
 const LAST_APPLIED_LOG_KEY: &str = "last_applied_log";
@@ -241,6 +243,8 @@ mod tests {
       .collect();
     apply_entries(sm, entries).await;
   }
+
+  mod migration_audit_tests;
 
   #[tokio::test]
   async fn topology_cas_rejects_exhausted_version_without_changing_either_view() {
@@ -1409,6 +1413,7 @@ fn apply_kv_write_request(
   req: types_kv::Request,
   responder_present: bool,
 ) -> io::Result<types_kv::Response> {
+  let audit_event = migration_audit::Event::from_request(&req);
   let changes_start = data_changes.len();
   let response = apply_kv_write_request_inner(
     db,
@@ -1442,6 +1447,12 @@ fn apply_kv_write_request(
         Some(String::new()),
       );
     }
+  }
+  if !matches!(
+    response.value.as_deref(),
+    Some(types_kv::MIGRATION_REJECTED_RESPONSE | types_kv::RANGE_FENCED_RESPONSE)
+  ) {
+    migration_audit::record(db, cf_data, batch, overlay, data_changes, audit_event)?;
   }
   Ok(response)
 }
