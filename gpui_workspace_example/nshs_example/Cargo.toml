@@ -1,11 +1,11 @@
 [package]
 name = "nshs_example"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 [dependencies]
 gpui-kit = "1.2.0"
-nshs = { version = "0.0.1", features = ["std-all", "js"] }
+nshs = { version = "0.0.2", features = ["std-all", "js"] }
 tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
