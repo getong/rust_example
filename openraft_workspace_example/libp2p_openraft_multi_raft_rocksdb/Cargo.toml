@@ -16,11 +16,11 @@ name = "lpmr-status"
 path = "src/bin/status.rs"
 
 [dependencies]
-anyhow = "1.0.105"
+anyhow = "1.0.106"
 # rc.10 requires futures-timer 3.0.4, incompatible with libp2p-swarm 0.48.
 apalis = { version = "=1.0.0-rc.9", features = ["retry"] }
 apalis-core = "=1.0.0-rc.9"
-async-trait = "0.1.95"
+async-trait = "0.1.96"
 axum = { version = "0.8.9", default-features = false, features = [
   "http1",
   "query",

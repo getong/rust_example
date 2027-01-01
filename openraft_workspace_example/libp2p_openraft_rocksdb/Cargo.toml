@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.105"
-async-trait = "0.1.95"
+anyhow = "1.0.106"
+async-trait = "0.1.96"
 axum = { version = "0.8.9", features = ["json"] }
 clap = { version = "4.6.10", features = ["derive"] }
 futures = "0.3.34"

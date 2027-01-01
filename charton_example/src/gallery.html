@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Charton · 数据图表实验室</title>
+  <link rel="stylesheet" href="gallery.css">
+  <script id="gallery-data" type="application/json">__GALLERY_DATA__</script>
+  <script src="gallery.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#top" aria-label="Charton 图集首页"><span class="brand-icon" aria-hidden="true">▥</span> charton<span class="brand-dot">.</span></a>
+    <div class="edition">RUST VISUALIZATION LAB</div>
+    <div class="nav-caption">图表索引</div>
+    <nav id="categories" aria-label="图表分类"></nav>
+    <a class="data-nav" href="#datasets"><span aria-hidden="true">▦</span> 示例数据表 <span>5</span></a>
+    <div class="sidebar-footer"><span class="status-dot"></span> 本地生成 · 无网络依赖<br><a href="manifest.json">查看生成清单 ↗</a></div>
+  </aside>
+  <main id="top">
+    <header>
+      <div class="eyebrow">CHARTON / EXAMPLE COLLECTION</div>
+      <div class="title-line"><h1>让数据，<span>有迹可循。</span></h1><span class="version">v0.10.1</span></div>
+      <p class="intro">从第一张折线图，到多图层统计分析。用 Rust 构建、渲染和探索数据的不同表达。</p>
+      <div class="metrics"><div><strong id="chart-count">—</strong><span>图表示例</span></div><div><strong id="category-count">—</strong><span>主题分类</span></div><div><strong id="format-count">—</strong><span>导出格式</span></div><div class="metric-note">可复现合成数据<span>SVG · CPU / wgpu · PDF</span></div></div>
+    </header>
+    <section class="collection" aria-label="图表集合">
+      <div class="toolbar">
+        <div><h2 id="section-title">全部图表</h2><span id="result-count" aria-live="polite"></span></div>
+        <div class="toolbar-controls">
+          <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="搜索图表、类型或关键词…" aria-label="搜索图表"></label>
+          <div class="preview-toggle" role="group" aria-label="预览格式"><button id="show-svg" type="button">SVG</button><button id="show-png" type="button">PNG</button></div>
+        </div>
+      </div>
+      <div id="grid" class="grid"></div>
+      <div id="empty" class="empty" hidden><h3>没有找到匹配的图表</h3><p>试试其他关键词，或返回全部图表。</p><button id="reset" type="button">重置筛选</button></div>
+    </section>
+    <section id="datasets" class="datasets"><div class="dataset-heading"><div class="eyebrow">THE DATA BEHIND THE CHARTS</div><h2>从数据表开始</h2><p>五份共享数据集，预览前 12 行。下载 CSV 查看完整数据，或阅读生成代码。</p></div><div id="tables"></div><a href="src/data.rs" target="_blank" rel="noopener">查看数据生成代码 ↗</a></section>
+    <footer>Built with Charton & Rust <span>所有数值均为演示用合成数据 · 图片标题使用英文以方便跨平台字体渲染</span></footer>
+  </main>
+  <dialog id="viewer" aria-labelledby="viewer-title"><div class="viewer-toolbar"><h2 id="viewer-title"></h2><button id="close-viewer" type="button" autofocus aria-label="关闭大图">✕</button></div><img id="viewer-image" alt=""><div class="viewer-bottom"><button id="previous" type="button">← 上一张</button><div id="viewer-links"></div><button id="next" type="button">下一张 →</button></div><p id="viewer-description"></p></dialog>
+  <noscript><p class="noscript">请启用 JavaScript 浏览图集；生成目录内的 SVG、PNG 和 PDF 可直接打开。</p></noscript>
+</body>
+</html>
