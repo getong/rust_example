@@ -80,7 +80,7 @@ pub const OPENRAFT_CLUSTER_PROVIDER_KEY: &str = "openraft_cluster";
 /// sqlite-sync / task) as a tagged envelope. One protocol means one
 /// negotiation per connection and one pending table in the swarm loop,
 /// replacing the former four per-kind protocols.
-pub const UNIFIED_RPC_PROTOCOL: &str = "/openraft/rpc/2";
+pub const UNIFIED_RPC_PROTOCOL: &str = super::bulk_transfer::PROTOCOL;
 pub const KAD_PROTOCOL: &str = "/openraft/kad/1";
 /// Inbound + outbound stream cap for the unified request-response
 /// behaviour. The libp2p default (100) is below the node's own concurrency

@@ -28,7 +28,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use super::{OperationTimer, TypeConfig};
-use crate::{tasks, types_kv};
+use crate::{
+  background::{self, WorkClass},
+  tasks, types_kv,
+};
 
 const SM_META_CF: &str = "sm_meta";
 const SM_DATA_CF: &str = "sm_data";
@@ -2237,7 +2240,9 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
     &mut self,
   ) -> Result<SnapshotOf<TypeConfig, Self::SnapshotData>, io::Error> {
     let _timer = OperationTimer::start("rocksdb_snapshot_build_duration_seconds");
-    let (last_applied_log, last_membership) = self.get_meta()?;
+    let state_machine = self.clone();
+    let (last_applied_log, last_membership) =
+      background::bulk(move || state_machine.get_meta()).await??;
 
     let meta = SnapshotMetaOf::<TypeConfig> {
       last_log_id: last_applied_log,
@@ -2258,7 +2263,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksStateMachine {
     let file_name = snapshot_file_name(epoch, &file_id);
 
     let (data_bytes, persisted_size) =
-      TypeConfig::spawn_blocking(move || -> Result<(Vec<u8>, u64), io::Error> {
+      background::bulk(move || -> Result<(Vec<u8>, u64), io::Error> {
         let snapshot = db.snapshot();
         let cf_data = db
           .cf_handle(SM_DATA_CF)
@@ -2314,117 +2319,136 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
   {
     let _timer = OperationTimer::start("rocksdb_sm_apply_duration_seconds");
-    let mut data_changes = Vec::new();
-    let mut last_applied_log = None;
-    let mut last_membership: Option<StoredMembershipOf<TypeConfig>> = None;
-    let mut responses = Vec::new();
-    let db = self.db.clone();
-    let cf_data = db
-      .cf_handle(SM_DATA_CF)
-      .ok_or_else(|| io::Error::other(format!("column family `{SM_DATA_CF}` not found")))?;
-    let cf_meta = db
-      .cf_handle(SM_META_CF)
-      .ok_or_else(|| io::Error::other(format!("column family `{SM_META_CF}` not found")))?;
-    let mut batch = rocksdb::WriteBatch::default();
-    // Reads issued while applying task commands must observe writes from
-    // earlier entries in this SAME batch: replicas chunk the entry stream
-    // differently, so relying on the flushed DB alone would make replicas
-    // diverge. The overlay holds this batch's pending writes.
-    let mut overlay: HashMap<String, Option<String>> = HashMap::new();
-    let mut schedule_event = false;
-
-    while let Some((entry, responder)) = entries.try_next().await? {
-      tracing::debug!(%entry.log_id, "replicate to sm");
-
-      last_applied_log = Some(entry.log_id());
-
-      let response = match entry.payload {
-        EntryPayload::Blank => types_kv::Response::none(),
-        EntryPayload::Normal(req) => match req {
-          types_kv::Request::Task(task_cmd) => {
-            schedule_event |= tasks::is_schedule_event(&task_cmd);
-            let mut read = |key: &str| -> Result<Option<String>, String> {
-              if let Some(pending) = overlay.get(key) {
-                return Ok(pending.clone());
-              }
-              db.get_cf(cf_data, key.as_bytes())
-                .map_err(|err| err.to_string())?
-                .map(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
-                .transpose()
-            };
-            let (mutations, response) =
-              tasks::apply_task_command(&mut read, task_cmd).map_err(io::Error::other)?;
-            for mutation in mutations {
-              match mutation.value {
-                Some(value) => {
-                  batch.put_cf(cf_data, mutation.key.as_bytes(), value.as_bytes());
-                  overlay.insert(mutation.key.clone(), Some(value.clone()));
-                  data_changes.push(DataChange::Set {
-                    key: mutation.key,
-                    value,
-                  });
-                }
-                None => {
-                  batch.delete_cf(cf_data, mutation.key.as_bytes());
-                  overlay.insert(mutation.key.clone(), None);
-                  data_changes.push(DataChange::Delete { key: mutation.key });
-                }
-              }
-            }
-            response
-          }
-          other => apply_kv_write_request(
-            &db,
-            cf_data,
-            &mut batch,
-            &mut overlay,
-            &mut data_changes,
-            other,
-            responder.is_some(),
-          )?,
-        },
-        EntryPayload::Membership(ref mem) => {
-          last_membership = Some(StoredMembershipOf::<TypeConfig>::new(
-            Some(entry.log_id),
-            mem.clone(),
-          ));
-          types_kv::Response::none()
-        }
-      };
-
-      if let Some(responder) = responder {
-        responses.push((responder, response));
+    let mut pending_entries = Vec::new();
+    while let Some(entry) = entries.try_next().await? {
+      pending_entries.push(entry);
+      if pending_entries.len() % 64 == 0 {
+        tokio::task::yield_now().await;
       }
     }
+    let class = if pending_entries.len() > 1
+      || pending_entries.iter().any(
+        |(entry, _)| matches!(&entry.payload, EntryPayload::Normal(request) if request.is_bulk()),
+      ) {
+      WorkClass::Bulk
+    } else {
+      WorkClass::Foreground
+    };
+    let data_map = self.data.clone();
+    let db = self.db.clone();
+    background::run(class, move || -> io::Result<()> {
+      let mut data_changes = Vec::new();
+      let mut last_applied_log = None;
+      let mut last_membership: Option<StoredMembershipOf<TypeConfig>> = None;
+      let mut responses = Vec::new();
+      let cf_data = db
+        .cf_handle(SM_DATA_CF)
+        .ok_or_else(|| io::Error::other(format!("column family `{SM_DATA_CF}` not found")))?;
+      let cf_meta = db
+        .cf_handle(SM_META_CF)
+        .ok_or_else(|| io::Error::other(format!("column family `{SM_META_CF}` not found")))?;
+      let mut batch = rocksdb::WriteBatch::default();
+      // Reads issued while applying task commands must observe writes from
+      // earlier entries in this SAME batch: replicas chunk the entry stream
+      // differently, so relying on the flushed DB alone would make replicas
+      // diverge. The overlay holds this batch's pending writes.
+      let mut overlay: HashMap<String, Option<String>> = HashMap::new();
+      let mut schedule_event = false;
 
-    if let Some(ref log_id) = last_applied_log {
-      batch.put_cf(cf_meta, LAST_APPLIED_LOG_KEY, serialize_io(log_id)?);
-    }
+      for (entry, responder) in pending_entries {
+        tracing::debug!(%entry.log_id, "replicate to sm");
 
-    if let Some(ref membership) = last_membership {
-      batch.put_cf(cf_meta, LAST_MEMBERSHIP_KEY, serialize_io(membership)?);
-    }
+        last_applied_log = Some(entry.log_id());
 
-    TypeConfig::spawn_blocking(move || write_batch_sync(&db, batch)).await??;
+        let response = match entry.payload {
+          EntryPayload::Blank => types_kv::Response::none(),
+          EntryPayload::Normal(req) => match req {
+            types_kv::Request::Task(task_cmd) => {
+              schedule_event |= tasks::is_schedule_event(&task_cmd);
+              let mut read = |key: &str| -> Result<Option<String>, String> {
+                if let Some(pending) = overlay.get(key) {
+                  return Ok(pending.clone());
+                }
+                db.get_cf(cf_data, key.as_bytes())
+                  .map_err(|err| err.to_string())?
+                  .map(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
+                  .transpose()
+              };
+              let (mutations, response) =
+                tasks::apply_task_command(&mut read, task_cmd).map_err(io::Error::other)?;
+              for mutation in mutations {
+                match mutation.value {
+                  Some(value) => {
+                    batch.put_cf(cf_data, mutation.key.as_bytes(), value.as_bytes());
+                    overlay.insert(mutation.key.clone(), Some(value.clone()));
+                    data_changes.push(DataChange::Set {
+                      key: mutation.key,
+                      value,
+                    });
+                  }
+                  None => {
+                    batch.delete_cf(cf_data, mutation.key.as_bytes());
+                    overlay.insert(mutation.key.clone(), None);
+                    data_changes.push(DataChange::Delete { key: mutation.key });
+                  }
+                }
+              }
+              response
+            }
+            other => apply_kv_write_request(
+              &db,
+              cf_data,
+              &mut batch,
+              &mut overlay,
+              &mut data_changes,
+              other,
+              responder.is_some(),
+            )?,
+          },
+          EntryPayload::Membership(ref mem) => {
+            last_membership = Some(StoredMembershipOf::<TypeConfig>::new(
+              Some(entry.log_id),
+              mem.clone(),
+            ));
+            types_kv::Response::none()
+          }
+        };
 
-    if !data_changes.is_empty() {
-      let mut data = self.data.write().await;
-      apply_memory_changes(&mut data, data_changes);
-    }
+        if let Some(responder) = responder {
+          responses.push((responder, response));
+        }
+      }
 
-    // Only send responses after successful write
-    for (responder, response) in responses {
-      responder.send(response);
-    }
+      if let Some(ref log_id) = last_applied_log {
+        batch.put_cf(cf_meta, LAST_APPLIED_LOG_KEY, serialize_io(log_id)?);
+      }
 
-    // The apply feed is the authoritative change stream for schedulable
-    // work: wake the local scheduler after the batch is durable. On
-    // followers (no scheduler subscribed) this is a no-op.
-    if schedule_event {
-      tasks::events::notify_schedule();
-    }
+      if let Some(ref membership) = last_membership {
+        batch.put_cf(cf_meta, LAST_MEMBERSHIP_KEY, serialize_io(membership)?);
+      }
 
-    Ok(())
+      write_batch_sync(&db, batch)?;
+
+      if !data_changes.is_empty() {
+        let mut data = data_map.blocking_write();
+        apply_memory_changes(&mut data, data_changes);
+      }
+
+      // Only send responses after successful write
+      for (responder, response) in responses {
+        responder.send(response);
+      }
+
+      // The apply feed is the authoritative change stream for schedulable
+      // work: wake the local scheduler after the batch is durable. On
+      // followers (no scheduler subscribed) this is a no-op.
+      if schedule_event {
+        tasks::events::notify_schedule();
+      }
+
+      Ok(())
+    })
+    .await?
   }
 
   async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -2453,30 +2477,26 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     let file_id = new_snapshot_file_id(meta);
     let epoch = self.snapshot_epoch.fetch_add(1, Ordering::SeqCst);
 
-    let data_map =
-      TypeConfig::spawn_blocking(move || -> Result<BTreeMap<String, String>, io::Error> {
-        let snapshot_data: Vec<(Vec<u8>, Vec<u8>)> = deserialize_io(snapshot.get_ref())?;
-        let data_map = snapshot_data_to_map(&snapshot_data)?;
-        let snapshot_file = SnapshotFile {
-          meta: meta_for_file,
-          file_id,
-          data: snapshot_data,
-        };
+    let installed_data = self.data.clone();
+    background::bulk(move || -> Result<(), io::Error> {
+      let snapshot_data: Vec<(Vec<u8>, Vec<u8>)> = deserialize_io(snapshot.get_ref())?;
+      let data_map = snapshot_data_to_map(&snapshot_data)?;
+      let snapshot_file = SnapshotFile {
+        meta: meta_for_file,
+        file_id,
+        data: snapshot_data,
+      };
 
-        restore_snapshot_to_db(&db, &snapshot_file)?;
-        let file_name = snapshot_file_name(epoch, &snapshot_file.file_id);
-        let persisted_size = write_snapshot_file(&snapshot_dir, &file_name, &snapshot_file)?;
-        metrics::histogram!("rocksdb_snapshot_size_bytes", "kind" => "persisted")
-          .record(persisted_size as f64);
-        prune_old_snapshots(&snapshot_dir, SNAPSHOT_RETAIN_COUNT)?;
-        Ok(data_map)
-      })
-      .await??;
-
-    {
-      let mut data = self.data.write().await;
-      *data = data_map;
-    }
+      restore_snapshot_to_db(&db, &snapshot_file)?;
+      let file_name = snapshot_file_name(epoch, &snapshot_file.file_id);
+      let persisted_size = write_snapshot_file(&snapshot_dir, &file_name, &snapshot_file)?;
+      metrics::histogram!("rocksdb_snapshot_size_bytes", "kind" => "persisted")
+        .record(persisted_size as f64);
+      prune_old_snapshots(&snapshot_dir, SNAPSHOT_RETAIN_COUNT)?;
+      *installed_data.blocking_write() = data_map;
+      Ok(())
+    })
+    .await??;
 
     Ok(())
   }
@@ -2487,7 +2507,7 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
     // Reading and re-serializing persisted snapshots is blocking file IO plus
     // CPU-heavy JSON work; keep it off the async runtime.
     let snapshot_dir = self.snapshot_dir.clone();
-    let snapshot = TypeConfig::spawn_blocking(
+    let snapshot = background::bulk(
       move || -> Result<Option<(SnapshotMetaOf<TypeConfig>, Vec<u8>)>, io::Error> {
         let Some(snapshot_file) = read_latest_snapshot_file(&snapshot_dir)? else {
           return Ok(None);

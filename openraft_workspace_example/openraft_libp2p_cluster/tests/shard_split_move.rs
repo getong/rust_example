@@ -580,7 +580,8 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
   // Warm up: write via non-owner node 5.
   for i in 0 .. 80 {
     let key = format!("k{i:02}");
-    write_kv(&http, &nodes[5], "users", &key, &format!("v-{key}")).await;
+    let value = format!("v-{key}-{}", "bulk-value/".repeat(4096));
+    write_kv(&http, &nodes[5], "users", &key, &value).await;
   }
   write_kv(&http, &nodes[0], "orders", "o-a", "order-a").await;
 
@@ -678,7 +679,10 @@ async fn manual_split_subsplit_move_and_restart_preserve_data_and_routing() {
 
   let mut expected = BTreeMap::new();
   for i in 0 .. 80 {
-    expected.insert(format!("k{i:02}"), format!("v-k{i:02}"));
+    expected.insert(
+      format!("k{i:02}"),
+      format!("v-k{i:02}-{}", "bulk-value/".repeat(4096)),
+    );
   }
   for (k, v, via) in [
     ("k29", "edge-left", 3),

@@ -17,6 +17,7 @@ use rayon::prelude::*;
 use rocksdb::{ColumnFamily, DB, Direction, ReadOptions, WriteOptions};
 
 use super::OperationTimer;
+use crate::background::{self, WorkClass};
 
 const META_CF: &str = "meta";
 const LOGS_CF: &str = "logs";
@@ -185,45 +186,58 @@ where
     let Some(start_index) = range_start(&range) else {
       return Ok(Vec::new());
     };
-
-    let start = id_to_bin(start_index);
-    let mut raw = Vec::with_capacity(range_len_hint(&range));
-    let iter = self.db.iterator_cf_opt(
-      self.cf_logs(),
-      log_scan_read_options(),
-      rocksdb::IteratorMode::From(&start, Direction::Forward),
-    );
-
-    for item in iter {
-      let (id, val) = item.map_err(read_logs_err)?;
-
-      let id = bin_to_id(id.as_ref())?;
-      if !range.contains(&id) {
-        break;
-      }
-
-      raw.push((id, val));
-    }
-
-    let decode = |(id, val): &(u64, Box<[u8]>)| -> Result<EntryOf<C>, io::Error> {
-      let entry: EntryOf<C> = sonic_rs::from_slice(val.as_ref()).map_err(read_logs_err)?;
-      if *id != entry.index() {
-        return Err(io::Error::new(
-          io::ErrorKind::InvalidData,
-          format!(
-            "log key index {id} does not match entry index {}",
-            entry.index()
-          ),
-        ));
-      }
-      Ok(entry)
-    };
-
-    if raw.len() < PAR_DESERIALIZE_MIN {
-      raw.iter().map(decode).collect()
+    let capacity = range_len_hint(&range);
+    let range = (range.start_bound().cloned(), range.end_bound().cloned());
+    let class = if capacity == 1 {
+      WorkClass::Foreground
     } else {
-      raw.par_iter().map(decode).collect()
-    }
+      WorkClass::Bulk
+    };
+    let db = self.db.clone();
+    background::run(class, move || -> io::Result<Vec<EntryOf<C>>> {
+      let start = id_to_bin(start_index);
+      let mut raw = Vec::with_capacity(capacity);
+      let cf_logs = db
+        .cf_handle(LOGS_CF)
+        .ok_or_else(|| io::Error::other("logs column family not found"))?;
+      let iter = db.iterator_cf_opt(
+        cf_logs,
+        log_scan_read_options(),
+        rocksdb::IteratorMode::From(&start, Direction::Forward),
+      );
+
+      for item in iter {
+        let (id, val) = item.map_err(read_logs_err)?;
+
+        let id = bin_to_id(id.as_ref())?;
+        if !range.contains(&id) {
+          break;
+        }
+
+        raw.push((id, val));
+      }
+
+      let decode = |(id, val): &(u64, Box<[u8]>)| -> Result<EntryOf<C>, io::Error> {
+        let entry: EntryOf<C> = sonic_rs::from_slice(val.as_ref()).map_err(read_logs_err)?;
+        if *id != entry.index() {
+          return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+              "log key index {id} does not match entry index {}",
+              entry.index()
+            ),
+          ));
+        }
+        Ok(entry)
+      };
+
+      if raw.len() < PAR_DESERIALIZE_MIN {
+        raw.iter().map(decode).collect()
+      } else {
+        raw.par_iter().map(decode).collect()
+      }
+    })
+    .await?
   }
 
   async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, io::Error> {
@@ -300,22 +314,31 @@ where
     I: IntoIterator<Item = EntryOf<C>> + Send,
   {
     let _timer = OperationTimer::start("rocksdb_log_append_duration_seconds");
-    let mut batch = rocksdb::WriteBatch::default();
-    let mut appended = 0;
-    for entry in entries {
-      let id = id_to_bin(entry.index());
-      let value =
-        sonic_rs::to_vec(&entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-      batch.put_cf(self.cf_logs(), id, value);
-      appended += 1;
-    }
-
-    if appended == 0 {
+    let entries: Vec<_> = entries.into_iter().collect();
+    if entries.is_empty() {
       callback.io_completed(Ok(()));
       return Ok(());
     }
-
-    write_batch_sync(&self.db, batch)?;
+    let db = self.db.clone();
+    let class = if entries.len() > 1 {
+      WorkClass::Bulk
+    } else {
+      WorkClass::Foreground
+    };
+    background::run(class, move || -> io::Result<()> {
+      let cf_logs = db
+        .cf_handle(LOGS_CF)
+        .ok_or_else(|| io::Error::other("logs column family not found"))?;
+      let mut batch = rocksdb::WriteBatch::default();
+      for entry in entries {
+        let id = id_to_bin(entry.index());
+        let value = sonic_rs::to_vec(&entry)
+          .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        batch.put_cf(cf_logs, id, value);
+      }
+      write_batch_sync(&db, batch)
+    })
+    .await??;
     callback.io_completed(Ok(()));
 
     Ok(())

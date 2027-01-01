@@ -43,6 +43,7 @@ pub(crate) async fn handle_swarm_event(
         dispatcher.clone(),
         cmd_tx,
         state.inbound_dispatch_limit.clone(),
+        state.inbound_bulk_dispatch_limit.clone(),
         &mut state.pending_rpc,
         event,
       );

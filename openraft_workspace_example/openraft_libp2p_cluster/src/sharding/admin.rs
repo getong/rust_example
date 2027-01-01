@@ -299,6 +299,14 @@ fn parse_payload<T: DeserializeOwned>(payload: &str) -> Result<T, String> {
   sonic_rs::from_str(payload).map_err(|err| format!("invalid admin payload: {err}"))
 }
 
+async fn parse_bulk_payload<T: DeserializeOwned + Send + 'static>(
+  payload: String,
+) -> Result<T, String> {
+  crate::background::bulk(move || parse_payload(&payload))
+    .await
+    .map_err(|error| format!("bulk payload task failed: {error}"))?
+}
+
 pub(crate) fn handle_shard_admin(
   registry: &GroupRegistry,
   network: Option<&Libp2pNetworkFactory>,
@@ -477,7 +485,7 @@ async fn handle_shard_admin_inner(
       }
     }
     "import_migration_batch" => {
-      let req: MigrationBatchRequest = match parse_payload(&admin.payload) {
+      let req: MigrationBatchRequest = match parse_bulk_payload(admin.payload).await {
         Ok(req) => req,
         Err(err) => return admin_err(err),
       };
@@ -704,7 +712,7 @@ async fn handle_shard_admin_inner(
       }
     }
     "import_batch" => {
-      let req: ImportBatchRequest = match parse_payload(&admin.payload) {
+      let req: ImportBatchRequest = match parse_bulk_payload(admin.payload).await {
         Ok(req) => req,
         Err(err) => return admin_err(err),
       };

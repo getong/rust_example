@@ -3,13 +3,11 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use libp2p::{
-  Multiaddr, StreamProtocol, Transport,
+  Multiaddr, Transport,
   core::upgrade::Version,
   gossipsub,
   kad::{self, store::MemoryStore},
-  mdns,
-  request_response::{self, ProtocolSupport},
-  tcp, websocket, yamux,
+  mdns, request_response, tcp, websocket, yamux,
 };
 use openraft_libp2p_cluster::{
   app, groups,
@@ -114,10 +112,7 @@ async fn main() -> anyhow::Result<()> {
       Ok(Behaviour {
         rpc: request_response::Behaviour::with_codec(
           UnifiedCodec::default(),
-          [(
-            StreamProtocol::new(openraft_libp2p_cluster::network::swarm::UNIFIED_RPC_PROTOCOL),
-            ProtocolSupport::Full,
-          )],
+          UnifiedCodec::protocols(),
           cfg,
         ),
         gossipsub,

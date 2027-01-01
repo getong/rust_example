@@ -11,9 +11,7 @@ use libp2p::{
   core::upgrade::Version,
   gossipsub, identity,
   kad::{self, store::MemoryStore},
-  mdns,
-  request_response::{self, ProtocolSupport},
-  tcp, websocket, yamux,
+  mdns, request_response, tcp, websocket, yamux,
 };
 use openraft::BasicNode;
 use tokio::sync::mpsc;
@@ -365,10 +363,7 @@ pub(crate) fn build_swarm(
       Ok(Behaviour {
         rpc: request_response::Behaviour::with_codec(
           UnifiedCodec::default(),
-          [(
-            StreamProtocol::new(crate::network::swarm::UNIFIED_RPC_PROTOCOL),
-            ProtocolSupport::Full,
-          )],
+          UnifiedCodec::protocols(),
           cfg,
         ),
         gossipsub,

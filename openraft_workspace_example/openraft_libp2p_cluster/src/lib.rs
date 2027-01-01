@@ -10,6 +10,7 @@ use std::{
 use arc_swap::ArcSwap;
 
 pub mod app;
+pub(crate) mod background;
 pub mod browser_protocol;
 pub mod constants;
 pub mod error;

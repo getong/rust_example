@@ -1,6 +1,5 @@
 use std::{
   collections::{HashMap, HashSet},
-  io::Read,
   time::Duration,
 };
 
@@ -134,19 +133,16 @@ impl OpenRaftSnapshotPartial {
     };
 
     let metrics = group.raft.metrics().borrow_watched().clone();
-    let mut data = Vec::new();
-    let mut snapshot_reader = snapshot.snapshot;
-    snapshot_reader
-      .read_to_end(&mut data)
-      .map_err(|err| anyhow::anyhow!("read openraft snapshot: {err}"))?;
-
-    let payload = OpenRaftSnapshotPayload {
-      group_id: group_id.to_string(),
-      vote: metrics.vote,
-      meta: snapshot.meta,
-      data,
-    };
-    Self::from_payload(payload)
+    let group_id = group_id.to_string();
+    crate::background::bulk(move || {
+      Self::from_payload(OpenRaftSnapshotPayload {
+        group_id,
+        vote: metrics.vote,
+        meta: snapshot.meta,
+        data: snapshot.snapshot.into_inner(),
+      })
+    })
+    .await?
   }
 
   fn from_payload(payload: OpenRaftSnapshotPayload) -> anyhow::Result<Option<Self>> {
@@ -325,18 +321,19 @@ impl OpenRaftSnapshotPartial {
   ///   - the local applied state is already at or past the snapshot (nothing to gain, and
   ///     re-installing history churns the state machine for nothing).
   pub async fn install(
-    &self,
+    self,
     registry: &crate::GroupRegistry,
     source: PeerId,
   ) -> anyhow::Result<Option<RaftRpcResponse>> {
-    let payload = self.to_payload()?;
+    let publication = self.group_id.clone();
+    let payload = crate::background::bulk(move || self.to_payload()).await??;
     let Some(group) = registry.get(&payload.group_id) else {
       anyhow::bail!("unknown group_id={}", payload.group_id);
     };
 
     let _membership_guard = group.membership_fence.lock().await;
     anyhow::ensure!(
-      publication_fresh(&self.group_id, crate::network::gossip_security::unix_ms())
+      publication_fresh(&publication, crate::network::gossip_security::unix_ms())
         && crate::network::gossip_security::group_member(registry, &payload.group_id, &source),
       "snapshot publisher no longer authorized"
     );

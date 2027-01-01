@@ -404,8 +404,8 @@ pub(super) async fn libp2p_info(State(state): State<Arc<AppState>>) -> Json<Libp
       name: "rpc",
       protocol: UNIFIED_RPC_PROTOCOL,
       support: "Full",
-      codec: "kind-tagged envelope (UnifiedCodec): raft=json+lz4 snapshot frame, kv=protobuf, \
-              sqlite-sync/task=json",
+      codec: "kind-tagged envelope (UnifiedCodec): Brotli chunks + SHA-256, binary snapshots, \
+              kv=protobuf, raft/sqlite-sync/task=json; /2 fallback uses zstd snapshots",
       used_for: "openraft AppendEntries/Vote/snapshot/JoinCluster/AddLearner/GetMetrics, KV ops, \
                  sqlite cache sync, task RPC",
     }],

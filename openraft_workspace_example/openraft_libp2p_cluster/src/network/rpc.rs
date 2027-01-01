@@ -26,6 +26,26 @@ pub enum UnifiedRpcRequest {
   WasmSync(WasmSyncRequest),
 }
 
+impl UnifiedRpcRequest {
+  pub(crate) fn is_bulk(&self) -> bool {
+    match self {
+      Self::Raft(request) => match &request.op {
+        RaftRpcOp::FullSnapshot { .. } => true,
+        RaftRpcOp::AppendEntries(append) => append.entries.len() > 1 || append.entries.iter().any(|entry|
+          matches!(&entry.payload, openraft::EntryPayload::Normal(request) if request.is_bulk())
+        ),
+        _ => false,
+      },
+      Self::Kv(request) => matches!(&request.op,
+        Some(crate::proto::raft_kv::raft_kv_request::Op::ShardAdmin(admin))
+          if matches!(admin.method.as_str(), "export_range" | "import_batch" | "import_migration_batch" | "cutover_range")
+      ),
+      Self::SqliteSync(_) | Self::WasmSync(_) => true,
+      Self::Task(_) => false,
+    }
+  }
+}
+
 #[derive(Debug)]
 pub enum UnifiedRpcResponse {
   Raft(RaftRpcResponse),
@@ -33,6 +53,20 @@ pub enum UnifiedRpcResponse {
   SqliteSync(SqliteSyncRpcResponseMessage),
   Task(TaskRpcResponseMessage),
   WasmSync(WasmSyncResponse),
+}
+
+impl UnifiedRpcResponse {
+  pub(crate) fn is_bulk(&self) -> bool {
+    match self {
+      Self::Kv(response) => matches!(
+        response.op,
+        Some(crate::proto::raft_kv::raft_kv_response::Op::ShardAdmin(_))
+          | Some(crate::proto::raft_kv::raft_kv_response::Op::ListPrefix(_))
+      ),
+      Self::SqliteSync(_) | Self::WasmSync(_) => true,
+      _ => false,
+    }
+  }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

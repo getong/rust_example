@@ -15,13 +15,14 @@ use tokio::sync::{Semaphore, oneshot};
 use super::ClusterError;
 use crate::network::{openraft_sync::OpenRaftSyncState, rpc::UnifiedRpcResponse};
 
-/// Cap on concurrently executing inbound RPC dispatches (all protocols).
+/// Cap on concurrently executing foreground and Raft core RPC dispatches.
 /// Every inbound request spawns a task; without a cap, an election storm or
 /// a large cluster rejoin can proliferate dispatch tasks without bound. The
 /// permit is acquired inside the spawned task so the swarm loop itself never
 /// blocks; excess requests queue on the semaphore instead of all executing
 /// at once.
 pub(crate) const MAX_CONCURRENT_INBOUND_DISPATCHES: usize = 256;
+pub(crate) const MAX_CONCURRENT_BULK_DISPATCHES: usize = 8;
 
 /// Pending outbound RPC requests keyed by their request id.
 #[derive(Default)]
@@ -153,6 +154,7 @@ pub(crate) struct SwarmState {
   /// Bounds concurrently executing inbound dispatch tasks; see
   /// `MAX_CONCURRENT_INBOUND_DISPATCHES`.
   pub(crate) inbound_dispatch_limit: Arc<Semaphore>,
+  pub(crate) inbound_bulk_dispatch_limit: Arc<Semaphore>,
   pub(crate) pending_rpc: PendingRpcTable,
   pub(crate) pending_connect: PendingConnectTable,
   pub(crate) pending_kad: PendingKadTable,
@@ -174,6 +176,7 @@ impl Default for SwarmState {
   fn default() -> Self {
     Self {
       inbound_dispatch_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_DISPATCHES)),
+      inbound_bulk_dispatch_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_BULK_DISPATCHES)),
       pending_rpc: PendingRpcTable::default(),
       pending_connect: PendingConnectTable::default(),
       pending_kad: PendingKadTable::default(),
@@ -208,4 +211,6 @@ pub(crate) fn record_swarm_gauges(state: &SwarmState) {
   metrics::gauge!("swarm_connected_peers").set(state.connected_peers.len() as f64);
   metrics::gauge!("swarm_inbound_dispatch_available_permits")
     .set(state.inbound_dispatch_limit.available_permits() as f64);
+  metrics::gauge!("swarm_inbound_bulk_dispatch_available_permits")
+    .set(state.inbound_bulk_dispatch_limit.available_permits() as f64);
 }

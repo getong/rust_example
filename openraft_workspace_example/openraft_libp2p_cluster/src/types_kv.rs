@@ -288,6 +288,18 @@ impl fmt::Display for TaskRequest {
 }
 
 impl Request {
+  pub(crate) fn is_bulk(&self) -> bool {
+    match self {
+      Self::Set { key, value } => key.len().saturating_add(value.len()) >= 64 * 1024,
+      Self::BatchSet { .. }
+      | Self::ApplyRange { .. }
+      | Self::DeleteRange { .. }
+      | Self::PrepareRangeImport { .. }
+      | Self::ImportMigrationBatch { .. } => true,
+      _ => false,
+    }
+  }
+
   pub fn set(key: impl Into<String>, value: impl Into<String>) -> Self {
     Request::Set {
       key: key.into(),

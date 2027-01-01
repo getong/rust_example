@@ -11,6 +11,7 @@
 //! sites. The façades make the intended dependency direction explicit for new
 //! code and keep a future physical directory split backwards-compatible.
 
+pub(crate) mod bulk_transfer;
 pub mod coordination;
 
 /// OpenRaft-facing types. This namespace must not contain swarm lifecycle
